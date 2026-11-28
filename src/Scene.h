@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "SceneGraph.h"
 
@@ -36,6 +36,8 @@ struct Scene
 
 	void* m_SkyHemisphereResource = nullptr;
 	nvrhi::TextureHandle m_SkyHemisphereTexture;
+	// Bootstrap mode (no Community Shaders): constant sky so ambient lighting is not zero.
+	mutable nvrhi::TextureHandle m_FallbackSkyTexture;
 
 	void* m_SkinDetailNormalResource = nullptr;
 	winrt::com_ptr<IUnknown> m_SkinDetailNormalOwner;
@@ -153,6 +155,7 @@ struct Scene
 	}
 
 	nvrhi::ITexture* GetSkyHemiTexture() const;
+	void EnsureFallbackSkyHemisphere(nvrhi::ICommandList* a_commandList);
 	nvrhi::ITexture* GetSkinDetailNormalTexture() const;
 
 	nvrhi::ITexture* GetProjNoiseTexture() const;

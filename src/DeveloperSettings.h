@@ -36,6 +36,7 @@ public:
 	bool hostPreview = false;   // step 2: show CERT's image in our own window/swapchain
 	bool hostBootstrap = false; // step 3: CERT initializes and drives frames without Community Shaders
 	int hostDenoiser = 1;       // 0=None, 1=NRD_Relax, 2=NRD_Reblur (bootstrap mode)
+	int hostAmbientPermille = 80;  // fallback sky ambient when Community Shaders is absent (per mille)
 
 private:
 	static std::wstring GetINIPath();

@@ -395,6 +395,7 @@ void Scene::Execute()
 	}
 
 	auto* commandList = renderer->StartExecution();
+	EnsureFallbackSkyHemisphere(commandList);
 	m_CameraData->RenderSize = renderer->GetDynamicResolution();
 
 	if (m_NeedsSobolUpload) {
@@ -633,9 +634,39 @@ nvrhi::ITexture* Scene::GetSkyHemiTexture() const
 	if (m_SkyHemisphereTexture)
 		return m_SkyHemisphereTexture;
 
+	// Bootstrap mode (no Community Shaders): a dim constant sky built in Scene::Execute, otherwise
+	// the path tracer would get a black ambient and every surface stays unlit.
+	if (m_FallbackSkyTexture)
+		return m_FallbackSkyTexture;
+
 	return Renderer::GetSingleton()->GetBlackTexture();
 }
 
+void Scene::EnsureFallbackSkyHemisphere(nvrhi::ICommandList* a_commandList)
+{
+	if (m_SkyHemisphereTexture || m_FallbackSkyTexture || ::GetModuleHandleW(L"CommunityShaders.dll")) {
+		return;
+	}
+
+	auto* renderer = Renderer::GetSingleton();
+	if (!renderer->IsInitialized() || !a_commandList) {
+		return;
+	}
+
+	nvrhi::TextureDesc desc = nvrhi::TextureDesc()
+		.setWidth(1)
+		.setHeight(1)
+		.setMipLevels(1)
+		.setFormat(nvrhi::Format::RGBA16_FLOAT)
+		.enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource)
+		.setDebugName("Fallback Sky Hemisphere (no CS)");
+	m_FallbackSkyTexture = renderer->GetDevice()->createTexture(desc);
+
+	const float ambient = static_cast<float>(DeveloperSettings::Get().hostAmbientPermille) / 1000.0f;
+	const float texel[4] = { ambient, ambient, ambient, 1.0f };
+	a_commandList->writeTexture(m_FallbackSkyTexture, 0, 0, texel, sizeof(texel));
+	logger::info("[Host] fallback sky hemisphere: ambient={:.3f} (Community Shaders not installed)", ambient);
+}
 nvrhi::ITexture* Scene::GetSkinDetailNormalTexture() const
 {
 	if (m_SkinDetailNormalTexture)
