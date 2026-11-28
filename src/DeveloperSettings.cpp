@@ -60,6 +60,7 @@ void DeveloperSettings::Load()
 
 	filterFakeLights = getInt(L"Lights", L"FilterFakeLights", 1) != 0;
 	unlimitedShadowLights = getInt(L"Lights", L"UnlimitedShadowLights", 1) != 0;
+	fallbackISL = getInt(L"Lights", L"FallbackISL", 1) != 0;
 
 	forceWindowActive = getInt(L"Window", L"ForceActive", 0) != 0;
 

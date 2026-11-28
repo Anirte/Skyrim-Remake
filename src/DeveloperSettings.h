@@ -29,6 +29,7 @@ public:
 	// [Lights] iteration 1 light pipeline behaviour
 	bool filterFakeLights = true;       // drop vanilla fake ambient/bounce fills from the renderer
 	bool unlimitedShadowLights = true;  // do not drop shadow lights that got no vanilla shadow slot
+	bool fallbackISL = true;            // without CS: give local lights inverse-square falloff ourselves
 
 	// [Window] keep the game "active" while its window is not focused (see Window/WindowActive.h)
 	bool forceWindowActive = false;

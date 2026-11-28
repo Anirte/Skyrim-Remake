@@ -436,10 +436,16 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 		auto runtimeData = Util::Adapter::GetLightRuntimeData(niLight);
 
 #if defined(SKYRIM)
-		auto flags = std::bit_cast<LightLimitFix::LightFlags>(runtimeData.ambient.red);
-
-		if (flags & (LightLimitFix::LightFlags::Disabled | LightLimitFix::LightFlags::EditorDisabled))
-			light.m_Active = false;
+		// Community Shaders packs its light flags into the ambient red channel and extends the light
+		// runtime data layout. Without it those bits are a plain colour, so do not parse them and
+		// use our own inverse-square fallback further below instead.
+		static const bool shadersAbsent = ::GetModuleHandleW(L"CommunityShaders.dll") == nullptr;
+		LightLimitFix::LightFlags flags{};
+		if (!shadersAbsent) {
+			flags = std::bit_cast<LightLimitFix::LightFlags>(runtimeData.ambient.red);
+			if (flags & (LightLimitFix::LightFlags::Disabled | LightLimitFix::LightFlags::EditorDisabled))
+				light.m_Active = false;
+		}
 #endif
 
 		// Update Light Data
@@ -483,7 +489,7 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 			lightData.Flags = 0;
 
 #if defined(SKYRIM)
-			if (flags & LightLimitFix::LightFlags::InverseSquare) {
+			if (!shadersAbsent && (flags & LightLimitFix::LightFlags::InverseSquare)) {
 				lightData.Flags |= LightFlags::ISL;
 
 				auto* extData = ISLCommon::RuntimeLightDataExt::Get(niLight);
@@ -491,6 +497,16 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 				lightData.Fade *= 4.0f;
 				lightData.FadeZone = 1.f / (lightData.Radius * std::clamp(ISLCommon::FadeZoneBase * lightData.InvRadius, 0.f, 1.f));
 				lightData.SizeBias = ISLCommon::ScaledUnitsSq * extData->size * extData->size * 0.5f;
+			} else if (shadersAbsent && DeveloperSettings::Get().fallbackISL) {
+				// No Community Shaders: nobody provides inverse-square light data, so give local
+				// lights a physical falloff ourselves. Without this interiors are lit only by the
+				// ambient sky fallback and look flat.
+				lightData.Flags |= LightFlags::ISL;
+
+				constexpr float kDefaultEmitterSize = 1.0f;  // metres
+				lightData.Fade *= 4.0f;
+				lightData.FadeZone = 1.f / (lightData.Radius * std::clamp(ISLCommon::FadeZoneBase * lightData.InvRadius, 0.f, 1.f));
+				lightData.SizeBias = ISLCommon::ScaledUnitsSq * kDefaultEmitterSize * kDefaultEmitterSize * 0.5f;
 			}
 
 			if (flags & LightLimitFix::LightFlags::Linear)
@@ -733,7 +749,7 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 
 	const auto frameIndex = Renderer::GetSingleton()->GetFrameIndex();
 
-	// Phase A: Parallel recursive traversal — collect into update/create lists, skip heavy processing.
+	// Phase A: Parallel recursive traversal вЂ” collect into update/create lists, skip heavy processing.
 	//
 	// Replaces the previous serial walk + the (now-removed) Phase 0 FadeNode collection. Strategy:
 	//
