@@ -2,6 +2,7 @@
 
 #include "Util.h"
 #include "Constants.h"
+#include "Host/D3D11On12.h"
 #include "Renderer.h"
 
 namespace Util
@@ -100,39 +101,90 @@ namespace Util
 			fmt::ptr(d3d11Buffer), desc.ByteWidth, magic_enum::enum_name(desc.Usage), desc.BindFlags, desc.CPUAccessFlags, desc.MiscFlags, desc.StructureByteStride);
 	}
 
+	bool OpenSharedD3D12Resource(ID3D11Resource* d3d11Resource, ID3D12Resource** outD3D12Resource, const char* debugName)
+	{
+		if (!d3d11Resource || !outD3D12Resource) {
+			return false;
+		}
+		*outD3D12Resource = nullptr;
+
+		auto* nativeDevice = Renderer::GetNativeD3D12Device();
+		if (!nativeDevice) {
+			return false;
+		}
+
+		winrt::com_ptr<IDXGIResource1> dxgiResource;
+		HRESULT hr = d3d11Resource->QueryInterface(IID_PPV_ARGS(dxgiResource.put()));
+		if (FAILED(hr)) {
+			logger::error("OpenSharedD3D12Resource - QueryInterface IDXGIResource1 failed for {}. HR: 0x{:08X}", debugName, static_cast<uint32_t>(hr));
+			return false;
+		}
+
+		bool hasNtHandle = false;
+		D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+		d3d11Resource->GetType(&dim);
+		if (Host::D3D11On12::IsActive() && dim != D3D11_RESOURCE_DIMENSION_BUFFER) {
+			return Host::D3D11On12::CopyTextureToD3D12(d3d11Resource, outD3D12Resource, debugName);
+		}
+		if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+			winrt::com_ptr<ID3D11Buffer> buf;
+			if (SUCCEEDED(d3d11Resource->QueryInterface(IID_PPV_ARGS(buf.put())))) {
+				D3D11_BUFFER_DESC desc{};
+				buf->GetDesc(&desc);
+				hasNtHandle = (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0;
+			}
+		} else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
+			winrt::com_ptr<ID3D11Texture2D> tex;
+			if (SUCCEEDED(d3d11Resource->QueryInterface(IID_PPV_ARGS(tex.put())))) {
+				D3D11_TEXTURE2D_DESC desc{};
+				tex->GetDesc(&desc);
+				hasNtHandle = (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0;
+			}
+		}
+
+		if (hasNtHandle) {
+			HANDLE ntHandle = nullptr;
+			hr = dxgiResource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &ntHandle);
+			if (SUCCEEDED(hr) && ntHandle) {
+				hr = nativeDevice->OpenSharedHandle(ntHandle, IID_PPV_ARGS(outD3D12Resource));
+				::CloseHandle(ntHandle);
+				if (SUCCEEDED(hr) && *outD3D12Resource) {
+					return true;
+				}
+				logger::error("OpenSharedD3D12Resource - OpenSharedHandle (NT) failed for {}. HR: 0x{:08X}", debugName, static_cast<uint32_t>(hr));
+				return false;
+			}
+			logger::debug("OpenSharedD3D12Resource - CreateSharedHandle failed for {}. HR: 0x{:08X}, trying legacy GetSharedHandle", debugName, static_cast<uint32_t>(hr));
+		}
+
+		HANDLE sharedHandle = nullptr;
+		hr = dxgiResource->GetSharedHandle(&sharedHandle);
+		if (FAILED(hr) || !sharedHandle) {
+			logger::error("OpenSharedD3D12Resource - GetSharedHandle failed for {}. HR: 0x{:08X}", debugName, static_cast<uint32_t>(hr));
+			return false;
+		}
+
+		hr = nativeDevice->OpenSharedHandle(sharedHandle, IID_PPV_ARGS(outD3D12Resource));
+		if (FAILED(hr) || !*outD3D12Resource) {
+			logger::error("OpenSharedD3D12Resource - OpenSharedHandle failed for {}. HR: 0x{:08X}", debugName, static_cast<uint32_t>(hr));
+			return false;
+		}
+
+		return true;
+	}
+
 	void CreateSharedBuffer(ID3D11Buffer* d3d11Buffer, ID3D12Resource** d3d12Buffer)
 	{
+		if (d3d12Buffer) {
+			*d3d12Buffer = nullptr;
+		}
 		if (!d3d11Buffer) {
 			logger::error("CreateSharedBuffer - D3D11 buffer is nullptr");
 			return;
 		}
 
-		// Get underlying resource
-		winrt::com_ptr<IDXGIResource1> dxgiResource;
-		auto hr = d3d11Buffer->QueryInterface(IID_PPV_ARGS(dxgiResource.put()));
-
-		if (FAILED(hr)) {
-			logger::error("CreateSharedBuffer - QueryInterface failed with hr: 0x{:08X}", static_cast<uint32_t>(hr));
-			return;
-		}
-
-		// Get shared handle from D3D11 buffer to enable D3D12 access
-		HANDLE sharedHandle = nullptr;
-		hr = dxgiResource->GetSharedHandle(&sharedHandle);
-
-		if (FAILED(hr)) {
-			logger::error("CreateSharedBuffer - GetSharedHandle failed with hr: 0x{:08X}", static_cast<uint32_t>(hr));
+		if (!OpenSharedD3D12Resource(d3d11Buffer, d3d12Buffer, "Buffer")) {
 			LogBufferDesc(d3d11Buffer);
-			return;
-		}
-
-		// Open the shared D3D11 buffer as D3D12 resource
-		hr = Renderer::GetNativeD3D12Device()->OpenSharedHandle(sharedHandle, IID_PPV_ARGS(d3d12Buffer));
-
-		if (FAILED(hr)) {
-			logger::error("CreateSharedBuffer - OpenSharedHandle failed with hr: 0x{:08X}", static_cast<uint32_t>(hr));
-			LogBufferDesc(d3d11Buffer);
-			return;
 		}
 	};
 

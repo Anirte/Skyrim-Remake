@@ -1,5 +1,6 @@
 #include "TextureManager.h"
 #include "Renderer.h"
+#include "Util.h"
 #include "Utils/DXVKInterop.h"
 
 TextureReference::TextureReference(nvrhi::TextureHandle texture, DescriptorTableManager* descriptorTableManager) :
@@ -200,33 +201,13 @@ eastl::shared_ptr<DescriptorHandle> TextureManager::GetDescriptor(RE::BSGraphics
 			return nullptr;
 		}
 
-		winrt::com_ptr<IDXGIResource> dxgiResource;
-		HRESULT hr = d3d11Texture->QueryInterface(IID_PPV_ARGS(&dxgiResource));
-
-		if (FAILED(hr)) {
-			logger::error("{} - Failed to query interface.", __FUNCTION__);
-			return nullptr;
-		}
-
-		HANDLE sharedHandle = nullptr;
-		hr = dxgiResource->GetSharedHandle(&sharedHandle);
-
-		if (FAILED(hr) || !sharedHandle) {
-			logger::debug("TextureManager::GetDescriptor - Failed to get shared handle - [{}, {}] Format: {}", desc11.Width, desc11.Height, magic_enum::enum_name(desc11.Format));
-			return nullptr;
-		}
-
-		auto* d3d12Device = Renderer::GetSingleton()->GetNativeD3D12Device();
-
 		// OpenSharedHandle returns an owned COM reference. Keep it in a com_ptr until
 		// the NVRHI wrapper takes its own reference, otherwise the opened reference
 		// outlives the TextureReference cache entry.
 		winrt::com_ptr<ID3D12Resource> openedSharedResource;
-
-		hr = d3d12Device->OpenSharedHandle(sharedHandle, IID_PPV_ARGS(openedSharedResource.put()));
-
-		if (FAILED(hr)) {
-			logger::error("TextureManager::GetDescriptor - Failed to open shared handle.");
+		const std::string debugTexName = std::format("Texture 0x{:08X}", reinterpret_cast<uintptr_t>(d3d11Resource));
+		if (!Util::OpenSharedD3D12Resource(d3d11Resource, openedSharedResource.put(), debugTexName.c_str())) {
+			logger::debug("TextureManager::GetDescriptor - Failed to share texture - [{}, {}] Format: {}", desc11.Width, desc11.Height, magic_enum::enum_name(desc11.Format));
 			return nullptr;
 		}
 

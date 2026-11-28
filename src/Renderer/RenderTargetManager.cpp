@@ -1,6 +1,7 @@
 #include "RenderTargetManager.h"
 #include "Renderer.h"
 #include "Scene.h"
+#include "Host/Bootstrap.h"
 #include "Utils/DXVKInterop.h"
 
 nvrhi::ITexture* RenderTargetManager::GetTexture(Texture texture) {
@@ -204,7 +205,7 @@ SharedTexture RenderTargetManager::GetSharedTexture(Texture texture) {
 }
 
 void RenderTargetManager::CopySharedTextures(nvrhi::ICommandList* commandList) {
-	if (Renderer::GetSingleton()->IsVulkan())
+	if (Renderer::GetSingleton()->IsVulkan() || Host::Bootstrap::IsActive())
 		return;
 
 	auto currentMode = Scene::GetSingleton()->m_Settings.GeneralSettings.Mode;

@@ -152,13 +152,13 @@ struct Scene
 			m_Settings.ExperimentalSettings.PathTracingCull == PTCullMode::Full && CanCull();
 	}
 
-	inline nvrhi::ITexture* GetSkyHemiTexture() const { return m_SkyHemisphereTexture; }
+	nvrhi::ITexture* GetSkyHemiTexture() const;
 	nvrhi::ITexture* GetSkinDetailNormalTexture() const;
 
 	nvrhi::ITexture* GetProjNoiseTexture() const;
 	inline nvrhi::IBuffer* GetSobolBuffer() const { return m_SobolBuffer; }
 
-	inline nvrhi::ITexture* GetFlowMapTexture() const { return m_WaterFlowMapTexture; }
+	nvrhi::ITexture* GetFlowMapTexture() const;
 
 	void UpdateMode(Mode mode);
 

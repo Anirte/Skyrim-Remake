@@ -118,8 +118,12 @@ namespace Host
 		DXGI_ADAPTER_DESC3 adapterDesc{};
 		adapter->GetDesc3(&adapterDesc);
 
-		if (FAILED(::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(g_device.put())))) {
-			logger::error("[Host] D3D12CreateDevice failed on adapter \"{}\"", ToUtf8(adapterDesc.Description));
+		HRESULT hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(g_device.put()));
+		if (FAILED(hr)) {
+			hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(g_device.put()));
+		}
+		if (FAILED(hr)) {
+			logger::error("[Host] D3D12CreateDevice failed on adapter \"{}\" (0x{:08X})", ToUtf8(adapterDesc.Description), static_cast<uint32_t>(hr));
 			return false;
 		}
 

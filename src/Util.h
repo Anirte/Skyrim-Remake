@@ -84,6 +84,8 @@ namespace Util
 
 	void CreateSharedBuffer(ID3D11Buffer* d3d11Buffer, ID3D12Resource** d3d12Buffer);
 
+	bool OpenSharedD3D12Resource(ID3D11Resource* d3d11Resource, ID3D12Resource** outD3D12Resource, const char* debugName);
+
 #if defined(SKYRIM)
 	void CreateSharedBuffer(REX::W32::ID3D11Buffer* d3d11Buffer, ID3D12Resource** d3d12Buffer);
 #endif

@@ -7,6 +7,8 @@
 
 #include "Utils/DXVKInterop.h"
 #include "Renderer/RenderNode.h"
+#include "Host/Bootstrap.h"
+#include "Host/D3D11On12.h"
 #include "interop/PackedSurfaceData.hlsli"
 
 namespace
@@ -928,28 +930,12 @@ nvrhi::TextureHandle Renderer::ShareTexture(ID3D11Texture2D* d3d11Texture, const
 		return WrapNativeTexture(d3d11Texture, std::format("{} [Vulkan Texture]", debugName).c_str());
 	}
 	else {
-		winrt::com_ptr<IDXGIResource1> dxgiResource;
-		HRESULT hr = d3d11Texture->QueryInterface(IID_PPV_ARGS(dxgiResource.put()));
-		if (FAILED(hr)) {
-			logger::error("Renderer::ShareTexture - QueryInterface failed for {}. HR: 0x{:08X}", debugName, static_cast<uint32_t>(hr));
-			return nullptr;
-		}
-
-		HANDLE sharedHandle = nullptr;
-
-		hr = dxgiResource->GetSharedHandle(&sharedHandle);
-		if (FAILED(hr)) {
-			logger::error("Renderer::ShareTexture - GetSharedHandle failed for {}. HR: 0x{:08X}", debugName, static_cast<uint32_t>(hr));
-			return nullptr;
-		}
-
-		auto* nativeDevice = Renderer::GetSingleton()->GetNativeD3D12Device();
-
 		winrt::com_ptr<ID3D12Resource> d3d12Resource;
-		hr = nativeDevice->OpenSharedHandle(sharedHandle, IID_PPV_ARGS(d3d12Resource.put()));
-
-		if (FAILED(hr) || !d3d12Resource) {
-			logger::error("Renderer::ShareTexture - Failed to open shared handle for D3D12 resource: {}. HR: 0x{:08X}", debugName, static_cast<uint32_t>(hr));
+		if (!Util::OpenSharedD3D12Resource(d3d11Texture, d3d12Resource.put(), debugName)) {
+			if (Host::Bootstrap::IsActive() || Host::D3D11On12::IsActive()) {
+				logger::warn("Renderer::ShareTexture - Failed to share '{}' in bootstrap/11On12 mode; using gray fallback texture", debugName);
+				return GetGrayTexture();
+			}
 			return nullptr;
 		}
 

@@ -288,7 +288,10 @@ public:
 	inline auto& GetWhiteTextureDescriptor() const { return m_WhiteTexture->descriptorHandle; }
 	inline auto& GetGrayTextureDescriptor() const { return m_GrayTexture->descriptorHandle; }
 	inline auto& GetNormalTextureDescriptor() const { return m_NormalTexture->descriptorHandle; }
-	inline nvrhi::ITexture* GetNormalTexture() const { return m_NormalTexture->texture; }
+	inline nvrhi::ITexture* GetWhiteTexture() const { return m_WhiteTexture ? m_WhiteTexture->texture.Get() : nullptr; }
+	inline nvrhi::ITexture* GetGrayTexture() const { return m_GrayTexture ? m_GrayTexture->texture.Get() : nullptr; }
+	inline nvrhi::ITexture* GetNormalTexture() const { return m_NormalTexture ? m_NormalTexture->texture.Get() : nullptr; }
+	inline nvrhi::ITexture* GetBlackTexture() const { return m_BlackTexture ? m_BlackTexture->texture.Get() : nullptr; }
 	inline auto& GetBlackTextureDescriptor() const { return m_BlackTexture->descriptorHandle; }
 	inline auto& GetBlackCubemapDescriptor() const { return m_BlackCubemap->descriptorHandle; }
 #if defined(SKYRIM)

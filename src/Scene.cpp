@@ -9,6 +9,7 @@
 #include "Utils/DXVKDetection.h"
 #include "Window/WindowActive.h"
 #include "Host/HostContext.h"
+#include "Host/D3D11On12.h"
 #include "Host/Preview.h"
 
 #include "Hooks.h"
@@ -104,6 +105,12 @@ void Scene::Load()
 	m_IsDXVK = Util::DXVK::IsRunning();
 	if (m_IsDXVK)
 		logger::info("DXVK detected via d3d11.dll/dxgi.dll proxy - Switching to Vulkan mode.");
+
+#if defined(SKYRIM)
+	if (!m_IsDXVK && developerSettings.hostBootstrap && !::GetModuleHandleW(L"CommunityShaders.dll")) {
+		Host::D3D11On12::InstallHooks();
+	}
+#endif
 }
 
 void Scene::PostPostLoad()
@@ -621,6 +628,14 @@ void Scene::SetSkyHemisphere(void* skyHemi)
 	m_SkyHemisphereTexture = Renderer::WrapNativeTexture(skyHemi, "NVRHI Sky Hemisphere Texture");
 }
 
+nvrhi::ITexture* Scene::GetSkyHemiTexture() const
+{
+	if (m_SkyHemisphereTexture)
+		return m_SkyHemisphereTexture;
+
+	return Renderer::GetSingleton()->GetBlackTexture();
+}
+
 nvrhi::ITexture* Scene::GetSkinDetailNormalTexture() const
 {
 	if (m_SkinDetailNormalTexture)
@@ -635,12 +650,21 @@ nvrhi::ITexture* Scene::GetProjNoiseTexture() const
 		return m_ProjNoiseTexture;
 
 	auto* projNoiseMap = Util::Adapter::GetDefaultTextureProjNoiseMap();
-	if (!projNoiseMap)
-		return nullptr;
+	if (projNoiseMap)
+		m_ProjNoiseTexture = Renderer::GetSingleton()->ShareTexture(Util::Adapter::GetTextureResource(projNoiseMap), "Projection Noise Map");
 
-	m_ProjNoiseTexture = Renderer::GetSingleton()->ShareTexture(Util::Adapter::GetTextureResource(projNoiseMap), "Projection Noise Map");
+	if (!m_ProjNoiseTexture)
+		m_ProjNoiseTexture = Renderer::GetSingleton()->GetGrayTexture();
 
 	return m_ProjNoiseTexture;
+}
+
+nvrhi::ITexture* Scene::GetFlowMapTexture() const
+{
+	if (m_WaterFlowMapTexture)
+		return m_WaterFlowMapTexture;
+
+	return Renderer::GetSingleton()->GetGrayTexture();
 }
 
 void Scene::SetSkinDetailNormal(void* skinDetailNormal)

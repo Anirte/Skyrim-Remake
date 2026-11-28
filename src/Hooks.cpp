@@ -1,6 +1,8 @@
 #include "Hooks.h"
 #include "Renderer.h"
 #include "Host/Bootstrap.h"
+#include "Host/D3D11On12.h"
+#include "Host/HostContext.h"
 #include "Util.h"
 
 namespace Hooks
@@ -27,14 +29,26 @@ namespace Hooks
 				desc.ByteWidth = (desc.ByteWidth + 3u) & ~3u;
 #endif
 
-			if (shareBuffer)
+			if (shareBuffer) {
 				desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+			}
 
 			auto hr = func(a_device, &desc, pInitialData, ppBuffer);
 
 			if (FAILED(hr)) {
-				logger::error("ID3D11Device::CreateBuffer - Failed with HR: 0x{:08X}", static_cast<UINT>(hr));
-				hr = func(a_device, pDesc, pInitialData, ppBuffer);
+				static std::atomic<int> s_bufErrCount{ 0 };
+				if (s_bufErrCount.fetch_add(1) < 5) {
+					const HRESULT d3d11Removed = a_device ? a_device->GetDeviceRemovedReason() : S_OK;
+					const HRESULT d3d12Removed = Host::GetDevice() ? Host::GetDevice()->GetDeviceRemovedReason() : S_OK;
+					logger::error(
+						"ID3D11Device::CreateBuffer - Failed HR: 0x{:08X} (ByteWidth={}, Usage={}, Bind=0x{:X}, CPU=0x{:X}, OrigMisc=0x{:X}, d3d11Removed=0x{:08X}, d3d12Removed=0x{:08X})",
+						static_cast<UINT>(hr), pDesc->ByteWidth, static_cast<UINT>(pDesc->Usage),
+						pDesc->BindFlags, pDesc->CPUAccessFlags, pDesc->MiscFlags,
+						static_cast<UINT>(d3d11Removed), static_cast<UINT>(d3d12Removed));
+				}
+				if (hr != DXGI_ERROR_DEVICE_REMOVED) {
+					hr = func(a_device, pDesc, pInitialData, ppBuffer);
+				}
 			}
 
 			return hr;
@@ -52,14 +66,32 @@ namespace Hooks
 
 			D3D11_TEXTURE2D_DESC desc = *pDesc;
 
-			if (desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags == 0)
+			bool tryShare = (desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags == 0);
+			if (Host::D3D11On12::IsActive()) {
+				tryShare = false;
+			}
+
+			if (tryShare) {
 				desc.MiscFlags |= D3D11_RESOURCE_MISC_SHARED;
+			}
 
 			auto hr = func(a_device, &desc, pInitialData, ppTexture2D);
 
 			if (FAILED(hr)) {
-				logger::error("ID3D11Device::CreateTexture2D - Failed with HR: 0x{:08X}", static_cast<UINT>(hr));
-				hr = func(a_device, pDesc, pInitialData, ppTexture2D);
+				static std::atomic<int> s_texErrCount{ 0 };
+				if (s_texErrCount.fetch_add(1) < 10) {
+					const HRESULT d3d11Removed = a_device ? a_device->GetDeviceRemovedReason() : S_OK;
+					const HRESULT d3d12Removed = Host::GetDevice() ? Host::GetDevice()->GetDeviceRemovedReason() : S_OK;
+					logger::error(
+						"ID3D11Device::CreateTexture2D - Failed HR: 0x{:08X} ({}x{}, Mips={}, Array={}, Fmt={}, Samples={}, Usage={}, Bind=0x{:X}, Misc=0x{:X}, d3d11Removed=0x{:08X}, d3d12Removed=0x{:08X})",
+						static_cast<UINT>(hr), pDesc->Width, pDesc->Height, pDesc->MipLevels, pDesc->ArraySize,
+						static_cast<UINT>(pDesc->Format), pDesc->SampleDesc.Count, static_cast<UINT>(pDesc->Usage),
+						pDesc->BindFlags, pDesc->MiscFlags,
+						static_cast<UINT>(d3d11Removed), static_cast<UINT>(d3d12Removed));
+				}
+				if (hr != DXGI_ERROR_DEVICE_REMOVED) {
+					hr = func(a_device, pDesc, pInitialData, ppTexture2D);
+				}
 			}
 
 			return hr;
@@ -99,8 +131,11 @@ namespace Hooks
 
 			auto* triShape = func(a_memoryManager, sizeof(RE::BSGraphics::TriShapeDX12), a_alignment, a_alignmentRequired);
 
-			if (triShape)
+			if (triShape) {
+				triShape->vertexBufferDX12 = nullptr;
+				triShape->indexBufferDX12 = nullptr;
 				triShape->ownsDX12Buffers = true;
+			}
 
 			return triShape;
 		}
@@ -359,9 +394,9 @@ namespace Hooks
 				return;
 			}
 
-			// Bootstrap mode (no Community Shaders) splits the engine and the renderer on different
-			// devices, so these TriShape/DX12 buffer fields do not exist - leave lifetime to the game.
-			if (Host::Bootstrap::IsActive()) {
+			// Legacy non-D3D11On12 bootstrap splits the engine and renderer across devices, so
+			// TriShapeDX12 fields do not exist there. With D3D11On12 early init they do exist.
+			if (Host::Bootstrap::IsActive() && !Host::D3D11On12::IsActive()) {
 				func(a1, a_triShape);
 				return;
 			}
@@ -442,8 +477,10 @@ namespace Hooks
 	void BSBatchRenderer_RenderPassImmediately::thunk(RE::BSRenderPass* pass, uint32_t technique, bool alphaTest, uint32_t renderFlags)
 	{
 		// Step 3 of dropping CS: without Community Shaders nothing else drives CERT's frame, so the
-		// render-pass hook (which runs every frame on the render thread) does it.
-		Host::Bootstrap::FrameTick();
+		// render-pass hook (which runs every frame on the render thread) does it when D3D11On12 is not active.
+		if (!Host::D3D11On12::IsActive()) {
+			Host::Bootstrap::FrameTick();
+		}
 
 		if (!pass->shader) {
 			func(pass, technique, alphaTest, renderFlags);

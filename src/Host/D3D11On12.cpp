@@ -1,0 +1,1127 @@
+#include "D3D11On12.h"
+#include "Bootstrap.h"
+#include "HostContext.h"
+#include "Renderer.h"
+
+#include <dxgi1_6.h>
+#include <d3d12.h>
+#include <array>
+#include <atomic>
+#include <mutex>
+#include <vector>
+
+namespace Host::D3D11On12
+{
+	namespace
+	{
+		constexpr UINT kCommandSlotCount = 3;
+		constexpr UINT kCopySlotCount = 16;
+
+		struct CopySlot
+		{
+			winrt::com_ptr<ID3D12CommandAllocator> allocator;
+			UINT64 fenceValue = 0;
+		};
+
+		struct PendingCopySource
+		{
+			UINT64 fenceValue = 0;
+			winrt::com_ptr<ID3D12Resource> resource;
+		};
+
+		std::atomic<bool> g_hooksInstalled = false;
+		std::atomic<bool> g_active = false;
+		std::atomic<bool> g_interceptedFirstDevice = false;
+
+		decltype(&CreateDXGIFactory) g_origCreateDXGIFactory = nullptr;
+		decltype(&D3D11CreateDeviceAndSwapChain) g_origD3D11CreateDeviceAndSwapChain = nullptr;
+
+		winrt::com_ptr<ID3D11Device> g_d3d11Device;
+		winrt::com_ptr<ID3D11DeviceContext> g_d3d11Context;
+		winrt::com_ptr<ID3D11On12Device> g_on12Device;
+		winrt::com_ptr<ID3D11On12Device2> g_on12Device2;
+
+		std::mutex g_copyMutex;
+		std::array<CopySlot, kCopySlotCount> g_copySlots{};
+		UINT g_copySlotIndex = 0;
+		winrt::com_ptr<ID3D12GraphicsCommandList> g_copyCmdList;
+		winrt::com_ptr<ID3D12Fence> g_copyFence;
+		HANDLE g_copyFenceEvent = nullptr;
+		UINT64 g_copyFenceValue = 0;
+		std::vector<PendingCopySource> g_pendingCopySources;
+
+		void WaitForCopyFenceValue(UINT64 a_value)
+		{
+			if (!g_copyFence || a_value == 0) {
+				return;
+			}
+			if (g_copyFence->GetCompletedValue() < a_value) {
+				g_copyFence->SetEventOnCompletion(a_value, g_copyFenceEvent);
+				::WaitForSingleObject(g_copyFenceEvent, INFINITE);
+			}
+		}
+
+		bool InitCopyInfrastructure(ID3D12Device* a_device)
+		{
+			if (!a_device) {
+				return false;
+			}
+			if (FAILED(a_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(g_copyFence.put())))) {
+				logger::warn("[Host] D3D11On12: copy CreateFence failed");
+				return false;
+			}
+			g_copyFenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+			if (!g_copyFenceEvent) {
+				logger::warn("[Host] D3D11On12: copy CreateEventW failed");
+				g_copyFence = nullptr;
+				return false;
+			}
+			for (UINT i = 0; i < kCopySlotCount; ++i) {
+				if (FAILED(a_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(g_copySlots[i].allocator.put())))) {
+					logger::warn("[Host] D3D11On12: copy CreateCommandAllocator failed");
+					return false;
+				}
+				g_copySlots[i].fenceValue = 0;
+			}
+			if (FAILED(a_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_copySlots[0].allocator.get(), nullptr, IID_PPV_ARGS(g_copyCmdList.put())))) {
+				logger::warn("[Host] D3D11On12: copy CreateCommandList failed");
+				return false;
+			}
+			g_copyCmdList->Close();
+			g_copySlotIndex = 0;
+			g_copyFenceValue = 0;
+			return true;
+		}
+
+		void ShutdownCopyInfrastructure()
+		{
+			std::scoped_lock lock(g_copyMutex);
+			if (g_copyFence && Host::GetGraphicsQueue() && g_copyFenceValue > 0) {
+				WaitForCopyFenceValue(g_copyFenceValue);
+			}
+			g_pendingCopySources.clear();
+			g_copyCmdList = nullptr;
+			for (auto& slot : g_copySlots) {
+				slot.allocator = nullptr;
+				slot.fenceValue = 0;
+			}
+			g_copyFence = nullptr;
+			if (g_copyFenceEvent) {
+				::CloseHandle(g_copyFenceEvent);
+				g_copyFenceEvent = nullptr;
+			}
+			g_copySlotIndex = 0;
+			g_copyFenceValue = 0;
+		}
+
+		DXGI_FORMAT StripSrgb(DXGI_FORMAT a_format)
+		{
+			switch (a_format) {
+			case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+				return DXGI_FORMAT_R8G8B8A8_UNORM;
+			case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+				return DXGI_FORMAT_B8G8R8A8_UNORM;
+			case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+				return DXGI_FORMAT_B8G8R8X8_UNORM;
+			default:
+				return a_format;
+			}
+		}
+
+		bool CheckTearingSupport(IDXGIFactory4* a_factory)
+		{
+			winrt::com_ptr<IDXGIFactory5> factory5;
+			if (!a_factory || FAILED(a_factory->QueryInterface(IID_PPV_ARGS(factory5.put())))) {
+				return false;
+			}
+			BOOL allowTearing = FALSE;
+			if (FAILED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing)))) {
+				return false;
+			}
+			return allowTearing == TRUE;
+		}
+
+		void TransitionResource(ID3D12GraphicsCommandList* a_cmdList, ID3D12Resource* a_resource, D3D12_RESOURCE_STATES a_before, D3D12_RESOURCE_STATES a_after)
+		{
+			if (a_before == a_after) {
+				return;
+			}
+			D3D12_RESOURCE_BARRIER barrier{};
+			barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+			barrier.Transition.pResource = a_resource;
+			barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+			barrier.Transition.StateBefore = a_before;
+			barrier.Transition.StateAfter = a_after;
+			a_cmdList->ResourceBarrier(1, &barrier);
+		}
+
+		class SwapChainProxy final : public IDXGISwapChain4
+		{
+		public:
+			SwapChainProxy(
+				IDXGISwapChain3* a_realSwapChain,
+				IDXGISwapChain4* a_realSwapChain4,
+				ID3D12Device* a_d3d12Device,
+				ID3D12CommandQueue* a_graphicsQueue,
+				ID3D11Device* a_d3d11Device,
+				ID3D11DeviceContext* a_d3d11Context,
+				ID3D11On12Device* a_on12Device,
+				bool a_tearingEnabled)
+				: m_tearingEnabled(a_tearingEnabled)
+			{
+				m_realSwapChain.copy_from(a_realSwapChain);
+				if (a_realSwapChain4) {
+					m_realSwapChain4.copy_from(a_realSwapChain4);
+				}
+				m_d3d12Device.copy_from(a_d3d12Device);
+				m_graphicsQueue.copy_from(a_graphicsQueue);
+				m_d3d11Device.copy_from(a_d3d11Device);
+				m_d3d11Context.copy_from(a_d3d11Context);
+				m_on12Device.copy_from(a_on12Device);
+			}
+
+			~SwapChainProxy()
+			{
+				WaitForGpuIdle();
+				ReleaseBackbuffers();
+				if (m_fenceEvent) {
+					::CloseHandle(m_fenceEvent);
+					m_fenceEvent = nullptr;
+				}
+			}
+
+			bool Initialize()
+			{
+				if (FAILED(m_d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(m_fence.put())))) {
+					logger::error("[Host] D3D11On12: CreateFence failed");
+					return false;
+				}
+				m_fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+				if (!m_fenceEvent) {
+					logger::error("[Host] D3D11On12: CreateEventW failed");
+					return false;
+				}
+
+				for (UINT i = 0; i < kCommandSlotCount; ++i) {
+					if (FAILED(m_d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(m_slots[i].allocator.put())))) {
+						logger::error("[Host] D3D11On12: CreateCommandAllocator failed");
+						return false;
+					}
+				}
+				if (FAILED(m_d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_slots[0].allocator.get(), nullptr, IID_PPV_ARGS(m_cmdList.put())))) {
+					logger::error("[Host] D3D11On12: CreateCommandList failed");
+					return false;
+				}
+				m_cmdList->Close();
+
+				DXGI_SWAP_CHAIN_DESC1 desc1{};
+				if (FAILED(m_realSwapChain->GetDesc1(&desc1))) {
+					logger::error("[Host] D3D11On12: GetDesc1 failed");
+					return false;
+				}
+
+				return CreateBackbuffers(desc1.Width, desc1.Height, desc1.Format, desc1.BufferCount);
+			}
+
+			// IUnknown
+			HRESULT STDMETHODCALLTYPE QueryInterface(REFIID a_riid, void** a_ppvObj) override
+			{
+				if (!a_ppvObj) {
+					return E_POINTER;
+				}
+				*a_ppvObj = nullptr;
+
+				if (a_riid == __uuidof(IUnknown) ||
+					a_riid == __uuidof(IDXGIObject) ||
+					a_riid == __uuidof(IDXGIDeviceSubObject) ||
+					a_riid == __uuidof(IDXGISwapChain) ||
+					a_riid == __uuidof(IDXGISwapChain1) ||
+					a_riid == __uuidof(IDXGISwapChain2) ||
+					a_riid == __uuidof(IDXGISwapChain3) ||
+					(a_riid == __uuidof(IDXGISwapChain4) && m_realSwapChain4)) {
+					AddRef();
+					*a_ppvObj = static_cast<IDXGISwapChain4*>(this);
+					return S_OK;
+				}
+
+				return E_NOINTERFACE;
+			}
+
+			ULONG STDMETHODCALLTYPE AddRef() override
+			{
+				return m_refCount.fetch_add(1, std::memory_order_relaxed) + 1;
+			}
+
+			ULONG STDMETHODCALLTYPE Release() override
+			{
+				const ULONG refs = m_refCount.fetch_sub(1, std::memory_order_acq_rel) - 1;
+				if (refs == 0) {
+					delete this;
+				}
+				return refs;
+			}
+
+			// IDXGIObject
+			HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID a_name, UINT a_dataSize, const void* a_data) override
+			{
+				return m_realSwapChain->SetPrivateData(a_name, a_dataSize, a_data);
+			}
+
+			HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID a_name, const IUnknown* a_unknown) override
+			{
+				return m_realSwapChain->SetPrivateDataInterface(a_name, a_unknown);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID a_name, UINT* a_dataSize, void* a_data) override
+			{
+				return m_realSwapChain->GetPrivateData(a_name, a_dataSize, a_data);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetParent(REFIID a_riid, void** a_parent) override
+			{
+				return m_realSwapChain->GetParent(a_riid, a_parent);
+			}
+
+			// IDXGIDeviceSubObject
+			HRESULT STDMETHODCALLTYPE GetDevice(REFIID a_riid, void** a_device) override
+			{
+				if (a_riid == __uuidof(ID3D11Device) ||
+					a_riid == __uuidof(ID3D11Device1) ||
+					a_riid == __uuidof(ID3D11Device2) ||
+					a_riid == __uuidof(ID3D11Device3) ||
+					a_riid == __uuidof(ID3D11Device4) ||
+					a_riid == __uuidof(ID3D11Device5) ||
+					a_riid == __uuidof(ID3D11On12Device) ||
+					a_riid == __uuidof(ID3D11On12Device1) ||
+					a_riid == __uuidof(ID3D11On12Device2)) {
+					return m_d3d11Device->QueryInterface(a_riid, a_device);
+				}
+				return m_realSwapChain->GetDevice(a_riid, a_device);
+			}
+
+			// IDXGISwapChain
+			HRESULT STDMETHODCALLTYPE Present(UINT a_syncInterval, UINT a_flags) override
+			{
+				return PresentInternal(a_syncInterval, a_flags, nullptr);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID a_riid, void** a_surface) override
+			{
+				if (!m_wrappedBackbuffer11) {
+					return E_FAIL;
+				}
+				return m_wrappedBackbuffer11->QueryInterface(a_riid, a_surface);
+			}
+
+			HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL a_fullscreen, IDXGIOutput* a_target) override
+			{
+				return m_realSwapChain->SetFullscreenState(a_fullscreen, a_target);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL* a_fullscreen, IDXGIOutput** a_target) override
+			{
+				return m_realSwapChain->GetFullscreenState(a_fullscreen, a_target);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC* a_desc) override
+			{
+				return m_realSwapChain->GetDesc(a_desc);
+			}
+
+			HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT a_bufferCount, UINT a_width, UINT a_height, DXGI_FORMAT a_newFormat, UINT a_flags) override
+			{
+				std::scoped_lock lock(m_mutex);
+				WaitForGpuIdle();
+				ReleaseBackbuffers();
+
+				const DXGI_FORMAT sanitizedFormat = a_newFormat == DXGI_FORMAT_UNKNOWN ? DXGI_FORMAT_UNKNOWN : StripSrgb(a_newFormat);
+				const UINT adjustedFlags = SanitizeSwapChainFlags(a_flags);
+				const HRESULT hr = m_realSwapChain->ResizeBuffers(a_bufferCount, a_width, a_height, sanitizedFormat, adjustedFlags);
+				if (FAILED(hr)) {
+					logger::error("[Host] D3D11On12: ResizeBuffers failed: 0x{:08X}", static_cast<uint32_t>(hr));
+					return hr;
+				}
+
+				return FinalizeResize();
+			}
+
+			HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* a_newTargetParameters) override
+			{
+				return m_realSwapChain->ResizeTarget(a_newTargetParameters);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput** a_output) override
+			{
+				return m_realSwapChain->GetContainingOutput(a_output);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* a_stats) override
+			{
+				return m_realSwapChain->GetFrameStatistics(a_stats);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* a_lastPresentCount) override
+			{
+				return m_realSwapChain->GetLastPresentCount(a_lastPresentCount);
+			}
+
+			// IDXGISwapChain1
+			HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_SWAP_CHAIN_DESC1* a_desc) override
+			{
+				return m_realSwapChain->GetDesc1(a_desc);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetFullscreenDesc(DXGI_SWAP_CHAIN_FULLSCREEN_DESC* a_desc) override
+			{
+				return m_realSwapChain->GetFullscreenDesc(a_desc);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetHwnd(HWND* a_hwnd) override
+			{
+				return m_realSwapChain->GetHwnd(a_hwnd);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetCoreWindow(REFIID a_riid, void** a_unk) override
+			{
+				return m_realSwapChain->GetCoreWindow(a_riid, a_unk);
+			}
+
+			HRESULT STDMETHODCALLTYPE Present1(UINT a_syncInterval, UINT a_presentFlags, const DXGI_PRESENT_PARAMETERS* a_presentParameters) override
+			{
+				return PresentInternal(a_syncInterval, a_presentFlags, a_presentParameters);
+			}
+
+			BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override
+			{
+				return m_realSwapChain->IsTemporaryMonoSupported();
+			}
+
+			HRESULT STDMETHODCALLTYPE GetRestrictToOutput(IDXGIOutput** a_restrictToOutput) override
+			{
+				return m_realSwapChain->GetRestrictToOutput(a_restrictToOutput);
+			}
+
+			HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA* a_color) override
+			{
+				return m_realSwapChain->SetBackgroundColor(a_color);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA* a_color) override
+			{
+				return m_realSwapChain->GetBackgroundColor(a_color);
+			}
+
+			HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION a_rotation) override
+			{
+				return m_realSwapChain->SetRotation(a_rotation);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION* a_rotation) override
+			{
+				return m_realSwapChain->GetRotation(a_rotation);
+			}
+
+			// IDXGISwapChain2
+			HRESULT STDMETHODCALLTYPE SetSourceSize(UINT a_width, UINT a_height) override
+			{
+				return m_realSwapChain->SetSourceSize(a_width, a_height);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetSourceSize(UINT* a_width, UINT* a_height) override
+			{
+				return m_realSwapChain->GetSourceSize(a_width, a_height);
+			}
+
+			HRESULT STDMETHODCALLTYPE SetMaximumFrameLatency(UINT a_maxLatency) override
+			{
+				return m_realSwapChain->SetMaximumFrameLatency(a_maxLatency);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetMaximumFrameLatency(UINT* a_maxLatency) override
+			{
+				return m_realSwapChain->GetMaximumFrameLatency(a_maxLatency);
+			}
+
+			HANDLE STDMETHODCALLTYPE GetFrameLatencyWaitableObject() override
+			{
+				return m_realSwapChain->GetFrameLatencyWaitableObject();
+			}
+
+			HRESULT STDMETHODCALLTYPE SetMatrixTransform(const DXGI_MATRIX_3X2_F* a_matrix) override
+			{
+				return m_realSwapChain->SetMatrixTransform(a_matrix);
+			}
+
+			HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* a_matrix) override
+			{
+				return m_realSwapChain->GetMatrixTransform(a_matrix);
+			}
+
+			// IDXGISwapChain3
+			UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override
+			{
+				return m_realSwapChain->GetCurrentBackBufferIndex();
+			}
+
+			HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE a_colorSpace, UINT* a_colorSpaceSupport) override
+			{
+				return m_realSwapChain->CheckColorSpaceSupport(a_colorSpace, a_colorSpaceSupport);
+			}
+
+			HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE a_colorSpace) override
+			{
+				return m_realSwapChain->SetColorSpace1(a_colorSpace);
+			}
+
+			HRESULT STDMETHODCALLTYPE ResizeBuffers1(
+				UINT a_bufferCount,
+				UINT a_width,
+				UINT a_height,
+				DXGI_FORMAT a_format,
+				UINT a_swapChainFlags,
+				const UINT* a_creationNodeMask,
+				IUnknown* const* a_presentQueue) override
+			{
+				std::scoped_lock lock(m_mutex);
+				WaitForGpuIdle();
+				ReleaseBackbuffers();
+
+				const DXGI_FORMAT sanitizedFormat = a_format == DXGI_FORMAT_UNKNOWN ? DXGI_FORMAT_UNKNOWN : StripSrgb(a_format);
+				const UINT adjustedFlags = SanitizeSwapChainFlags(a_swapChainFlags);
+				const HRESULT hr = m_realSwapChain->ResizeBuffers1(
+					a_bufferCount,
+					a_width,
+					a_height,
+					sanitizedFormat,
+					adjustedFlags,
+					a_creationNodeMask,
+					a_presentQueue);
+				if (FAILED(hr)) {
+					logger::error("[Host] D3D11On12: ResizeBuffers1 failed: 0x{:08X}", static_cast<uint32_t>(hr));
+					return hr;
+				}
+
+				return FinalizeResize();
+			}
+
+			// IDXGISwapChain4
+			HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE a_type, UINT a_size, void* a_metaData) override
+			{
+				if (!m_realSwapChain4) {
+					return E_NOINTERFACE;
+				}
+				return m_realSwapChain4->SetHDRMetaData(a_type, a_size, a_metaData);
+			}
+
+		private:
+			struct CommandSlot
+			{
+				winrt::com_ptr<ID3D12CommandAllocator> allocator;
+				UINT64 fenceValue = 0;
+			};
+
+			UINT SanitizeSwapChainFlags(UINT a_flags) const
+			{
+				UINT result = a_flags;
+				if (!m_tearingEnabled) {
+					result &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+				} else {
+					result |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+				}
+				return result;
+			}
+
+			bool CreateBackbuffers(UINT a_width, UINT a_height, DXGI_FORMAT a_format, UINT a_bufferCount)
+			{
+				m_swapChainBuffers.clear();
+				m_swapChainBuffers.reserve(a_bufferCount);
+				for (UINT i = 0; i < a_bufferCount; ++i) {
+					winrt::com_ptr<ID3D12Resource> buffer;
+					const HRESULT hr = m_realSwapChain->GetBuffer(i, IID_PPV_ARGS(buffer.put()));
+					if (FAILED(hr)) {
+						logger::error("[Host] D3D11On12: swapChain->GetBuffer({}) failed: 0x{:08X}", i, static_cast<uint32_t>(hr));
+						return false;
+					}
+					m_swapChainBuffers.push_back(std::move(buffer));
+				}
+
+				D3D12_HEAP_PROPERTIES heapProps{};
+				heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+				D3D12_RESOURCE_DESC resourceDesc{};
+				resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+				resourceDesc.Width = a_width;
+				resourceDesc.Height = a_height;
+				resourceDesc.DepthOrArraySize = 1;
+				resourceDesc.MipLevels = 1;
+				resourceDesc.Format = a_format;
+				resourceDesc.SampleDesc.Count = 1;
+				resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+				resourceDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+				HRESULT hr = m_d3d12Device->CreateCommittedResource(
+					&heapProps,
+					D3D12_HEAP_FLAG_NONE,
+					&resourceDesc,
+					D3D12_RESOURCE_STATE_COPY_SOURCE,
+					nullptr,
+					IID_PPV_ARGS(m_backbuffer12.put()));
+				if (FAILED(hr)) {
+					logger::error("[Host] D3D11On12: CreateCommittedResource backbuffer ({}x{}, fmt={}) failed: 0x{:08X}",
+						a_width, a_height, static_cast<int>(a_format), static_cast<uint32_t>(hr));
+					return false;
+				}
+
+				// Skyrim binds the swapchain backbuffer both as RTV and SRV (verified in FUN_141012480).
+				D3D11_RESOURCE_FLAGS flags11{};
+				flags11.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+				hr = m_on12Device->CreateWrappedResource(
+					m_backbuffer12.get(),
+					&flags11,
+					D3D12_RESOURCE_STATE_COPY_SOURCE,
+					D3D12_RESOURCE_STATE_COPY_SOURCE,
+					IID_PPV_ARGS(m_wrappedBackbuffer11.put()));
+				if (FAILED(hr)) {
+					logger::error("[Host] D3D11On12: CreateWrappedResource for backbuffer failed: 0x{:08X}", static_cast<uint32_t>(hr));
+					return false;
+				}
+
+				// Note: per Microsoft docs, CreateWrappedResource leaves the resource in the acquired state.
+				return true;
+			}
+
+			void ReleaseBackbuffers()
+			{
+				if (m_wrappedBackbuffer11) {
+					m_wrappedBackbuffer11 = nullptr;
+				}
+				if (m_d3d11Context) {
+					m_d3d11Context->ClearState();
+					m_d3d11Context->Flush();
+				}
+				m_backbuffer12 = nullptr;
+				m_swapChainBuffers.clear();
+			}
+
+			HRESULT FinalizeResize()
+			{
+				DXGI_SWAP_CHAIN_DESC1 desc1{};
+				const HRESULT hr = m_realSwapChain->GetDesc1(&desc1);
+				if (FAILED(hr)) {
+					return hr;
+				}
+
+				if (!CreateBackbuffers(desc1.Width, desc1.Height, desc1.Format, desc1.BufferCount)) {
+					return E_FAIL;
+				}
+
+				if (auto* renderer = Renderer::GetSingleton(); renderer && renderer->IsInitialized() && desc1.Width && desc1.Height) {
+					renderer->SetResolution({ desc1.Width, desc1.Height });
+				}
+				return S_OK;
+			}
+
+			void WaitForFenceValue(UINT64 a_value)
+			{
+				if (!m_fence || a_value == 0) {
+					return;
+				}
+				if (m_fence->GetCompletedValue() < a_value) {
+					m_fence->SetEventOnCompletion(a_value, m_fenceEvent);
+					::WaitForSingleObject(m_fenceEvent, INFINITE);
+				}
+			}
+
+			void WaitForGpuIdle()
+			{
+				if (!m_graphicsQueue || !m_fence) {
+					return;
+				}
+				const UINT64 value = ++m_fenceValue;
+				if (SUCCEEDED(m_graphicsQueue->Signal(m_fence.get(), value))) {
+					WaitForFenceValue(value);
+				}
+			}
+
+			HRESULT PresentInternal(UINT a_syncInterval, UINT a_flags, const DXGI_PRESENT_PARAMETERS* a_params)
+			{
+				std::scoped_lock lock(m_mutex);
+
+				if (!m_wrappedBackbuffer11 || !m_backbuffer12 || m_swapChainBuffers.empty()) {
+					return m_realSwapChain->Present(a_syncInterval, a_flags);
+				}
+
+				ID3D11Resource* wrappedRes = m_wrappedBackbuffer11.get();
+				m_on12Device->ReleaseWrappedResources(&wrappedRes, 1);
+				m_d3d11Context->Flush();
+
+				const UINT bbIndex = m_realSwapChain->GetCurrentBackBufferIndex();
+				ID3D12Resource* target = m_swapChainBuffers[bbIndex].get();
+
+				auto& slot = m_slots[m_slotIndex];
+				m_slotIndex = (m_slotIndex + 1) % kCommandSlotCount;
+				WaitForFenceValue(slot.fenceValue);
+
+				HRESULT hr = slot.allocator->Reset();
+				if (SUCCEEDED(hr)) {
+					hr = m_cmdList->Reset(slot.allocator.get(), nullptr);
+				}
+				if (SUCCEEDED(hr)) {
+					TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+					m_cmdList->CopyResource(target, m_backbuffer12.get());
+					TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+					hr = m_cmdList->Close();
+					if (SUCCEEDED(hr)) {
+						ID3D12CommandList* lists[] = { m_cmdList.get() };
+						m_graphicsQueue->ExecuteCommandLists(1, lists);
+						const UINT64 signalVal = ++m_fenceValue;
+						if (SUCCEEDED(m_graphicsQueue->Signal(m_fence.get(), signalVal))) {
+							slot.fenceValue = signalVal;
+						}
+					}
+				}
+
+				UINT presentFlags = a_flags;
+				if (!m_tearingEnabled || a_syncInterval != 0) {
+					presentFlags &= ~DXGI_PRESENT_ALLOW_TEARING;
+				}
+
+				HRESULT presentHr = S_OK;
+				if (a_params) {
+					presentHr = m_realSwapChain->Present1(a_syncInterval, presentFlags, a_params);
+				} else {
+					presentHr = m_realSwapChain->Present(a_syncInterval, presentFlags);
+				}
+
+				static bool loggedFirst = false;
+				if (!loggedFirst) {
+					loggedFirst = true;
+					logger::info("[Host] D3D11On12: first Present() hr=0x{:08X} removed12=0x{:08X}",
+						static_cast<uint32_t>(presentHr),
+						static_cast<uint32_t>(m_d3d12Device->GetDeviceRemovedReason()));
+				}
+
+				if (Host::Bootstrap::IsActive()) {
+					Host::Bootstrap::FrameTick();
+				}
+
+				m_on12Device->AcquireWrappedResources(&wrappedRes, 1);
+				return presentHr;
+			}
+
+			std::atomic<ULONG> m_refCount{ 1 };
+			std::mutex m_mutex;
+
+			winrt::com_ptr<IDXGISwapChain3> m_realSwapChain;
+			winrt::com_ptr<IDXGISwapChain4> m_realSwapChain4;
+			winrt::com_ptr<ID3D12Device> m_d3d12Device;
+			winrt::com_ptr<ID3D12CommandQueue> m_graphicsQueue;
+			winrt::com_ptr<ID3D11Device> m_d3d11Device;
+			winrt::com_ptr<ID3D11DeviceContext> m_d3d11Context;
+			winrt::com_ptr<ID3D11On12Device> m_on12Device;
+
+			std::vector<winrt::com_ptr<ID3D12Resource>> m_swapChainBuffers;
+			winrt::com_ptr<ID3D12Resource> m_backbuffer12;
+			winrt::com_ptr<ID3D11Texture2D> m_wrappedBackbuffer11;
+
+			std::array<CommandSlot, kCommandSlotCount> m_slots{};
+			UINT m_slotIndex = 0;
+			winrt::com_ptr<ID3D12GraphicsCommandList> m_cmdList;
+			winrt::com_ptr<ID3D12Fence> m_fence;
+			HANDLE m_fenceEvent = nullptr;
+			UINT64 m_fenceValue = 0;
+
+			bool m_tearingEnabled = false;
+		};
+
+		HRESULT WINAPI hk_CreateDXGIFactory(REFIID a_riid, void** a_ppFactory)
+		{
+			if (g_origCreateDXGIFactory) {
+				const HRESULT hr = g_origCreateDXGIFactory(__uuidof(IDXGIFactory4), a_ppFactory);
+				if (SUCCEEDED(hr)) {
+					return hr;
+				}
+				return g_origCreateDXGIFactory(a_riid, a_ppFactory);
+			}
+			return ::CreateDXGIFactory(a_riid, a_ppFactory);
+		}
+
+		HRESULT WINAPI hk_D3D11CreateDeviceAndSwapChain(
+			IDXGIAdapter* a_pAdapter,
+			D3D_DRIVER_TYPE a_driverType,
+			HMODULE a_software,
+			UINT a_flags,
+			const D3D_FEATURE_LEVEL* a_pFeatureLevels,
+			UINT a_featureLevels,
+			UINT a_sdkVersion,
+			const DXGI_SWAP_CHAIN_DESC* a_pSwapChainDesc,
+			IDXGISwapChain** a_ppSwapChain,
+			ID3D11Device** a_ppDevice,
+			D3D_FEATURE_LEVEL* a_pFeatureLevel,
+			ID3D11DeviceContext** a_ppImmediateContext)
+		{
+			// Only intercept the primary engine device+swapchain creation.
+			if (!a_pSwapChainDesc || !a_ppSwapChain || !a_ppDevice || !a_ppImmediateContext || g_interceptedFirstDevice.exchange(true)) {
+				return g_origD3D11CreateDeviceAndSwapChain(
+					a_pAdapter, a_driverType, a_software, a_flags,
+					a_pFeatureLevels, a_featureLevels, a_sdkVersion,
+					a_pSwapChainDesc, a_ppSwapChain, a_ppDevice, a_pFeatureLevel, a_ppImmediateContext);
+			}
+
+			auto fallbackToOriginal = [&](const char* a_reason, HRESULT a_hr = S_OK) {
+				logger::error("[Host] D3D11On12: {} (hr=0x{:08X}), falling back to native D3D11", a_reason, static_cast<uint32_t>(a_hr));
+				Shutdown();
+				return g_origD3D11CreateDeviceAndSwapChain(
+					a_pAdapter, a_driverType, a_software, a_flags,
+					a_pFeatureLevels, a_featureLevels, a_sdkVersion,
+					a_pSwapChainDesc, a_ppSwapChain, a_ppDevice, a_pFeatureLevel, a_ppImmediateContext);
+			};
+
+			if (!Host::CreateOwnDevice(a_pAdapter)) {
+				return fallbackToOriginal("Host::CreateOwnDevice failed");
+			}
+
+			HMODULE d3d11Module = ::GetModuleHandleW(L"d3d11.dll");
+			if (!d3d11Module) {
+				d3d11Module = ::LoadLibraryW(L"d3d11.dll");
+			}
+			auto pfnD3D11On12CreateDevice = d3d11Module
+				? reinterpret_cast<PFN_D3D11ON12_CREATE_DEVICE>(::GetProcAddress(d3d11Module, "D3D11On12CreateDevice"))
+				: nullptr;
+			if (!pfnD3D11On12CreateDevice) {
+				return fallbackToOriginal("D3D11On12CreateDevice export not found");
+			}
+
+			IUnknown* queues[] = { Host::GetGraphicsQueue() };
+			const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+			const UINT on12Flags = (a_flags & ~D3D11_CREATE_DEVICE_DEBUG) | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+
+			D3D_FEATURE_LEVEL createdLevel = D3D_FEATURE_LEVEL_11_1;
+			winrt::com_ptr<ID3D11Device> d3d11Device;
+			winrt::com_ptr<ID3D11DeviceContext> d3d11Context;
+			HRESULT hr = pfnD3D11On12CreateDevice(
+				Host::GetDevice(),
+				on12Flags,
+				levels,
+				static_cast<UINT>(std::size(levels)),
+				queues,
+				1,
+				0,
+				d3d11Device.put(),
+				d3d11Context.put(),
+				&createdLevel);
+			if (FAILED(hr)) {
+				return fallbackToOriginal("D3D11On12CreateDevice failed", hr);
+			}
+
+			winrt::com_ptr<ID3D11On12Device> on12Device;
+			hr = d3d11Device->QueryInterface(IID_PPV_ARGS(on12Device.put()));
+			if (FAILED(hr)) {
+				return fallbackToOriginal("QueryInterface ID3D11On12Device failed", hr);
+			}
+
+			winrt::com_ptr<ID3D11On12Device2> on12Device2;
+			d3d11Device->QueryInterface(IID_PPV_ARGS(on12Device2.put()));
+
+			winrt::com_ptr<ID3D11Device5> d3d11Device5;
+			hr = d3d11Device->QueryInterface(IID_PPV_ARGS(d3d11Device5.put()));
+			if (FAILED(hr)) {
+				return fallbackToOriginal("QueryInterface ID3D11Device5 failed", hr);
+			}
+
+			winrt::com_ptr<IDXGIFactory4> factory4;
+			if (a_pAdapter) {
+				a_pAdapter->GetParent(IID_PPV_ARGS(factory4.put()));
+			}
+			if (!factory4) {
+				hr = ::CreateDXGIFactory2(0, IID_PPV_ARGS(factory4.put()));
+				if (FAILED(hr)) {
+					return fallbackToOriginal("CreateDXGIFactory2 failed", hr);
+				}
+			}
+
+			DXGI_SWAP_CHAIN_DESC1 desc1{};
+			desc1.Width = a_pSwapChainDesc->BufferDesc.Width;
+			desc1.Height = a_pSwapChainDesc->BufferDesc.Height;
+			desc1.Format = StripSrgb(a_pSwapChainDesc->BufferDesc.Format);
+			desc1.Stereo = FALSE;
+			desc1.SampleDesc.Count = 1;
+			desc1.SampleDesc.Quality = 0;
+			desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+			desc1.BufferCount = std::max<UINT>(2u, a_pSwapChainDesc->BufferCount);
+			desc1.Scaling = DXGI_SCALING_STRETCH;
+			desc1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+			desc1.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+			UINT scFlags = 0;
+			if (a_pSwapChainDesc->Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) {
+				scFlags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+			}
+			if (a_pSwapChainDesc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+				scFlags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+			}
+			const bool tearingSupported = CheckTearingSupport(factory4.get());
+			const bool enableTearing = (a_pSwapChainDesc->Windowed != FALSE) && tearingSupported &&
+				((a_pSwapChainDesc->Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0);
+			if (enableTearing) {
+				scFlags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+			}
+			desc1.Flags = scFlags;
+
+			DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenDesc{};
+			DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenPtr = nullptr;
+			if (!a_pSwapChainDesc->Windowed) {
+				fullscreenDesc.RefreshRate = a_pSwapChainDesc->BufferDesc.RefreshRate;
+				fullscreenDesc.ScanlineOrdering = a_pSwapChainDesc->BufferDesc.ScanlineOrdering;
+				fullscreenDesc.Scaling = a_pSwapChainDesc->BufferDesc.Scaling;
+				fullscreenDesc.Windowed = FALSE;
+				fullscreenPtr = &fullscreenDesc;
+			}
+
+			winrt::com_ptr<IDXGISwapChain1> swapChain1;
+			hr = factory4->CreateSwapChainForHwnd(
+				Host::GetGraphicsQueue(),
+				a_pSwapChainDesc->OutputWindow,
+				&desc1,
+				fullscreenPtr,
+				nullptr,
+				swapChain1.put());
+			if (FAILED(hr)) {
+				return fallbackToOriginal("CreateSwapChainForHwnd failed", hr);
+			}
+
+			winrt::com_ptr<IDXGISwapChain3> swapChain3 = swapChain1.try_as<IDXGISwapChain3>();
+			if (!swapChain3) {
+				return fallbackToOriginal("SwapChain is not IDXGISwapChain3");
+			}
+			winrt::com_ptr<IDXGISwapChain4> swapChain4 = swapChain1.try_as<IDXGISwapChain4>();
+
+			// Keep DXGI from hijacking Alt+Enter unexpectedly while we wrap the swapchain.
+			factory4->MakeWindowAssociation(a_pSwapChainDesc->OutputWindow, DXGI_MWA_NO_ALT_ENTER);
+
+			auto* proxy = new SwapChainProxy(
+				swapChain3.get(),
+				swapChain4.get(),
+				Host::GetDevice(),
+				Host::GetGraphicsQueue(),
+				d3d11Device.get(),
+				d3d11Context.get(),
+				on12Device.get(),
+				enableTearing);
+			if (!proxy->Initialize()) {
+				proxy->Release();
+				return fallbackToOriginal("SwapChainProxy::Initialize failed");
+			}
+
+			g_d3d11Device = d3d11Device;
+			g_d3d11Context = d3d11Context;
+			g_on12Device = on12Device;
+			g_on12Device2 = on12Device2;
+
+			if (a_pFeatureLevel) {
+				*a_pFeatureLevel = createdLevel;
+			}
+			*a_ppDevice = d3d11Device.detach();
+			*a_ppImmediateContext = d3d11Context.detach();
+			*a_ppSwapChain = proxy;
+
+			// Initialize CERT's Renderer immediately before returning to Skyrim's InitD3D so that
+			// Hooks::InstallD3D11 is active for every engine render target, texture, and buffer!
+			Host::SetGraphicsQueue(Host::GetGraphicsQueue());
+			RendererSettings rendererSettings{};
+			if (!Renderer::GetSingleton()->Initialize(
+					&rendererSettings,
+					d3d11Device5.get(),
+					Host::GetDevice(),
+					Host::GetGraphicsQueue(),
+					Host::GetComputeQueue(),
+					Host::GetCopyQueue())) {
+				logger::error("[Host] D3D11On12: CERT Renderer::Initialize failed");
+				return S_OK;
+			}
+
+			if (!InitCopyInfrastructure(Host::GetDevice())) {
+				logger::warn("[Host] D3D11On12: copy infrastructure unavailable");
+			}
+
+			g_active = true;
+			logger::info("[Host] D3D11On12 initialized: {}x{}, format={}, tearing={}, on12Device2={}, CERT Renderer initialized early",
+				desc1.Width, desc1.Height, static_cast<int>(desc1.Format), enableTearing, g_on12Device2 != nullptr);
+
+			return S_OK;
+		}
+	}
+
+	void InstallHooks()
+	{
+		if (g_hooksInstalled.exchange(true)) {
+			return;
+		}
+
+		const auto origFactory = SKSE::PatchIAT(hk_CreateDXGIFactory, "dxgi.dll", "CreateDXGIFactory");
+		const auto origD3D11 = SKSE::PatchIAT(hk_D3D11CreateDeviceAndSwapChain, "d3d11.dll", "D3D11CreateDeviceAndSwapChain");
+
+		g_origCreateDXGIFactory = reinterpret_cast<decltype(&CreateDXGIFactory)>(origFactory);
+		g_origD3D11CreateDeviceAndSwapChain = reinterpret_cast<decltype(&D3D11CreateDeviceAndSwapChain)>(origD3D11);
+
+		logger::info("[Host] D3D11On12 IAT hooks installed: CreateDXGIFactory={}, D3D11CreateDeviceAndSwapChain={}",
+			g_origCreateDXGIFactory != nullptr, g_origD3D11CreateDeviceAndSwapChain != nullptr);
+	}
+
+	bool IsActive()
+	{
+		return g_active.load(std::memory_order_acquire);
+	}
+
+	ID3D11On12Device* GetOn12Device()
+	{
+		return g_on12Device.get();
+	}
+
+	ID3D11On12Device2* GetOn12Device2()
+	{
+		return g_on12Device2.get();
+	}
+
+	ID3D11DeviceContext* GetImmediateContext()
+	{
+		return g_d3d11Context.get();
+	}
+
+	bool CopyTextureToD3D12(ID3D11Resource* a_src11, ID3D12Resource** a_outDst12, const char* a_debugName)
+	{
+		if (!a_outDst12) {
+			return false;
+		}
+		*a_outDst12 = nullptr;
+
+		auto* d3d12Device = Host::GetDevice();
+		auto* graphicsQueue = Host::GetGraphicsQueue();
+		if (!g_active.load(std::memory_order_acquire) || !g_on12Device2 || !a_src11 || !d3d12Device || !graphicsQueue || !g_copyCmdList || !g_copyFence) {
+			return false;
+		}
+
+		const char* label = a_debugName ? a_debugName : "Texture";
+		std::scoped_lock lock(g_copyMutex);
+
+		const UINT64 completedFence = g_copyFence->GetCompletedValue();
+		std::erase_if(g_pendingCopySources, [completedFence](const PendingCopySource& entry) {
+			return entry.fenceValue <= completedFence;
+		});
+
+		winrt::com_ptr<ID3D12Resource> src12;
+		HRESULT hr = g_on12Device2->UnwrapUnderlyingResource(a_src11, graphicsQueue, IID_PPV_ARGS(src12.put()));
+		if (FAILED(hr) || !src12) {
+			static std::atomic<int> s_unwrapErrCount{ 0 };
+			if (s_unwrapErrCount.fetch_add(1) < 10) {
+				const HRESULT d3d12Removed = d3d12Device->GetDeviceRemovedReason();
+				logger::error("[Host] D3D11On12: UnwrapUnderlyingResource failed for {} (hr=0x{:08X}, d3d12Removed=0x{:08X})",
+					label, static_cast<uint32_t>(hr), static_cast<uint32_t>(d3d12Removed));
+			}
+			return false;
+		}
+
+		const D3D12_RESOURCE_DESC srcDesc = src12->GetDesc();
+		if (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || srcDesc.SampleDesc.Count > 1) {
+			g_on12Device2->ReturnUnderlyingResource(a_src11, 0, nullptr, nullptr);
+			return false;
+		}
+
+		D3D12_HEAP_PROPERTIES heapProps{};
+		heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+		D3D12_RESOURCE_DESC dstDesc = srcDesc;
+		dstDesc.Alignment = 0;
+		dstDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		dstDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+		winrt::com_ptr<ID3D12Resource> dst12;
+		hr = d3d12Device->CreateCommittedResource(
+			&heapProps,
+			D3D12_HEAP_FLAG_NONE,
+			&dstDesc,
+			D3D12_RESOURCE_STATE_COPY_DEST,
+			nullptr,
+			IID_PPV_ARGS(dst12.put()));
+		if (FAILED(hr) || !dst12) {
+			static std::atomic<int> s_allocErrCount{ 0 };
+			if (s_allocErrCount.fetch_add(1) < 10) {
+				logger::error("[Host] D3D11On12: CreateCommittedResource copy target failed for {} (hr=0x{:08X}, {}x{}, fmt={})",
+					label, static_cast<uint32_t>(hr), dstDesc.Width, dstDesc.Height, static_cast<int>(dstDesc.Format));
+			}
+			g_on12Device2->ReturnUnderlyingResource(a_src11, 0, nullptr, nullptr);
+			return false;
+		}
+
+		auto& slot = g_copySlots[g_copySlotIndex];
+		g_copySlotIndex = (g_copySlotIndex + 1) % kCopySlotCount;
+		WaitForCopyFenceValue(slot.fenceValue);
+
+		hr = slot.allocator->Reset();
+		if (SUCCEEDED(hr)) {
+			hr = g_copyCmdList->Reset(slot.allocator.get(), nullptr);
+		}
+		if (FAILED(hr)) {
+			logger::error("[Host] D3D11On12: failed to reset copy command list for {} (hr=0x{:08X})", label, static_cast<uint32_t>(hr));
+			g_on12Device2->ReturnUnderlyingResource(a_src11, 0, nullptr, nullptr);
+			return false;
+		}
+
+		TransitionResource(g_copyCmdList.get(), src12.get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+		g_copyCmdList->CopyResource(dst12.get(), src12.get());
+		TransitionResource(g_copyCmdList.get(), src12.get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+		TransitionResource(
+			g_copyCmdList.get(),
+			dst12.get(),
+			D3D12_RESOURCE_STATE_COPY_DEST,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+		hr = g_copyCmdList->Close();
+		if (FAILED(hr)) {
+			logger::error("[Host] D3D11On12: copy command list Close failed for {} (hr=0x{:08X})", label, static_cast<uint32_t>(hr));
+			g_on12Device2->ReturnUnderlyingResource(a_src11, 0, nullptr, nullptr);
+			return false;
+		}
+
+		ID3D12CommandList* lists[] = { g_copyCmdList.get() };
+		graphicsQueue->ExecuteCommandLists(1, lists);
+
+		UINT64 fenceVal = ++g_copyFenceValue;
+		hr = graphicsQueue->Signal(g_copyFence.get(), fenceVal);
+		if (FAILED(hr)) {
+			logger::error("[Host] D3D11On12: copy queue Signal failed for {} (hr=0x{:08X})", label, static_cast<uint32_t>(hr));
+			g_on12Device2->ReturnUnderlyingResource(a_src11, 0, nullptr, nullptr);
+			return false;
+		}
+		slot.fenceValue = fenceVal;
+
+		ID3D12Fence* fencePtr = g_copyFence.get();
+		hr = g_on12Device2->ReturnUnderlyingResource(a_src11, 1, &fenceVal, &fencePtr);
+		if (FAILED(hr)) {
+			logger::warn("[Host] D3D11On12: ReturnUnderlyingResource failed for {} (hr=0x{:08X})", label, static_cast<uint32_t>(hr));
+		}
+
+		g_pendingCopySources.push_back({ fenceVal, std::move(src12) });
+		*a_outDst12 = dst12.detach();
+		return true;
+	}
+
+	void FlushD3D11()
+	{
+		if (g_active.load(std::memory_order_acquire) && g_d3d11Context) {
+			g_d3d11Context->Flush();
+		}
+	}
+
+	void Shutdown()
+	{
+		g_active = false;
+		ShutdownCopyInfrastructure();
+		g_on12Device2 = nullptr;
+		g_on12Device = nullptr;
+		g_d3d11Context = nullptr;
+		g_d3d11Device = nullptr;
+	}
+}
