@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <PCH.h>
 
@@ -21,6 +21,8 @@ namespace Pass
 		// One-shot readback of the atomic light counter: proves whether any light lists are built.
 		nvrhi::BufferHandle m_ReadbackBuffer;
 		bool m_ReadbackPending = false;
+		nvrhi::BufferHandle m_LightReadback;
+		bool m_LightReadbackPending = false;
 
 	public:
 		InstanceLightCulling(Renderer* renderer);

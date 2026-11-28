@@ -126,6 +126,23 @@ namespace Pass
 			m_ReadbackPending = false;
 		}
 
+		// Dump the first light the shader will see: shows whether colour/fade/radius/position on
+		// the GPU are sane, which is where a "no local light" frame usually breaks.
+		if (debugCull && m_LightReadbackPending && m_LightReadback) {
+			if (void* mapped = GetRenderer()->GetDevice()->mapBuffer(m_LightReadback, nvrhi::CpuAccessMode::Read)) {
+				const auto* data = static_cast<const float*>(mapped);
+				logger::info("[Cull] light0: pos=({:.1f},{:.1f},{:.1f}) invRadius={:.6f} colorHalf0=0x{:04X} colorHalf1=0x{:04X} radiusHalf=0x{:04X} fade={:.4f} typeFlags=0x{:04X}",
+					data[0], data[1], data[2], data[3],
+					*reinterpret_cast<const std::uint32_t*>(&data[4]) & 0xFFFF,
+					(*reinterpret_cast<const std::uint32_t*>(&data[4]) >> 16) & 0xFFFF,
+					*reinterpret_cast<const std::uint32_t*>(&data[8]) & 0xFFFF,
+					data[12],
+					*reinterpret_cast<const std::uint32_t*>(&data[13]) & 0xFFFF);
+				GetRenderer()->GetDevice()->unmapBuffer(m_LightReadback);
+			}
+			m_LightReadbackPending = false;
+		}
+
 		const uint32_t numInstances = sceneGraph->GetNumInstancesFrame();
 		if (numInstances == 0 || !m_ComputePipeline)
 			return;
@@ -165,6 +182,18 @@ namespace Pass
 			if (m_ReadbackBuffer) {
 				commandList->copyBuffer(m_ReadbackBuffer, 0, sceneGraph->GetInstanceLightCounter(), 0, 4);
 				m_ReadbackPending = true;
+			}
+			if (!m_LightReadback) {
+				nvrhi::BufferDesc desc{};
+				desc.byteSize = 256;
+				desc.setCpuAccess(nvrhi::CpuAccessMode::Read);
+				desc.enableAutomaticStateTracking(nvrhi::ResourceStates::CopyDest);
+				desc.debugName = "First Light Readback";
+				m_LightReadback = GetRenderer()->GetDevice()->createBuffer(desc);
+			}
+			if (m_LightReadback) {
+				commandList->copyBuffer(m_LightReadback, 0, sceneGraph->GetLightBuffer(), 0, 64);
+				m_LightReadbackPending = true;
 			}
 		}
 	}
