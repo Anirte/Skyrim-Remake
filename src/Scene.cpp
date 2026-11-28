@@ -657,7 +657,7 @@ void Scene::EnsureFallbackSkyHemisphere(nvrhi::ICommandList* a_commandList)
 		.setWidth(1)
 		.setHeight(1)
 		.setMipLevels(1)
-		.setFormat(nvrhi::Format::RGBA16_FLOAT)
+		.setFormat(nvrhi::Format::RGBA32_FLOAT)
 		.enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource)
 		.setDebugName("Fallback Sky Hemisphere (no CS)");
 	m_FallbackSkyTexture = renderer->GetDevice()->createTexture(desc);

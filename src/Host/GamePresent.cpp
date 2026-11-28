@@ -117,6 +117,13 @@ namespace Host::GamePresent
 			}
 
 			g_bindingSet = nullptr;
+
+			// The engine may have configured a linear (HDR) colour space on its swapchain; our
+			// tonemapped LDR output must be presented as sRGB-like gamma 2.2 or it looks dark and tinted.
+			if (SUCCEEDED(a_swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) {
+				logger::info("[Host] game present: swapchain colour space set to RGB_FULL_G22_NONE_P709");
+			}
+
 			logger::info("[Host] game present ready: {}x{}, {} swapchain buffers", g_width, g_height, desc.BufferCount);
 			return true;
 		}
