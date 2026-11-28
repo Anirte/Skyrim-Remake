@@ -97,6 +97,18 @@ namespace Host::Preview
 				return false;
 			}
 
+			// CERT writes raw linear HDR (RGBA16_FLOAT). The default colour space of a 16F flip
+			// swapchain is gamma-encoded, which makes the image look almost black. scRGB tells
+			// Windows the values are linear and it tone-maps them for the display.
+			UINT colorSpaceSupport = 0;
+			if (SUCCEEDED(g_swapChain->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &colorSpaceSupport)) &&
+				(colorSpaceSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+				const HRESULT colorSpaceHr = g_swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+				logger::info("[Host] preview swapchain colour space: scRGB hr=0x{:08X}", static_cast<uint32_t>(colorSpaceHr));
+			} else {
+				logger::warn("[Host] preview swapchain does not support scRGB colour space; image may look dark");
+			}
+
 			return true;
 		}
 
