@@ -3,6 +3,8 @@
 #include "Scene.h"
 #include "SceneGraph.h"
 #include "Util.h"
+#include "DeveloperSettings.h"
+#include "DeveloperSettings.h"
 
 namespace Pass
 {
@@ -91,8 +93,38 @@ namespace Pass
 		auto* sceneGraph = scene->GetSceneGraph();
 
 		// Per-instance lists are ignored by the shaders when all lights are evaluated globally.
-		if (scene->m_Settings.ExperimentalSettings.GlobalLights)
+		if (scene->m_Settings.ExperimentalSettings.GlobalLights) {
+			if (DeveloperSettings::Get().debugCull) {
+				static bool loggedGlobal = false;
+				if (!loggedGlobal) {
+					loggedGlobal = true;
+					logger::info("[Cull] skipped: GlobalLights is on (lights={})", sceneGraph->GetLights().size());
+				}
+			}
 			return;
+		}
+
+		const bool debugCull = DeveloperSettings::Get().debugCull;
+		static bool loggedOnce = false;
+		if (debugCull && !loggedOnce) {
+			loggedOnce = true;
+			logger::info("[Cull] execute: instances={} lights={} pipeline={}",
+				sceneGraph->GetNumInstancesFrame(), sceneGraph->GetLights().size(), m_ComputePipeline ? 1 : 0);
+		}
+
+		// One-shot readback of the previous frame's counter: proves whether per-instance light
+		// lists are built at all (without them point lights contribute nothing).
+		if (debugCull && m_ReadbackPending && m_ReadbackBuffer) {
+			if (void* mapped = GetRenderer()->GetDevice()->mapBuffer(m_ReadbackBuffer, nvrhi::CpuAccessMode::Read)) {
+				const auto total = *static_cast<std::uint32_t*>(mapped);
+				GetRenderer()->GetDevice()->unmapBuffer(m_ReadbackBuffer);
+				static std::uint32_t probeFrame = 0;
+				if ((probeFrame++ % 60) == 0) {
+					logger::info("[Cull] totalLightRefs={} lights={}", total, sceneGraph->GetLights().size());
+				}
+			}
+			m_ReadbackPending = false;
+		}
 
 		const uint32_t numInstances = sceneGraph->GetNumInstancesFrame();
 		if (numInstances == 0 || !m_ComputePipeline)
@@ -120,5 +152,20 @@ namespace Pass
 
 		const uint32_t threadGroups = Util::Math::DivideRoundUp(numInstances, kThreadGroupSize);
 		commandList->dispatch(threadGroups, 1, 1);
+
+		if (debugCull) {
+			if (!m_ReadbackBuffer) {
+				nvrhi::BufferDesc desc{};
+				desc.byteSize = 16;
+				desc.setCpuAccess(nvrhi::CpuAccessMode::Read);
+				desc.enableAutomaticStateTracking(nvrhi::ResourceStates::CopyDest);
+				desc.debugName = "Instance Light Counter Readback";
+				m_ReadbackBuffer = GetRenderer()->GetDevice()->createBuffer(desc);
+			}
+			if (m_ReadbackBuffer) {
+				commandList->copyBuffer(m_ReadbackBuffer, 0, sceneGraph->GetInstanceLightCounter(), 0, 4);
+				m_ReadbackPending = true;
+			}
+		}
 	}
 }

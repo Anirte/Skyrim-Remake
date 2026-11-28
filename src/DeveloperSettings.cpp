@@ -1,4 +1,4 @@
-﻿#include "DeveloperSettings.h"
+#include "DeveloperSettings.h"
 
 #include <format>
 
@@ -61,6 +61,7 @@ void DeveloperSettings::Load()
 	filterFakeLights = getInt(L"Lights", L"FilterFakeLights", 1) != 0;
 	unlimitedShadowLights = getInt(L"Lights", L"UnlimitedShadowLights", 1) != 0;
 	fallbackISL = getInt(L"Lights", L"FallbackISL", 1) != 0;
+	debugCull = getInt(L"Lights", L"DebugCull", 0) != 0;
 
 	forceWindowActive = getInt(L"Window", L"ForceActive", 0) != 0;
 
@@ -71,7 +72,8 @@ void DeveloperSettings::Load()
 	hostExposurePermille = getInt(L"Host", L"Exposure", 1000);
 
 	logger::info(
-		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} mcp={} pollMs={}",
+		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} mcp={} pollMs={} "
+		"filterFake={} fallbackISL={} debugCull={} ambientPermille={} exposurePermille={}",
 		stl::utf16_to_utf8(iniPath).value_or("<unicode error>"),
 		lightStatsEnabled,
 		lightStatsLogIntervalFrames,
@@ -79,5 +81,10 @@ void DeveloperSettings::Load()
 		lightStatsDumpOnLoad,
 		runRuleSelfTest,
 		mcpEnabled,
-		mcpPollIntervalMs);
+		mcpPollIntervalMs,
+		filterFakeLights,
+		fallbackISL,
+		debugCull,
+		hostAmbientPermille,
+		hostExposurePermille);
 }

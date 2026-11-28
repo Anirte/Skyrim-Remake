@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <PCH.h>
 
@@ -17,6 +17,10 @@ namespace Pass
 
 		eastl::array<nvrhi::BindingSetHandle, Constants::MAX_FRAMES_IN_FLIGHT> m_BindingSets;
 		eastl::array<bool, Constants::MAX_FRAMES_IN_FLIGHT> m_BindingSetDirty {};
+
+		// One-shot readback of the atomic light counter: proves whether any light lists are built.
+		nvrhi::BufferHandle m_ReadbackBuffer;
+		bool m_ReadbackPending = false;
 
 	public:
 		InstanceLightCulling(Renderer* renderer);

@@ -30,6 +30,7 @@ public:
 	bool filterFakeLights = true;       // drop vanilla fake ambient/bounce fills from the renderer
 	bool unlimitedShadowLights = true;  // do not drop shadow lights that got no vanilla shadow slot
 	bool fallbackISL = true;            // without CS: give local lights inverse-square falloff ourselves
+	bool debugCull = false;             // log per-frame instance light culling results
 
 	// [Window] keep the game "active" while its window is not focused (see Window/WindowActive.h)
 	bool forceWindowActive = false;
