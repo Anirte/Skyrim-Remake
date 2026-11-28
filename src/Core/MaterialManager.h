@@ -59,6 +59,7 @@ public:
 
 	inline nvrhi::IBuffer* GetBuffer() const { return m_Buffer; }
 	inline auto& GetDescriptors() const { return m_Descriptors; }
+	inline size_t GetMaterialCount() const { return m_Material.size(); }
 
 	eastl::shared_ptr<MaterialBase> Get(RE::BSShaderProperty* shaderProperty);
 	void Release(uint64_t offset, size_t size);

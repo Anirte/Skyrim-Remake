@@ -263,6 +263,9 @@ public:
 
 	auto GetMaterial(RE::BSShaderProperty* shaderProperty) { return m_MaterialManager->Get(shaderProperty); }
 
+	// Diagnostics: how many distinct materials/textures the scene graph has gathered.
+	std::uint32_t GetMaterialCount() const { return m_MaterialManager ? static_cast<std::uint32_t>(m_MaterialManager->GetMaterialCount()) : 0u; }
+
 	inline auto& GetLandLODMeshUpdates() { return m_LandLODMeshUpdates; }
 
 	inline auto& GetLights() { return m_Lights; }

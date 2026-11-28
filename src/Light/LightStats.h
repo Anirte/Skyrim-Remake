@@ -21,6 +21,13 @@ struct LightFrameStats
 	std::uint32_t truncated = 0;           // entries lost to the LIGHTS_MAX overflow
 	float updateLightsMs = 0.0f;
 	std::uint32_t cellFormID = 0;
+
+	// Light data that the path tracer actually receives. Comparing these numbers with and without
+	// Community Shaders shows whether a missing data provider is what makes the frame dark.
+	float intensityAvg = 0.0f;      // mean of max(r,g,b) * fade over active lights
+	float intensityMax = 0.0f;
+	float radiusAvg = 0.0f;
+	std::uint32_t intensitySamples = 0;  // active lights the averages were computed over
 };
 
 // One row of the light dump CSV: everything needed to review a light by hand.

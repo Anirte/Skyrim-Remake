@@ -121,7 +121,11 @@ namespace Host::Bootstrap
 			Settings settings{};
 			settings.Enabled = true;
 			settings.GeneralSettings.Mode = Mode::PathTracing;
-			settings.GeneralSettings.Denoiser = Denoiser::NRD_Relax;
+			switch (DeveloperSettings::Get().hostDenoiser) {
+			case 0: settings.GeneralSettings.Denoiser = Denoiser::None; break;
+			case 2: settings.GeneralSettings.Denoiser = Denoiser::NRD_Reblur; break;
+			default: settings.GeneralSettings.Denoiser = Denoiser::NRD_Relax; break;
+			}
 			Scene::GetSingleton()->UpdateSettings(settings);
 
 			logger::info("[Host] bootstrap: CERT renderer initialized ({}) resolution {}x{}",

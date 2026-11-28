@@ -261,6 +261,15 @@ std::vector<std::string> McpBridge::BuildStatusLines() const
 		lines.push_back(std::format("activeShadowLights={}", stats.activeShadowLights));
 		lines.push_back(std::format("slotlessShadow={}", stats.slotlessShadow));
 		lines.push_back(std::format("wouldFilter={}", stats.wouldFilter));
+		// Data that Community Shaders supplies in its mode. Zero/absent values here explain a dark
+		// frame in bootstrap mode (see DROP_CS_PLAN.md).
+		lines.push_back(std::format("lightIntensityAvg={:.3f}", stats.intensityAvg));
+		lines.push_back(std::format("lightIntensityMax={:.3f}", stats.intensityMax));
+		lines.push_back(std::format("lightRadiusAvg={:.0f}", stats.radiusAvg));
+		lines.push_back(std::format("materials={}", sceneGraph->GetMaterialCount()));
+		lines.push_back(std::format("meshes={}", static_cast<std::uint32_t>(sceneGraph->GetDirectMeshes().size())));
+		lines.push_back(std::format("instances={}", static_cast<std::uint32_t>(sceneGraph->GetOwnerClusters().size() + sceneGraph->GetOrphanClusters().size())));
+		lines.push_back(std::format("skyHemi={}", scene->GetSkyHemiTexture() ? 1 : 0));
 		lines.push_back(std::format("lightCellID=0x{:08X}", stats.cellFormID));
 		lines.push_back(std::format("updateLightsMs={:.3f}", stats.updateLightsMs));
 	}

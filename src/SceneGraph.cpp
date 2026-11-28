@@ -497,6 +497,17 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 				lightData.Flags |= LightFlags::LinearLight;
 #endif
 
+			// Diagnostics: what the path tracer actually receives for this light. Comparing these
+			// numbers with and without Community Shaders shows whether a missing data provider is
+			// what makes the frame dark.
+			if (light.m_Active) {
+				const float intensity = std::max({ lightData.Color.x, lightData.Color.y, lightData.Color.z }) * lightData.Fade;
+				++stats.intensitySamples;
+				stats.intensityAvg += intensity;
+				stats.intensityMax = std::max(stats.intensityMax, intensity);
+				stats.radiusAvg += lightData.Radius;
+			}
+
 			if (light.m_Active)
 				lightData.Flags |= LightFlags::Active;
 		}
@@ -586,12 +597,18 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 	const auto updateEnd = std::chrono::high_resolution_clock::now();
 	stats.updateLightsMs = std::chrono::duration<float, std::milli>(updateEnd - updateStart).count();
 
+	if (stats.intensitySamples > 0) {
+		stats.intensityAvg /= static_cast<float>(stats.intensitySamples);
+		stats.radiusAvg /= static_cast<float>(stats.intensitySamples);
+	}
+
 	if (dev.lightStatsEnabled) {
 		const std::uint32_t interval = dev.lightStatsLogIntervalFrames > 0 ? dev.lightStatsLogIntervalFrames : 300u;
 		if ((m_LightStatsFrameCounter % interval) == 0) {
 			logger::info(
 				"[LightStats] cell=0x{:08X} activeLights={} shadowLights={} tracked={} written={} active={} "
-				"slotlessShadow={} maskSlots={}/{}/{}/{} maskOther={} wouldFilter={} dynamic={} truncated={} updateLights={:.3f} ms",
+				"slotlessShadow={} maskSlots={}/{}/{}/{} maskOther={} wouldFilter={} dynamic={} truncated={} "
+				"intensityAvg={:.3f} intensityMax={:.3f} radiusAvg={:.0f} updateLights={:.3f} ms",
 				stats.cellFormID,
 				stats.activeLights,
 				stats.activeShadowLights,
@@ -607,6 +624,9 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 				stats.wouldFilter,
 				stats.dynamicLights,
 				stats.truncated,
+				stats.intensityAvg,
+				stats.intensityMax,
+				stats.radiusAvg,
 				stats.updateLightsMs);
 		}
 		++m_LightStatsFrameCounter;

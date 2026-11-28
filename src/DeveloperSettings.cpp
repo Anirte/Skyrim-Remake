@@ -65,6 +65,7 @@ void DeveloperSettings::Load()
 
 	hostPreview = getInt(L"Host", L"Preview", 0) != 0;
 	hostBootstrap = getInt(L"Host", L"Bootstrap", 0) != 0;
+	hostDenoiser = getInt(L"Host", L"Denoiser", 1);
 
 	logger::info(
 		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} mcp={} pollMs={}",
