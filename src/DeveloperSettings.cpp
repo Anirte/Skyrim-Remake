@@ -1,4 +1,4 @@
-#include "DeveloperSettings.h"
+﻿#include "DeveloperSettings.h"
 
 #include <format>
 
@@ -70,6 +70,7 @@ void DeveloperSettings::Load()
 	hostDenoiser = getInt(L"Host", L"Denoiser", 1);
 	hostAmbientPermille = getInt(L"Host", L"AmbientFallback", 80);
 	hostExposurePermille = getInt(L"Host", L"Exposure", 1000);
+	gamePresent = getInt(L"Host", L"GamePresent", 0) != 0;
 
 	logger::info(
 		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} mcp={} pollMs={} "

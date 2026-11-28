@@ -40,6 +40,7 @@ public:
 	int hostDenoiser = 1;       // 0=None, 1=NRD_Relax, 2=NRD_Reblur (bootstrap mode)
 	int hostAmbientPermille = 80;  // fallback sky ambient when Community Shaders is absent (per mille)
 	int hostExposurePermille = 1000;  // tonemap exposure for the host preview (per mille)
+	bool gamePresent = false;          // present CERT's frame in the game window instead of the engine frame
 
 private:
 	static std::wstring GetINIPath();

@@ -1,7 +1,9 @@
 #include "D3D11On12.h"
 #include "Bootstrap.h"
+#include "GamePresent.h"
 #include "HostContext.h"
 #include "Renderer.h"
+#include "DeveloperSettings.h"
 
 #include <dxgi1_6.h>
 #include <d3d12.h>
@@ -656,6 +658,29 @@ namespace Host::D3D11On12
 				ID3D11Resource* wrappedRes = m_wrappedBackbuffer11.get();
 				m_on12Device->ReleaseWrappedResources(&wrappedRes, 1);
 				m_d3d11Context->Flush();
+
+				// Present CERT's own frame when Community Shaders is not driving the renderer: render
+				// the PT frame, tonemap it into the game swapchain and present instead of the engine frame.
+				if (DeveloperSettings::Get().gamePresent && Host::Bootstrap::IsActive()) {
+					Host::Bootstrap::FrameTick();
+					if (Host::GamePresent::TonemapToBackbuffer(m_realSwapChain.get(), m_d3d12Device.get(), m_graphicsQueue.get())) {
+						UINT certFlags = a_flags;
+						if (!m_tearingEnabled || a_syncInterval != 0) {
+							certFlags &= ~DXGI_PRESENT_ALLOW_TEARING;
+						}
+						const HRESULT certHr = a_params
+							? m_realSwapChain->Present1(a_syncInterval, certFlags, a_params)
+							: m_realSwapChain->Present(a_syncInterval, certFlags);
+						static bool loggedCertPresent = false;
+						if (!loggedCertPresent) {
+							loggedCertPresent = true;
+							logger::info("[Host] game window presents CERT frame: hr=0x{:08X}", static_cast<std::uint32_t>(certHr));
+						}
+						ID3D11Resource* certRes = m_wrappedBackbuffer11.get();
+						m_on12Device->AcquireWrappedResources(&certRes, 1);
+						return certHr;
+					}
+				}
 
 				const UINT bbIndex = m_realSwapChain->GetCurrentBackBufferIndex();
 				ID3D12Resource* target = m_swapChainBuffers[bbIndex].get();
