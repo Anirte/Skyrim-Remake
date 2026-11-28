@@ -1,7 +1,8 @@
-#include "Preview.h"
+﻿#include "Preview.h"
 #include "HostContext.h"
 #include "DeveloperSettings.h"
 #include "Renderer.h"
+#include "ShaderUtils.h"
 
 #include <dxgi1_6.h>
 
@@ -12,9 +13,24 @@ namespace Host::Preview
 		HWND g_window = nullptr;
 		winrt::com_ptr<IDXGISwapChain3> g_swapChain;
 		std::vector<nvrhi::TextureHandle> g_backbuffers;
+		std::vector<nvrhi::BindingSetHandle> g_bindingSets;
+		// Swapchain buffers are created by DXGI without D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+		// so they cannot be UAV targets: the tonemap writes here and the result is copied to the
+		// backbuffer.
+		nvrhi::TextureHandle g_tonemapTarget;
 		uint32_t g_width = 0;
 		uint32_t g_height = 0;
 		bool g_ready = false;
+
+		nvrhi::BindingLayoutHandle g_bindingLayout;
+		nvrhi::ComputePipelineHandle g_pipeline;
+		nvrhi::BufferHandle g_constantBuffer;
+
+		struct TonemapConstants
+		{
+			float exposure;
+			float padding[3];
+		};
 
 		LRESULT CALLBACK WindowProc(HWND a_window, UINT a_message, WPARAM a_wParam, LPARAM a_lParam)
 		{
@@ -47,9 +63,16 @@ namespace Host::Preview
 				classRegistered = true;
 			}
 
-			g_window = ::CreateWindowExW(0, className, L"CERT host preview (step 2: own swapchain)",
-				0,
-				CW_USEDEFAULT, CW_USEDEFAULT, static_cast<int>(a_width), static_cast<int>(a_height),
+			// Size the window so its CLIENT area matches the render resolution exactly (otherwise the
+			// preview shows black bands around the image).
+			RECT rect{ 0, 0, static_cast<LONG>(a_width), static_cast<LONG>(a_height) };
+			::AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
+			const int windowWidth = rect.right - rect.left;
+			const int windowHeight = rect.bottom - rect.top;
+
+			g_window = ::CreateWindowExW(0, className, L"CERT host preview",
+				WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME,
+				CW_USEDEFAULT, CW_USEDEFAULT, windowWidth, windowHeight,
 				nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 			if (!g_window) {
 				logger::error("[Host] CreateWindowExW failed, error {}", ::GetLastError());
@@ -78,7 +101,7 @@ namespace Host::Preview
 			DXGI_SWAP_CHAIN_DESC1 desc{};
 			desc.Width = a_width;
 			desc.Height = a_height;
-			desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;  // matches CERT's final RGBA16_FLOAT image
+			desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;  // tonemapped LDR
 			desc.SampleDesc.Count = 1;
 			desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 			desc.BufferCount = 2;
@@ -95,18 +118,6 @@ namespace Host::Preview
 			if (!g_swapChain) {
 				logger::error("[Host] swapchain is not IDXGISwapChain3");
 				return false;
-			}
-
-			// CERT writes raw linear HDR (RGBA16_FLOAT). The default colour space of a 16F flip
-			// swapchain is gamma-encoded, which makes the image look almost black. scRGB tells
-			// Windows the values are linear and it tone-maps them for the display.
-			UINT colorSpaceSupport = 0;
-			if (SUCCEEDED(g_swapChain->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &colorSpaceSupport)) &&
-				(colorSpaceSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
-				const HRESULT colorSpaceHr = g_swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
-				logger::info("[Host] preview swapchain colour space: scRGB hr=0x{:08X}", static_cast<uint32_t>(colorSpaceHr));
-			} else {
-				logger::warn("[Host] preview swapchain does not support scRGB colour space; image may look dark");
 			}
 
 			return true;
@@ -130,7 +141,7 @@ namespace Host::Preview
 				nvrhi::TextureDesc textureDesc{};
 				textureDesc.width = g_width;
 				textureDesc.height = g_height;
-				textureDesc.format = nvrhi::Format::RGBA16_FLOAT;
+				textureDesc.format = nvrhi::Format::RGBA8_UNORM;
 				textureDesc.isRenderTarget = true;
 				textureDesc.dimension = nvrhi::TextureDimension::Texture2D;
 				textureDesc.enableAutomaticStateTracking(nvrhi::ResourceStates::Present);
@@ -144,6 +155,51 @@ namespace Host::Preview
 				g_backbuffers.push_back(handle);
 			}
 			return true;
+		}
+
+		bool CreateTonemapPipeline()
+		{
+			auto* renderer = Renderer::GetSingleton();
+			auto* device = renderer->GetDevice();
+			if (!device) {
+				return false;
+			}
+
+			nvrhi::BindingLayoutDesc layoutDesc;
+			layoutDesc.visibility = nvrhi::ShaderType::Compute;
+			layoutDesc.bindings = {
+				nvrhi::BindingLayoutItem::VolatileConstantBuffer(0),
+				nvrhi::BindingLayoutItem::Texture_SRV(0),
+				nvrhi::BindingLayoutItem::Texture_UAV(0)
+			};
+			g_bindingLayout = device->createBindingLayout(layoutDesc);
+			if (!g_bindingLayout) {
+				return false;
+			}
+
+			winrt::com_ptr<IDxcBlob> shaderBlob;
+			try {
+				ShaderUtils::CompileShader(shaderBlob, L"data/shaders/Tonemap.hlsl", {}, ShaderStage::Compute, L"main");
+			} catch (const std::exception& e) {
+				logger::error("[Host] preview tonemap shader failed to compile: {}", e.what());
+				return false;
+			}
+			if (!shaderBlob) {
+				return false;
+			}
+
+			auto computeShader = device->createShader({ nvrhi::ShaderType::Compute, "", "main" }, shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize());
+			auto pipelineDesc = nvrhi::ComputePipelineDesc()
+				.setComputeShader(computeShader)
+				.addBindingLayout(g_bindingLayout);
+			g_pipeline = device->createComputePipeline(pipelineDesc);
+			if (!g_pipeline) {
+				return false;
+			}
+
+			g_constantBuffer = device->createBuffer(nvrhi::utils::CreateVolatileConstantBufferDesc(
+				sizeof(TonemapConstants), "Host preview tonemap constants", 16));
+			return g_constantBuffer != nullptr;
 		}
 	}
 
@@ -180,9 +236,29 @@ namespace Host::Preview
 		if (g_backbuffers.empty() && !CreateBackBufferHandles()) {
 			return false;
 		}
+		if (!g_tonemapTarget) {
+			nvrhi::TextureDesc targetDesc{};
+			targetDesc.width = g_width;
+			targetDesc.height = g_height;
+			targetDesc.format = nvrhi::Format::RGBA8_UNORM;
+			targetDesc.isUAV = true;
+			targetDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+			targetDesc.keepInitialState = false;
+			targetDesc.dimension = nvrhi::TextureDimension::Texture2D;
+			targetDesc.setDebugName("Host preview tonemap target");
+			g_tonemapTarget = renderer->GetDevice()->createTexture(targetDesc);
+			g_bindingSets.clear();
+			if (!g_tonemapTarget) {
+				logger::error("[Host] failed to create preview tonemap target");
+				return false;
+			}
+		}
+		if (!g_pipeline && !CreateTonemapPipeline()) {
+			return false;
+		}
 
 		g_ready = true;
-		logger::info("[Host] preview window ready: {}x{}, own swapchain, format R16G16B16A16_FLOAT", g_width, g_height);
+		logger::info("[Host] preview window ready: {}x{} client, tonemapped LDR swapchain", g_width, g_height);
 		return true;
 	}
 
@@ -202,7 +278,34 @@ namespace Host::Preview
 			return;
 		}
 
-		a_commandList->copyTexture(g_backbuffers[index], nvrhi::TextureSlice(), main, nvrhi::TextureSlice());
+		if (g_bindingSets.size() <= index) {
+			g_bindingSets.resize(index + 1);
+		}
+		if (!g_bindingSets[index]) {
+			nvrhi::BindingSetDesc setDesc;
+			setDesc.bindings = {
+				nvrhi::BindingSetItem::ConstantBuffer(0, g_constantBuffer),
+				nvrhi::BindingSetItem::Texture_SRV(0, main),
+				nvrhi::BindingSetItem::Texture_UAV(0, g_tonemapTarget)
+			};
+			g_bindingSets[index] = Renderer::GetSingleton()->GetDevice()->createBindingSet(setDesc, g_bindingLayout);
+		}
+
+		TonemapConstants constants{};
+		constants.exposure = static_cast<float>(DeveloperSettings::Get().hostExposurePermille) / 1000.0f;
+		a_commandList->writeBuffer(g_constantBuffer, &constants, sizeof(constants));
+
+		// nvrhi cannot guess the prior state of a texture it did not create this frame; declare it.
+		a_commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+
+		nvrhi::ComputeState state;
+		state.pipeline = g_pipeline;
+		state.bindings = { g_bindingSets[index] };
+		a_commandList->setComputeState(state);
+		a_commandList->dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
+
+		// The swapchain backbuffer cannot be a UAV target, so copy the tonemapped result into it.
+		a_commandList->copyTexture(g_backbuffers[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
 	}
 
 	void Present()
@@ -222,7 +325,12 @@ namespace Host::Preview
 
 	void Shutdown()
 	{
+		g_bindingSets.clear();
 		g_backbuffers.clear();
+		g_tonemapTarget = nullptr;
+		g_pipeline = nullptr;
+		g_bindingLayout = nullptr;
+		g_constantBuffer = nullptr;
 		g_swapChain = nullptr;
 		g_ready = false;
 		if (g_window) {
