@@ -1,0 +1,79 @@
+﻿#include "DeveloperSettings.h"
+
+#include <format>
+
+namespace
+{
+	std::wstring GetPluginPath()
+	{
+		wchar_t buffer[MAX_PATH]{};
+		const HMODULE module = ::GetModuleHandleW(L"CreationEngineRaytracing.dll");
+		if (module && ::GetModuleFileNameW(module, buffer, MAX_PATH) != 0) {
+			return buffer;
+		}
+		return {};
+	}
+}
+
+DeveloperSettings& DeveloperSettings::Get()
+{
+	static DeveloperSettings instance;
+	return instance;
+}
+
+std::wstring DeveloperSettings::GetINIPath()
+{
+	const std::wstring pluginPath = GetPluginPath();
+	if (pluginPath.empty()) {
+		return {};
+	}
+
+	const auto slash = pluginPath.find_last_of(L"\\/");
+	if (slash == std::wstring::npos) {
+		return {};
+	}
+
+	return pluginPath.substr(0, slash + 1) + L"CreationEngineRaytracing.ini";
+}
+
+void DeveloperSettings::Load()
+{
+	const std::wstring iniPath = GetINIPath();
+	if (iniPath.empty()) {
+		logger::warn("[DeveloperSettings] plugin path unknown, diagnostics use defaults");
+		return;
+	}
+
+	const wchar_t* path = iniPath.c_str();
+	const auto getInt = [path](const wchar_t* a_section, const wchar_t* a_key, int a_fallback) {
+		return static_cast<std::uint32_t>(::GetPrivateProfileIntW(a_section, a_key, a_fallback, path));
+	};
+
+	lightStatsEnabled = getInt(L"LightStats", L"Enabled", 0) != 0;
+	lightStatsLogIntervalFrames = getInt(L"LightStats", L"LogIntervalFrames", 300);
+	lightStatsDumpOnCellChange = getInt(L"LightStats", L"DumpOnCellChange", 0) != 0;
+	lightStatsDumpOnLoad = getInt(L"LightStats", L"DumpOnLoad", 0) != 0;
+	runRuleSelfTest = getInt(L"Debug", L"RuleSelfTest", 1) != 0;
+
+	mcpEnabled = getInt(L"Mcp", L"Enabled", 1) != 0;
+	mcpPollIntervalMs = getInt(L"Mcp", L"PollIntervalMs", 100);
+
+	filterFakeLights = getInt(L"Lights", L"FilterFakeLights", 1) != 0;
+	unlimitedShadowLights = getInt(L"Lights", L"UnlimitedShadowLights", 1) != 0;
+
+	forceWindowActive = getInt(L"Window", L"ForceActive", 0) != 0;
+
+	hostPreview = getInt(L"Host", L"Preview", 0) != 0;
+	hostBootstrap = getInt(L"Host", L"Bootstrap", 0) != 0;
+
+	logger::info(
+		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} mcp={} pollMs={}",
+		stl::utf16_to_utf8(iniPath).value_or("<unicode error>"),
+		lightStatsEnabled,
+		lightStatsLogIntervalFrames,
+		lightStatsDumpOnCellChange,
+		lightStatsDumpOnLoad,
+		runRuleSelfTest,
+		mcpEnabled,
+		mcpPollIntervalMs);
+}

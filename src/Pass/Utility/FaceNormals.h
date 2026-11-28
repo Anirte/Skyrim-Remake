@@ -1,0 +1,39 @@
+#pragma once
+
+#include <PCH.h>
+
+#include "Pass/RenderPass.h"
+#include "CameraData.hlsli"
+#include "RaytracingData.hlsli"
+#include "ShaderUtils.h"
+#include "framework/DescriptorTableManager.h"
+#include "Util.h"
+
+namespace Pass::Utility
+{
+	class FaceNormals : public RenderPass
+	{
+		nvrhi::ShaderHandle m_ComputeShader;
+
+		nvrhi::ComputePipelineHandle m_ComputePipeline;
+
+		nvrhi::BindingLayoutHandle m_BindingLayout;
+		eastl::array<nvrhi::BindingSetHandle, Constants::MAX_FRAMES_IN_FLIGHT> m_BindingSets;
+
+		nvrhi::SamplerHandle m_LinearWrapSampler;
+
+		eastl::array<bool, Constants::MAX_FRAMES_IN_FLIGHT> m_BindingSetDirty = {};
+
+	public:
+		FaceNormals(Renderer* renderer);
+
+		virtual void Initialize() override;
+		virtual void CreatePipeline() override;
+
+		virtual void CheckBindings();
+
+		virtual void ResolutionChanged(uint2 resolution) override;
+
+		virtual void Execute(nvrhi::ICommandList* commandList) override;
+	};
+}

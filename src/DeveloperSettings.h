@@ -1,0 +1,41 @@
+﻿#pragma once
+
+#include <cstdint>
+#include <string>
+
+// Developer/debug switches read from CreationEngineRaytracing.ini next to the plugin DLL.
+// Kept out of the renderer Settings on purpose: Settings crosses the CS <-> CERT C API and
+// must stay in sync with the host copy, while these switches are CERT-only diagnostics.
+class DeveloperSettings
+{
+public:
+	static DeveloperSettings& Get();
+
+	void Load();
+
+	// [LightStats]
+	bool lightStatsEnabled = false;
+	std::uint32_t lightStatsLogIntervalFrames = 300;
+	bool lightStatsDumpOnCellChange = false;
+	bool lightStatsDumpOnLoad = false;
+
+	// [Debug]
+	bool runRuleSelfTest = true;
+
+	// [Mcp] file-based remote control used by the external test tooling
+	bool mcpEnabled = true;
+	std::uint32_t mcpPollIntervalMs = 100;
+
+	// [Lights] iteration 1 light pipeline behaviour
+	bool filterFakeLights = true;       // drop vanilla fake ambient/bounce fills from the renderer
+	bool unlimitedShadowLights = true;  // do not drop shadow lights that got no vanilla shadow slot
+
+	// [Window] keep the game "active" while its window is not focused (see Window/WindowActive.h)
+	bool forceWindowActive = false;
+
+	bool hostPreview = false;   // step 2: show CERT's image in our own window/swapchain
+	bool hostBootstrap = false; // step 3: CERT initializes and drives frames without Community Shaders
+
+private:
+	static std::wstring GetINIPath();
+};

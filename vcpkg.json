@@ -1,0 +1,46 @@
+{
+	"$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+	"name": "creationengineraytracing",
+	"features": {
+		"commonlibsse-ng": {
+			"description": "Dependencies of clib-ng",
+			"dependencies": [ "catch2", "fmt", "directxtk", "rapidcsv", "spdlog" ]
+		}
+	},
+	"default-features": [ "commonlibsse-ng" ],
+	"dependencies": [
+		"bshoshany-thread-pool",
+		"fmt",
+		"clib-util",
+		"cppwinrt",
+		"directx12-agility",
+		"directx-dxc",
+		"eastl",
+		"magic-enum",
+		"mikktspace",
+		"detours",
+		"nlohmann-json",
+		"rsm-mmio",
+		"xbyak",
+		{
+			"name": "spdlog",
+			"features": [ "wchar" ]
+		},
+		"unordered-dense"
+	],
+	"overrides": [
+		{
+			"name": "bshoshany-thread-pool",
+			"version": "3.5.0"
+		},
+		{
+			"name": "eabase",
+			"version": "2025-08-01"
+		},
+		{
+			"name": "eastl",
+			"version": "3.27.1"
+		}
+	],
+	"builtin-baseline": "30ef65cad98f08e7197c9a1656fbd871bcb72f2d"
+}

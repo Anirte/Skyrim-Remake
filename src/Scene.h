@@ -1,0 +1,194 @@
+#pragma once
+
+#include "SceneGraph.h"
+
+#include "Renderer/RenderNode.h"
+
+#include "interop/CameraData.hlsli"
+#include "interop/SharedData.hlsli"
+
+#include "Types/CameraRuntimeData.h"
+#include "Types/MenuState.h"
+#include "Types/Settings.h"
+
+#include "INISettings.h"
+
+#include <mutex>
+
+struct Scene
+{
+	eastl::unique_ptr<SceneGraph> m_SceneGraph;
+
+	eastl::unique_ptr<CameraData> m_CameraData;
+
+#if defined(FALLOUT4)	
+	mutable CameraRuntimeData m_PrevCameraRuntimeData{};
+#endif
+
+	mutable CameraRuntimeData m_CameraRuntimeData{};
+
+	nvrhi::BufferHandle m_CameraBuffer;
+
+	eastl::unique_ptr<FeatureData> m_FeatureData;
+	bool m_DirtyFeatureData = true;
+	uint64_t m_LightingRevision = 0;
+	nvrhi::BufferHandle m_FeatureBuffer;
+
+	void* m_SkyHemisphereResource = nullptr;
+	nvrhi::TextureHandle m_SkyHemisphereTexture;
+
+	void* m_SkinDetailNormalResource = nullptr;
+	winrt::com_ptr<IUnknown> m_SkinDetailNormalOwner;
+	nvrhi::TextureHandle m_SkinDetailNormalTexture;
+
+	mutable nvrhi::TextureHandle m_ProjNoiseTexture;
+
+	nvrhi::BufferHandle m_SobolBuffer;
+	bool m_NeedsSobolUpload = false;
+	eastl::vector<uint32_t> m_SobolData;
+	void CreateSobolBuffer();
+
+	void* m_WaterFlowMapResource = nullptr;
+	nvrhi::TextureHandle m_WaterFlowMapTexture;
+
+	int32_t* g_FlowMapSize = nullptr;
+	float4* g_DisplacementCellTexCoordOffset = nullptr;
+	RE::NiPoint2* g_DisplacementMeshPos = nullptr;
+	RE::NiPoint2* g_DisplacementMeshFlowCellOffset = nullptr;
+
+	// High Resolution time, updated every frame
+	float* g_Time = nullptr;
+
+	RE::NiPointer<RE::NiSourceTexture>* g_TreeLODAtlasTex = nullptr;
+	RE::NiPointer<RE::NiSourceTexture>* g_TreeLODAtlasNormalTex = nullptr;
+
+	// Used to draw full LOD when world map is open
+	bool* g_BypassSubIndexVisibility = nullptr;
+
+#if defined(FALLOUT4)
+	std::mutex m_BufferMutex;
+	eastl::unordered_map<ID3D11Buffer*, winrt::com_ptr<ID3D12Resource>> m_Buffers;
+#endif
+
+	CESEAdapter::REX::EnumSet<MenuState> m_MenuState;
+	uint m_MenuStateUpdateFrame = 0;
+
+	Settings m_Settings;
+
+	// Settings coming from the UI/host thread. They are applied on the render
+	// thread at the start of a frame (see ApplyPendingSettings) so that rebuilding
+	// pipelines, NRD instances or the whole render graph never races the GPU work
+	// that is still in flight - which is what used to hang the driver when the
+	// denoiser or the mode was changed while path tracing and frame generation ran.
+	Settings m_PendingSettings;
+	bool m_HasPendingSettings = false;
+	bool m_HasExecuted = false;
+	std::mutex m_PendingSettingsMutex;
+
+	bool m_IsDXVK = false;
+
+	INISettings m_INISettings;
+
+	spdlog::level::level_enum logLevel = spdlog::level::info;
+
+	Scene();
+
+	void Load();
+
+	void PostPostLoad();
+
+	void DataLoaded();
+
+	void SetLogLevel(spdlog::level::level_enum a_level = spdlog::level::info);
+	spdlog::level::level_enum GetLogLevel();
+
+	bool IsDXVK() const { return m_IsDXVK; }
+
+	static Scene* GetSingleton()
+	{
+		static Scene singleton;
+		return &singleton;
+	}
+
+	SceneGraph* GetSceneGraph() const;
+
+	inline auto GetCameraData() const { return m_CameraData.get(); }
+	inline const CameraRuntimeData& GetCameraRuntimeData() const { return m_CameraRuntimeData; }
+
+	inline auto GetCameraBuffer() const { return m_CameraBuffer; }
+
+	inline auto GetFeatureBuffer() const { return m_FeatureBuffer; }
+	uint64_t GetLightingRevision() const { return m_LightingRevision; }
+
+	auto GetMenuState()
+	{
+		auto frameCount = Util::Adapter::GetGraphicsFrameCount();
+
+		if (m_MenuStateUpdateFrame != frameCount) {
+			m_MenuState = Util::Adapter::GetMenuState();
+
+			m_MenuStateUpdateFrame = frameCount;
+		}
+
+		return m_MenuState;
+	}
+
+	bool CanCull()
+	{
+		return GetMenuState().none(MenuState::MainMenu, MenuState::LoadingMenu);
+	}
+
+	inline bool IsPathTracingActive() const { return m_Settings.Enabled && m_Settings.GeneralSettings.Mode == Mode::PathTracing; };
+
+	inline bool ApplyPathTracingCull() 
+	{ 
+		return IsPathTracingActive() &&
+			m_Settings.ExperimentalSettings.PathTracingCull != PTCullMode::Disabled && CanCull();
+	}
+
+	inline bool ApplyFullPathTracingCull()
+	{
+		return IsPathTracingActive() &&
+			m_Settings.ExperimentalSettings.PathTracingCull == PTCullMode::Full && CanCull();
+	}
+
+	inline nvrhi::ITexture* GetSkyHemiTexture() const { return m_SkyHemisphereTexture; }
+	nvrhi::ITexture* GetSkinDetailNormalTexture() const;
+
+	nvrhi::ITexture* GetProjNoiseTexture() const;
+	inline nvrhi::IBuffer* GetSobolBuffer() const { return m_SobolBuffer; }
+
+	inline nvrhi::ITexture* GetFlowMapTexture() const { return m_WaterFlowMapTexture; }
+
+	void UpdateMode(Mode mode);
+
+	void Initialize();
+
+	void Execute();
+
+	void UpdateCameraData() const;
+
+	void UpdateFeatureData(void* data, uint32_t size);
+
+	void SetSkyHemisphere(void* skyHemi);
+	void SetSkinDetailNormal(void* skinDetailNormal);
+	void SetWaterFlowMap(void* skyHemi);
+
+	float GetResolutionScale() const;
+
+	void UpdateSettings(Settings settings);
+
+	// Applies m_PendingSettings if any. Must run on the render thread at the start
+	// of a frame, before any command list is recorded.
+	void ApplyPendingSettings();
+
+	void ReloadShaders();
+
+#if defined(FALLOUT4)
+	void TryShareBuffer(REX::W32::ID3D11Buffer* buffer);
+
+	ID3D12Resource* GetSharedBuffer(REX::W32::ID3D11Buffer* buffer);
+
+	void TryReleaseBuffer(REX::W32::ID3D11Buffer* buffer);
+#endif
+};

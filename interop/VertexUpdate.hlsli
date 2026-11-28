@@ -1,0 +1,49 @@
+#ifndef VERTEX_UPDATE_HLSL
+#define VERTEX_UPDATE_HLSL
+
+#include "Interop.h"
+#include "interop/VertexDesc.hlsli"
+
+namespace Skinning
+{
+    namespace MeshFlags
+    {
+        static const uint32_t None = 0;
+        static const uint32_t Dynamic = (1 << 0);
+        static const uint32_t ModelSpaceNormal = (1 << 1);
+        static const uint32_t Animated = (1 << 2);
+    }
+	
+    namespace DirtyFlags
+    {
+        static const uint32_t None = 0;
+        static const uint32_t Transform = (1 << 0);
+        static const uint32_t Skin = (1 << 1);
+        static const uint32_t Vertex = (1 << 2);
+        static const uint32_t Visibility = (1 << 3);
+        static const uint32_t Material = (1 << 4);
+        static const uint32_t Mesh = (1 << 5);
+    }
+}
+
+INTEROP_STRUCT(VertexUpdateData, 4)
+{
+	// Shared bindless slot for the original (rest-pose), live (output) and prev-position buffers.
+	uint index;
+	// Dynamic float4 position buffer slot (lives in DynamicMesh; 0 for non-dynamic meshes).
+	uint dynamicIndex;
+	uint updateFlags;
+	uint vertexCount;
+	uint boneOffset;
+	uint meshFlags;
+	uint numMatrices;
+	// Native packed vertex layout used to read the original buffer and write the live buffer.
+	VertexDesc VertexDesc;
+	uint Pad0;
+	uint Pad1;
+	uint Pad2;
+};
+VALIDATE_ALIGNMENT(VertexUpdateData, 4);
+VALIDATE_SIZE(VertexUpdateData, 48);
+
+#endif
