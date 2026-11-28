@@ -1,4 +1,4 @@
-#include "Bootstrap.h"
+﻿#include "Bootstrap.h"
 #include "HostContext.h"
 #include "DeveloperSettings.h"
 #include "Renderer.h"
@@ -66,6 +66,10 @@ namespace Host::Bootstrap
 				logger::error("[Host] bootstrap: CERT Renderer::Initialize failed");
 				return false;
 			}
+
+			// Scene buffers (camera/feature/Sobol) are created by Scene::Initialize and need a live
+			// renderer, so this runs only now - Community Shaders does the same via CERT's Initialize().
+			Scene::GetSingleton()->Initialize();
 
 			// Resolution from the engine window (same size the game renders at).
 			const auto& window = engineWindowRenderer->GetRuntimeData().renderWindows[0];
