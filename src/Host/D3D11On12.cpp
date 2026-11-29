@@ -10,6 +10,7 @@
 #include "Preview.h"
 #include "HostContext.h"
 #include "Renderer.h"
+#include "../Renderer/RenderTargetManager.h"
 #include "DeveloperSettings.h"
 
 #include <dxgi1_6.h>
@@ -1253,9 +1254,14 @@ namespace Host::D3D11On12
 	winrt::com_ptr<ID3D11Resource> g_ptWrapped;
 	winrt::com_ptr<ID3D11ShaderResourceView> g_ptWrappedSrv;
 	ID3D12Resource* g_ptWrappedSource = nullptr;
+	winrt::com_ptr<ID3D11Resource> g_ptDepthWrapped;
+	winrt::com_ptr<ID3D11ShaderResourceView> g_ptDepthWrappedSrv;
+	ID3D12Resource* g_ptDepthWrappedSource = nullptr;
 	winrt::com_ptr<ID3D11VertexShader> g_compositeVS;
 	winrt::com_ptr<ID3D11PixelShader> g_compositePS;
+	winrt::com_ptr<ID3D11PixelShader> g_depthPS;
 	winrt::com_ptr<ID3D11RasterizerState> g_compositeRaster;
+	winrt::com_ptr<ID3D11DepthStencilState> g_depthWriteState;
 	bool g_compositeReady = false;
 
 	bool EnsureCompositePipeline()
@@ -1281,21 +1287,31 @@ float4 main(float4 position : SV_Position) : SV_Target
 {
 	return float4(PathTraced.Load(int3(int2(position.xy), 0)).rgb, 1.0f);
 })";
+		static const char* kDepthPixelShader = R"(
+Texture2D<float> PathTracedDepth : register(t0);
+float main(float4 position : SV_Position) : SV_Depth
+{
+	float depth = PathTracedDepth.Load(int3(int2(position.xy), 0));
+	return (depth > 0.0f && depth < 1.0f) ? depth : 1.0f;
+})";
 		winrt::com_ptr<ID3DBlob> vsBlob;
 		winrt::com_ptr<ID3DBlob> psBlob;
+		winrt::com_ptr<ID3DBlob> depthPsBlob;
 		winrt::com_ptr<ID3DBlob> errorBlob;
 		const auto compile = [](const char* a_source, const char* a_target, ID3DBlob** a_blob, ID3DBlob** a_error) {
 			return D3DCompile(a_source, std::strlen(a_source), "cert-engine-composite", nullptr, nullptr, "main",
 				a_target, 0, 0, a_blob, a_error);
 		};
 		if (FAILED(compile(kVertexShader, "vs_5_0", vsBlob.put(), errorBlob.put())) ||
-			FAILED(compile(kPixelShader, "ps_5_0", psBlob.put(), nullptr))) {
+			FAILED(compile(kPixelShader, "ps_5_0", psBlob.put(), nullptr)) ||
+			FAILED(compile(kDepthPixelShader, "ps_5_0", depthPsBlob.put(), nullptr))) {
 			logger::warn("[Host] D3D11On12: engine composite shader compilation failed ({})",
 				errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "?");
 			return false;
 		}
 		if (FAILED(g_d3d11Device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, g_compositeVS.put())) ||
-			FAILED(g_d3d11Device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, g_compositePS.put()))) {
+			FAILED(g_d3d11Device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, g_compositePS.put())) ||
+			FAILED(g_d3d11Device->CreatePixelShader(depthPsBlob->GetBufferPointer(), depthPsBlob->GetBufferSize(), nullptr, g_depthPS.put()))) {
 			logger::warn("[Host] D3D11On12: engine composite shader creation failed");
 			return false;
 		}
@@ -1305,6 +1321,15 @@ float4 main(float4 position : SV_Position) : SV_Target
 		rasterizerDesc.ScissorEnable = FALSE;
 		rasterizerDesc.MultisampleEnable = FALSE;
 		if (FAILED(g_d3d11Device->CreateRasterizerState(&rasterizerDesc, g_compositeRaster.put()))) {
+			return false;
+		}
+		// SV_Depth is only written when the depth test is enabled; ALWAYS + write mask ALL writes it.
+		D3D11_DEPTH_STENCIL_DESC depthDesc{};
+		depthDesc.DepthEnable = TRUE;
+		depthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+		depthDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+		depthDesc.StencilEnable = FALSE;
+		if (FAILED(g_d3d11Device->CreateDepthStencilState(&depthDesc, g_depthWriteState.put()))) {
 			return false;
 		}
 		g_compositeReady = true;
@@ -1355,6 +1380,45 @@ float4 main(float4 position : SV_Position) : SV_Target
 	int GetDebugEngineTarget()
 	{
 		return g_debugEngineTarget.load(std::memory_order_acquire);
+	}
+
+	bool EnsureWrappedPathTracedDepth(ID3D12Resource* a_source)
+	{
+		if (g_ptDepthWrapped && g_ptDepthWrappedSource == a_source) {
+			return true;
+		}
+		g_ptDepthWrapped = nullptr;
+		g_ptDepthWrappedSrv = nullptr;
+		g_ptDepthWrappedSource = nullptr;
+		if (!g_on12Device || !g_d3d11Device || !a_source) {
+			return false;
+		}
+		// The CERT render target manager creates ClipDepth with an unordered-access initial state and keeps it,
+		// so D3D11On12 must be told the same in/out states.
+		D3D11_RESOURCE_FLAGS flags{};
+		flags.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		winrt::com_ptr<ID3D11Resource> wrapped;
+		const HRESULT hr = g_on12Device->CreateWrappedResource(a_source, &flags,
+			D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+			IID_PPV_ARGS(wrapped.put()));
+		if (FAILED(hr)) {
+			logger::warn("[Host] D3D11On12: CreateWrappedResource for path-traced depth failed (0x{:08X})",
+				static_cast<uint32_t>(hr));
+			return false;
+		}
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Texture2D.MipLevels = 1;
+		srvDesc.Texture2D.MostDetailedMip = 0;
+		if (FAILED(g_d3d11Device->CreateShaderResourceView(wrapped.get(), &srvDesc, g_ptDepthWrappedSrv.put()))) {
+			logger::warn("[Host] D3D11On12: path-traced depth SRV creation failed");
+			return false;
+		}
+		g_ptDepthWrapped = wrapped;
+		g_ptDepthWrappedSource = a_source;
+		logger::info("[Host] D3D11On12: wrapped path-traced depth for engine particle occlusion");
+		return true;
 	}
 
 	void CompositePathTracedToEngine(ID3D12Resource* a_pathTraced12)
@@ -1522,6 +1586,69 @@ float4 main(float4 position : SV_Position) : SV_Target
 			}
 		}
 
+		// With particles enabled, put the path-traced clip-space depth into the engine's kMAIN depth buffer
+		// (and its copies) so flames and effects are occluded by walls and props instead of bleeding
+		// through them. The engine draws particles after this hook, with a normal depth test.
+		if (!DeveloperSettings::Get().cullParticles && debugTarget <= 0) {
+			auto* certRenderer = Renderer::GetSingleton();
+			auto* depthTexture = certRenderer ? certRenderer->RenderTargetManager().GetTexture(RenderTarget::ClipDepth) : nullptr;
+			auto* depth12 = depthTexture ? static_cast<ID3D12Resource*>(
+				depthTexture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)) : nullptr;
+			auto& mainDepth = depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+			auto* mainDsv = reinterpret_cast<ID3D11DepthStencilView*>(mainDepth.views[0]);
+			if (depth12 && mainDsv && EnsureWrappedPathTracedDepth(depth12) && g_ptDepthWrappedSrv) {
+				ID3D11Resource* wrappedDepthResource = g_ptDepthWrapped.get();
+				g_on12Device->AcquireWrappedResources(&wrappedDepthResource, 1);
+
+				context->OMSetRenderTargets(0, nullptr, mainDsv);
+				context->RSSetViewports(1, &viewport);
+				context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+				context->OMSetDepthStencilState(g_depthWriteState.get(), 0);
+				context->RSSetState(g_compositeRaster.get());
+				context->IASetInputLayout(nullptr);
+				context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+				context->VSSetShader(g_compositeVS.get(), nullptr, 0);
+				context->PSSetShader(g_depthPS.get(), nullptr, 0);
+				ID3D11ShaderResourceView* depthSource = g_ptDepthWrappedSrv.get();
+				context->PSSetShaderResources(0, 1, &depthSource);
+				context->Draw(3, 0);
+
+				if (savedDsv && savedDsv != mainDsv) {
+					context->OMSetRenderTargets(0, nullptr, savedDsv);
+					context->Draw(3, 0);
+				}
+
+				ID3D11ShaderResourceView* nullDepthSrv = nullptr;
+				context->PSSetShaderResources(0, 1, &nullDepthSrv);
+				g_on12Device->ReleaseWrappedResources(&wrappedDepthResource, 1);
+
+				// Soft-particle shaders sample the depth copies, so refresh them as well.
+				if (mainDepth.texture) {
+					auto* mainDepthTexture = reinterpret_cast<ID3D11Texture2D*>(mainDepth.texture);
+					D3D11_TEXTURE2D_DESC sourceDepthDesc{};
+					mainDepthTexture->GetDesc(&sourceDepthDesc);
+					const RE::RENDER_TARGETS_DEPTHSTENCIL::RENDER_TARGET_DEPTHSTENCIL copyTargets[] = {
+						RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN_COPY,
+						RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY,
+					};
+					for (const auto copyTarget : copyTargets) {
+						auto* copyDepthTexture = reinterpret_cast<ID3D11Texture2D*>(depthStencils[copyTarget].texture);
+						if (!copyDepthTexture || copyDepthTexture == mainDepthTexture) {
+							continue;
+						}
+						D3D11_TEXTURE2D_DESC copyDepthDesc{};
+						copyDepthTexture->GetDesc(&copyDepthDesc);
+						if (sourceDepthDesc.Width == copyDepthDesc.Width &&
+							sourceDepthDesc.Height == copyDepthDesc.Height &&
+							sourceDepthDesc.Format == copyDepthDesc.Format &&
+							sourceDepthDesc.SampleDesc.Count == copyDepthDesc.SampleDesc.Count) {
+							context->CopyResource(copyDepthTexture, mainDepthTexture);
+						}
+					}
+				}
+			}
+		}
+
 		auto& mainCopy = renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
 		if (mainCopy.texture) {
 			context->CopyResource(reinterpret_cast<ID3D11Resource*>(mainCopy.texture),
@@ -1572,6 +1699,12 @@ float4 main(float4 position : SV_Position) : SV_Target
 	void Shutdown()
 	{
 		g_active = false;
+		g_ptDepthWrappedSrv = nullptr;
+		g_ptDepthWrapped = nullptr;
+		g_ptDepthWrappedSource = nullptr;
+		g_ptWrappedSrv = nullptr;
+		g_ptWrapped = nullptr;
+		g_ptWrappedSource = nullptr;
 		ShutdownCopyInfrastructure();
 		g_on12Device2 = nullptr;
 		g_on12Device = nullptr;
