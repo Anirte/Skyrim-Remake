@@ -1,10 +1,13 @@
-﻿#include "Preview.h"
+#include "Preview.h"
 #include "HostContext.h"
 #include "DeveloperSettings.h"
 #include "Renderer.h"
 #include "ShaderUtils.h"
 
 #include <dxgi1_6.h>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 namespace Host::Preview
 {
@@ -25,6 +28,65 @@ namespace Host::Preview
 		nvrhi::BindingLayoutHandle g_bindingLayout;
 		nvrhi::ComputePipelineHandle g_pipeline;
 		nvrhi::BufferHandle g_constantBuffer;
+		std::thread g_visibilityThread;
+		std::atomic<bool> g_visibilityThreadStop{ false };
+		std::atomic<bool> g_overlayForcedHidden{ false };
+
+		HWND GetGameWindow()
+		{
+			auto* main = RE::Main::GetSingleton();
+			return main ? reinterpret_cast<HWND>(main->wnd) : nullptr;
+		}
+
+		// The preview is a passive overlay, not an application window. Showing it only while the game
+		// itself is in the foreground keeps Alt-Tab and every other desktop window usable; running the
+		// check on its own thread (instead of the render loop) means the overlay still disappears when
+		// the engine stops presenting while unfocused. Ctrl+F11 toggles it manually.
+		void StartVisibilityWatchdog()
+		{
+			g_visibilityThreadStop = false;
+			g_visibilityThread = std::thread([]() {
+				bool shown = true;
+				bool toggleHeld = false;
+				while (!g_visibilityThreadStop.load(std::memory_order_relaxed)) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));
+					const HWND window = g_window;
+					if (!window) {
+						break;
+					}
+
+					const bool ctrl = (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+					const bool f11 = (::GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+					if (ctrl && f11 && !toggleHeld) {
+						const bool forced = !g_overlayForcedHidden.load(std::memory_order_relaxed);
+						g_overlayForcedHidden = forced;
+						logger::info("[Host] preview overlay {}", forced ? "hidden (Ctrl+F11)" : "visible (Ctrl+F11)");
+					}
+					toggleHeld = ctrl && f11;
+
+					bool shouldShow = false;
+					if (!g_overlayForcedHidden.load(std::memory_order_relaxed)) {
+						const HWND foreground = ::GetForegroundWindow();
+						const HWND gameWindow = GetGameWindow();
+						shouldShow = gameWindow != nullptr && (foreground == gameWindow || foreground == window);
+					}
+
+					if (shouldShow != shown) {
+						shown = shouldShow;
+						::ShowWindow(window, shouldShow ? SW_SHOWNOACTIVATE : SW_HIDE);
+						logger::info("[Host] preview window {}", shouldShow ? "shown" : "hidden (game not in foreground)");
+					}
+				}
+			});
+		}
+
+		void StopVisibilityWatchdog()
+		{
+			g_visibilityThreadStop = true;
+			if (g_visibilityThread.joinable()) {
+				g_visibilityThread.join();
+			}
+		}
 
 				struct TonemapConstants
 		{
@@ -37,6 +99,65 @@ namespace Host::Preview
 			float padding1[2];
 		};
 
+		// ---- Optional PT frame dump (diagnostics) -------------------------------------------
+		// Writes the tonemapped PT image that the preview shows (centre 640x360 crop) to disk, so the
+		// actual renderer output can be inspected without relying on window captures.
+		nvrhi::StagingTextureHandle g_dumpStaging;
+		bool g_dumpPending = false;
+		uint32_t g_dumpFileIndex = 0;
+
+		std::filesystem::path DumpDirectory()
+		{
+			return std::filesystem::path("E:\\Dev\\skyrim_pt\\shots\\dump");
+		}
+
+		void FlushPendingDump(nvrhi::IDevice* a_device)
+		{
+			if (!g_dumpPending || !g_dumpStaging) {
+				return;
+			}
+			size_t rowPitch = 0;
+			if (const void* mapped = a_device->mapStagingTexture(g_dumpStaging, nvrhi::TextureSlice().setWidth(640).setHeight(360), nvrhi::CpuAccessMode::Read, &rowPitch)) {
+				std::error_code ec;
+				std::filesystem::create_directories(DumpDirectory(), ec);
+				const auto rawPath = DumpDirectory() / std::format("pt_{:05}.raw", g_dumpFileIndex);
+				if (FILE* f = fopen(rawPath.string().c_str(), "wb")) {
+					const auto* base = static_cast<const std::uint8_t*>(mapped);
+					for (uint32_t y = 0; y < 360; ++y) {
+						fwrite(base + static_cast<size_t>(y) * rowPitch, 1, 640 * 4, f);
+					}
+					fclose(f);
+					logger::info("[Host] preview: dumped PT frame {}", rawPath.string());
+				}
+				a_device->unmapStagingTexture(g_dumpStaging);
+			}
+			g_dumpPending = false;
+		}
+
+		void QueueDump(nvrhi::ICommandList* a_commandList, nvrhi::IDevice* a_device, nvrhi::ITexture* a_source)
+		{
+			if (!a_commandList || !a_source) {
+				return;
+			}
+			if (!g_dumpStaging) {
+				nvrhi::TextureDesc desc{};
+				desc.width = 640;
+				desc.height = 360;
+				desc.format = nvrhi::Format::RGBA8_UNORM;
+				desc.dimension = nvrhi::TextureDimension::Texture2D;
+				g_dumpStaging = a_device->createStagingTexture(desc, nvrhi::CpuAccessMode::Read);
+				if (!g_dumpStaging) {
+					return;
+				}
+			}
+			const uint32_t sourceX = (g_width > 640) ? (g_width - 640) / 2 : 0;
+			const uint32_t sourceY = (g_height > 360) ? (g_height - 360) / 2 : 0;
+			a_commandList->copyTexture(g_dumpStaging, nvrhi::TextureSlice().setWidth(640).setHeight(360), a_source,
+				nvrhi::TextureSlice().setOrigin(sourceX, sourceY, 0).setWidth(640).setHeight(360));
+			g_dumpPending = true;
+			g_dumpFileIndex++;
+		}
+
 		LRESULT CALLBACK WindowProc(HWND a_window, UINT a_message, WPARAM a_wParam, LPARAM a_lParam)
 		{
 			switch (a_message) {
@@ -44,6 +165,14 @@ namespace Host::Preview
 				::DestroyWindow(a_window);
 				return 0;
 			case WM_DESTROY:
+				return 0;
+			// The preview is a passive display: never take focus or keyboard/mouse input away from the
+			// game, otherwise the player cannot move and Alt-Tab gets stuck behind a topmost window.
+			case WM_MOUSEACTIVATE:
+				return MA_NOACTIVATE;
+			case WM_NCHITTEST:
+				return HTTRANSPARENT;
+			case WM_SETFOCUS:
 				return 0;
 			default:
 				return ::DefWindowProcW(a_window, a_message, a_wParam, a_lParam);
@@ -72,21 +201,41 @@ namespace Host::Preview
 			// preview shows black bands around the image).
 			RECT rect{ 0, 0, static_cast<LONG>(a_width), static_cast<LONG>(a_height) };
 			::AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
-			const int windowWidth = rect.right - rect.left;
-			const int windowHeight = rect.bottom - rect.top;
+			int windowWidth = rect.right - rect.left;
+			int windowHeight = rect.bottom - rect.top;
 
 			const bool fullscreen = DeveloperSettings::Get().previewFullscreen;
-			g_window = ::CreateWindowExW(fullscreen ? WS_EX_TOPMOST : 0, className, L"CERT host preview",
+			const int screenWidth = ::GetSystemMetrics(SM_CXSCREEN);
+			const int screenHeight = ::GetSystemMetrics(SM_CYSCREEN);
+			if (fullscreen) {
+				windowWidth = screenWidth;
+				windowHeight = screenHeight;
+			} else if (windowWidth > screenWidth * 9 / 10 || windowHeight > screenHeight * 9 / 10) {
+				// Windowed mode must stay usable next to the game window: scale a 4K-ish preview down
+				// so it never covers the whole desktop.
+				const float scaleX = static_cast<float>(screenWidth) * 0.7f / static_cast<float>(windowWidth);
+				const float scaleY = static_cast<float>(screenHeight) * 0.7f / static_cast<float>(windowHeight);
+				const float scale = std::min(scaleX, scaleY);
+				windowWidth = std::max(320, static_cast<int>(static_cast<float>(windowWidth) * scale));
+				windowHeight = std::max(240, static_cast<int>(static_cast<float>(windowHeight) * scale));
+			}
+
+			// WS_EX_NOACTIVATE: clicking the preview never activates it (the game keeps keyboard/mouse).
+			// WS_EX_TOOLWINDOW: keeps it out of the Alt-Tab list.
+			// WS_EX_TOPMOST: stays above the game window. Input pass-through is handled in WindowProc.
+			const DWORD exStyle = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+			g_window = ::CreateWindowExW(exStyle, className, L"CERT host preview",
 				fullscreen ? WS_POPUP : (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME),
-				0, 0, fullscreen ? ::GetSystemMetrics(SM_CXSCREEN) : windowWidth, fullscreen ? ::GetSystemMetrics(SM_CYSCREEN) : windowHeight,
+				0, 0, windowWidth, windowHeight,
 				nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 			if (!g_window) {
 				logger::error("[Host] CreateWindowExW failed, error {}", ::GetLastError());
 				return false;
 			}
 
-			::ShowWindow(g_window, SW_SHOWNORMAL);
+			::ShowWindow(g_window, SW_SHOWNOACTIVATE);
 			::UpdateWindow(g_window);
+			StartVisibilityWatchdog();
 			return true;
 		}
 
@@ -170,7 +319,6 @@ namespace Host::Preview
 			if (!device) {
 				return false;
 			}
-
 			nvrhi::BindingLayoutDesc layoutDesc;
 			layoutDesc.visibility = nvrhi::ShaderType::Compute;
 			layoutDesc.bindings = {
@@ -312,6 +460,18 @@ namespace Host::Preview
 
 		// The swapchain backbuffer cannot be a UAV target, so copy the tonemapped result into it.
 		a_commandList->copyTexture(g_backbuffers[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
+
+		// Optional PT frame dump: capture the image the preview is about to show.
+		const int dumpInterval = DeveloperSettings::Get().dumpFrames;
+		const int dumpCount = DeveloperSettings::Get().dumpCount;
+		if (dumpInterval > 0 && (dumpCount <= 0 || g_dumpFileIndex < static_cast<uint32_t>(dumpCount))) {
+			auto* device = Renderer::GetSingleton()->GetDevice();
+			FlushPendingDump(device);
+			const auto frameIndex = Renderer::GetSingleton()->GetFrameIndex();
+			if ((frameIndex % static_cast<uint64_t>(dumpInterval)) == 0) {
+				QueueDump(a_commandList, device, g_tonemapTarget);
+			}
+		}
 	}
 
 	void Present()
@@ -326,11 +486,19 @@ namespace Host::Preview
 				::DispatchMessageW(&msg);
 			}
 		}
-		g_swapChain->Present(0, 0);
+		const HRESULT presentHr = g_swapChain->Present(0, 0);
+		static std::uint32_t presentLog = 0;
+		if ((presentLog++ % 120) == 0) {
+			UINT lastPresent = 0;
+			g_swapChain->GetLastPresentCount(&lastPresent);
+			logger::info("[Host] preview present: hr=0x{:08X} lastPresent={} index={}",
+				static_cast<std::uint32_t>(presentHr), lastPresent, g_swapChain->GetCurrentBackBufferIndex());
+		}
 	}
 
 	void Shutdown()
 	{
+		StopVisibilityWatchdog();
 		g_bindingSets.clear();
 		g_backbuffers.clear();
 		g_tonemapTarget = nullptr;

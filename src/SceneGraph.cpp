@@ -1584,3 +1584,86 @@ void SceneGraph::UpdateGrassMeshes(nvrhi::ICommandList* commandList)
 		groupMesh->CommitDirtyFlags();
 	}
 }
+
+// Temporary diagnostics for the "stray tower / wrong view" investigation: reports the cluster
+// bounding spheres closest to the camera and the largest ones, with owner editor IDs, so it is
+// possible to tell which objects are actually in front of CERT's view.
+void SceneGraph::LogWorldDiagnostics(const float3& a_cameraPos, const float3& a_cameraForward)
+{
+	struct Entry
+	{
+		float radius = 0.0f;
+		float distance = 0.0f;
+		float facing = 0.0f;  // dot(center - camera, forward)
+		float3 center{};
+		std::string owner;
+		std::uint32_t members = 0;
+	};
+
+	eastl::vector<Entry> entries;
+	entries.reserve(m_AllClusters.size());
+
+	for (auto* cluster : m_AllClusters) {
+		if (!cluster) {
+			continue;
+		}
+		const auto& bound = cluster->m_WorldBound;
+		const float3 center{ bound.center.x, bound.center.y, bound.center.z };
+		const float3 offset = center - a_cameraPos;
+
+		Entry entry;
+		entry.radius = bound.radius;
+		entry.distance = offset.Length();
+		entry.facing = offset.Dot(a_cameraForward);
+		entry.center = center;
+
+		if (auto* owner = cluster->m_Owner) {
+			if (auto* base = owner->GetBaseObject()) {
+				if (const char* editorID = base->GetFormEditorID(); editorID && *editorID) {
+					entry.owner = editorID;
+				}
+			}
+			if (entry.owner.empty()) {
+				const auto formID = owner->GetFormID();
+				entry.owner = std::format("REFR_{:08X}", formID);
+			}
+		} else {
+			entry.owner = "<orphan>";
+		}
+		entry.members = static_cast<std::uint32_t>(cluster->m_Members.size());
+		entries.push_back(std::move(entry));
+	}
+
+	if (entries.empty()) {
+		logger::info("[SceneDiag] no clusters (camera=({:.1f},{:.1f},{:.1f}))", a_cameraPos.x, a_cameraPos.y, a_cameraPos.z);
+		return;
+	}
+
+	logger::info("[SceneDiag] clusters={} meshes={} instances={} camera=({:.1f},{:.1f},{:.1f}) forward=({:.2f},{:.2f},{:.2f})",
+		entries.size(), m_Meshes.size(), m_NumInstances,
+		a_cameraPos.x, a_cameraPos.y, a_cameraPos.z, a_cameraForward.x, a_cameraForward.y, a_cameraForward.z);
+
+	// Largest bounding spheres first: a stray scene (e.g. a menu background) usually shows up here.
+	eastl::vector<Entry> largest = entries;
+	std::sort(largest.begin(), largest.end(), [](const Entry& a, const Entry& b) { return a.radius > b.radius; });
+	for (size_t i = 0; i < std::min<size_t>(largest.size(), 8); ++i) {
+		const auto& entry = largest[i];
+		logger::info("[SceneDiag] big[{}] r={:.0f} d={:.0f} facing={:.0f} c=({:.0f},{:.0f},{:.0f}) members={} owner={}",
+			i, entry.radius, entry.distance, entry.facing, entry.center.x, entry.center.y, entry.center.z, entry.members, entry.owner);
+	}
+
+	// Closest clusters in front of the camera: what the path tracer is actually looking at.
+	eastl::vector<Entry> nearest;
+	nearest.reserve(entries.size());
+	for (const auto& entry : entries) {
+		if (entry.facing > 0.0f) {
+			nearest.push_back(entry);
+		}
+	}
+	std::sort(nearest.begin(), nearest.end(), [](const Entry& a, const Entry& b) { return a.distance < b.distance; });
+	for (size_t i = 0; i < std::min<size_t>(nearest.size(), 10); ++i) {
+		const auto& entry = nearest[i];
+		logger::info("[SceneDiag] near[{}] d={:.0f} r={:.0f} facing={:.0f} c=({:.0f},{:.0f},{:.0f}) members={} owner={}",
+			i, entry.distance, entry.radius, entry.facing, entry.center.x, entry.center.y, entry.center.z, entry.members, entry.owner);
+	}
+}

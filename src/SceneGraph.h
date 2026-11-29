@@ -286,7 +286,11 @@ public:
 	inline const auto& GetFirstPersonPosition() const { return m_FirstPersonPosition; }
 
 	inline const auto& GetUpdateTimings() const { return m_UpdateTimings; }
-	
+
+	// Temporary diagnostics for the "stray tower / wrong view" investigation: log cluster world
+	// bounds around the camera plus the biggest clusters, with owner names.
+	void LogWorldDiagnostics(const float3& a_cameraPos, const float3& a_cameraForward);
+
 	void OnDestroy(RE::BSTriShape* bsTriShape);
 
 	void UpdateDynamicData(RE::BSDynamicTriShape* bsDynamicTriShape);

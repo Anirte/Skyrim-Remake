@@ -596,6 +596,10 @@ namespace Util
 		{
 			CameraRuntimeData data{};
 #if defined(SKYRIM)
+			// Previous-frame eye position, used when the shadow-state copy cannot be trusted.
+			static float3 s_PreviousPosAdjust{};
+			static bool s_loggedCameraSource = false;
+
 			// The shadow state only exists once the game has a rendered world; at the main menu
 			// (or during bootstrap before the first frame) it is null - return identity data then.
 			auto* shadowState = RE::BSGraphics::RendererShadowState::GetSingleton();
@@ -611,6 +615,31 @@ namespace Util
 			data.previousViewProjMatrixUnjittered = cameraData.previousViewProjMatrixUnjittered;
 			data.posAdjust = Util::Math::Float3(runtimeData.posAdjust.getEye());
 			data.previousPosAdjust = Util::Math::Float3(runtimeData.previousPosAdjust.getEye());
+
+			// Without Community Shaders CERT renders the world and the engine's own world pass is
+			// culled (Hooks::DrawWorld_BuildSceneLists returns early). That culled pass is what
+			// refreshes RendererShadowState::posAdjust, so it can stay stuck at a stale or default
+			// value - observed as rays starting at (0, 0, 120.5) while the player is somewhere else
+			// entirely, which renders the cell from the world origin (the "stray tower" bug in
+			// DROP_CS_PLAN.md). The world root camera is driven by the engine's camera controller every
+			// frame and stays correct, so the eye position comes from there. The matrices above stay
+			// as-is: the shadow state's view/proj data was current in the observed failures, and its
+			// storage convention differs from NiCamera::worldToCam.
+			if (auto* worldCamera = RE::Main::WorldRootCamera()) {
+				const float3 shadowPosAdjust = data.posAdjust;
+				const auto& cameraTransform = worldCamera->world;
+				const float3 cameraPos{ cameraTransform.translate.x, cameraTransform.translate.y, cameraTransform.translate.z };
+
+				data.posAdjust = cameraPos;
+				data.previousPosAdjust = s_PreviousPosAdjust;
+				s_PreviousPosAdjust = cameraPos;
+
+				if (!s_loggedCameraSource) {
+					s_loggedCameraSource = true;
+					logger::info("[Adapter] camera source: world root camera pos=({:.1f},{:.1f},{:.1f}), shadow state pos=({:.1f},{:.1f},{:.1f})",
+						cameraPos.x, cameraPos.y, cameraPos.z, shadowPosAdjust.x, shadowPosAdjust.y, shadowPosAdjust.z);
+				}
+			}
 #elif defined(FALLOUT4)
 			auto& state = Util::Adapter::GetGraphicsState();
 			const auto* mainCam = RE::Main::WorldRootCamera();

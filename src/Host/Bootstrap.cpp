@@ -1,4 +1,4 @@
-﻿#include "Bootstrap.h"
+#include "Bootstrap.h"
 #include "HostContext.h"
 #include "D3D11On12.h"
 #include "DeveloperSettings.h"
@@ -17,6 +17,53 @@ namespace Host::Bootstrap
 		uint2 g_renderTargetsResolution{};
 		std::chrono::steady_clock::time_point g_lastFrame{};
 		std::uint64_t g_frames = 0;
+
+		// Temporary diagnostics for the "wrong view / stray tower" investigation: compare the camera
+		// CERT renders with (shadow-state eye camera) against the player and the engine's world camera.
+		float3 GetCertCameraPosition()
+		{
+			const auto* cameraData = Scene::GetSingleton()->GetCameraData();
+			return cameraData ? cameraData->Position : float3(0.0f, 0.0f, 0.0f);
+		}
+
+		float3 GetCertCameraForward()
+		{
+			const auto& viewMat = Scene::GetSingleton()->GetCameraRuntimeData().viewMat;
+			return float3(-viewMat.m[2][0], -viewMat.m[2][1], -viewMat.m[2][2]);
+		}
+
+		void LogCameraDiagnostics()
+		{
+			auto* scene = Scene::GetSingleton();
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			const auto* cameraData = scene ? scene->GetCameraData() : nullptr;
+			if (!cameraData || !player) {
+				return;
+			}
+
+			const auto playerPos = player->GetPosition();
+			const auto playerAngle = player->GetAngle();
+
+			const auto& viewInverse = cameraData->ViewInverse;
+			const float3 viewInversePos{ viewInverse.m[3][0], viewInverse.m[3][1], viewInverse.m[3][2] };
+			const float3 viewForward = GetCertCameraForward();
+
+			float3 worldCameraPos{ 0.0f, 0.0f, 0.0f };
+			float3 worldCameraForward{ 0.0f, 0.0f, 0.0f };
+			if (auto* worldCamera = RE::Main::WorldRootCamera()) {
+				worldCameraPos = { worldCamera->world.translate.x, worldCamera->world.translate.y, worldCamera->world.translate.z };
+				const auto& worldToCam = worldCamera->GetRuntimeData().worldToCam;
+				worldCameraForward = { -worldToCam[2][0], -worldToCam[2][1], -worldToCam[2][2] };
+			}
+
+			logger::info(
+				"[Host] cam diag: playerPos=({:.1f},{:.1f},{:.1f}) playerAng=({:.2f},{:.2f},{:.2f}) | posAdjust=({:.2f},{:.2f},{:.2f}) viPos=({:.2f},{:.2f},{:.2f}) fwd=({:.3f},{:.3f},{:.3f}) proj=({:.3f},{:.3f}) | worldCamPos=({:.1f},{:.1f},{:.1f}) worldCamFwd=({:.3f},{:.3f},{:.3f})",
+				playerPos.x, playerPos.y, playerPos.z, playerAngle.x, playerAngle.y, playerAngle.z,
+				cameraData->Position.x, cameraData->Position.y, cameraData->Position.z,
+				viewInversePos.x, viewInversePos.y, viewInversePos.z, viewForward.x, viewForward.y, viewForward.z,
+				scene->GetCameraRuntimeData().projMat.m[0][0], scene->GetCameraRuntimeData().projMat.m[1][1],
+				worldCameraPos.x, worldCameraPos.y, worldCameraPos.z, worldCameraForward.x, worldCameraForward.y, worldCameraForward.z);
+		}
 
 		void EnsureBootstrapRenderTargets(uint2 a_resolution)
 		{
@@ -193,6 +240,12 @@ namespace Host::Bootstrap
 		++g_frames;
 		if (g_frames == 1 || g_frames == 60 || g_frames % 600 == 0) {
 			logger::info("[Host] bootstrap frames: {}", g_frames);
+		}
+		if (g_frames == 30 || g_frames % 1200 == 0) {
+			LogCameraDiagnostics();
+			if (auto* sceneGraph = scene->GetSceneGraph()) {
+				sceneGraph->LogWorldDiagnostics(GetCertCameraPosition(), GetCertCameraForward());
+			}
 		}
 	}
 
