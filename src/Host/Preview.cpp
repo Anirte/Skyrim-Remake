@@ -27,6 +27,7 @@ namespace Host::Preview
 		uint32_t g_width = 0;
 		uint32_t g_height = 0;
 		bool g_ready = false;
+	bool g_headless = false;   // no preview window/swapchain: only the PT composite runs
 
 		nvrhi::BindingLayoutHandle g_bindingLayout;
 		nvrhi::ComputePipelineHandle g_pipeline;
@@ -481,14 +482,18 @@ namespace Host::Preview
 		g_width = resolution.x;
 		g_height = resolution.y;
 
-		if (!g_window && !CreatePreviewWindow(g_width, g_height)) {
-			return false;
-		}
-		if (!g_swapChain && !CreateSwapChain(g_width, g_height)) {
-			return false;
-		}
-		if (g_backbuffers.empty() && !CreateBackBufferHandles()) {
-			return false;
+		if (DeveloperSettings::Get().previewWindow) {
+			if (!g_window && !CreatePreviewWindow(g_width, g_height)) {
+				return false;
+			}
+			if (!g_swapChain && !CreateSwapChain(g_width, g_height)) {
+				return false;
+			}
+			if (g_backbuffers.empty() && !CreateBackBufferHandles()) {
+				return false;
+			}
+		} else {
+			g_headless = true;
 		}
 		if (!g_tonemapTarget) {
 			nvrhi::TextureDesc targetDesc{};
@@ -548,8 +553,8 @@ namespace Host::Preview
 			return;
 		}
 
-		const auto index = g_swapChain->GetCurrentBackBufferIndex();
-		if (index >= g_backbuffers.size() || !g_backbuffers[index]) {
+		const auto index = g_headless ? std::size_t{ 0 } : g_swapChain->GetCurrentBackBufferIndex();
+		if (!g_headless && (index >= g_backbuffers.size() || !g_backbuffers[index])) {
 			return;
 		}
 
@@ -589,16 +594,15 @@ namespace Host::Preview
 		a_commandList->setComputeState(state);
 		a_commandList->dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
 
-		// The swapchain backbuffer cannot be a UAV target, so copy the tonemapped result into it.
-		a_commandList->copyTexture(g_backbuffers[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
-
-		// Also put the same composited frame into the game's swapchain backbuffer: path tracing culls
-		// the engine's world passes, so the game window would otherwise show a black frame (visible
-		// whenever the preview overlay hides, e.g. on Alt-Tab, and in in-game screenshots).
-		if (auto* gameBackBuffer = Host::GamePresent::GetCurrentBackBuffer()) {
-			a_commandList->copyTexture(gameBackBuffer, nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
-			g_gameWindowCopyWritten = true;
+		if (!g_headless) {
+			// The swapchain backbuffer cannot be a UAV target, so copy the tonemapped result into it.
+			a_commandList->copyTexture(g_backbuffers[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
 		}
+
+		// The D3D11 side reads this texture through a D3D11On12 wrapped resource (see
+		// Host::D3D11On12::CompositePathTracedToEngine), so leave it in a state both sides agree on:
+		// nvrhi declares it as an unordered-access target again when the next frame's dispatch runs.
+		a_commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::PixelShaderResource);
 
 		// Optional PT frame dump: capture the image the preview is about to show.
 		const int dumpInterval = DeveloperSettings::Get().dumpFrames;
@@ -614,7 +618,7 @@ namespace Host::Preview
 
 	void Present()
 	{
-		if (!g_ready || !g_swapChain) {
+		if (!g_ready || !g_swapChain || g_headless) {
 			return;
 		}
 		if (g_window) {
@@ -632,6 +636,14 @@ namespace Host::Preview
 			logger::info("[Host] preview present: hr=0x{:08X} lastPresent={} index={}",
 				static_cast<std::uint32_t>(presentHr), lastPresent, g_swapChain->GetCurrentBackBufferIndex());
 		}
+	}
+
+	ID3D12Resource* GetPathTracedComposite()
+	{
+		if (!g_tonemapTarget) {
+			return nullptr;
+		}
+		return static_cast<ID3D12Resource*>(g_tonemapTarget->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource));
 	}
 
 	ID3D12Resource* GetEngineOverlayResource()

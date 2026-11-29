@@ -1,4 +1,10 @@
-#include "D3D11On12.h"
+﻿#include "D3D11On12.h"
+
+#include <d3dcompiler.h>
+#include <cstring>
+
+#include "RE/B/BSShaderRenderTargets.h"
+#include "RE/R/Renderer.h"
 #include "Bootstrap.h"
 #include "GamePresent.h"
 #include "Preview.h"
@@ -157,6 +163,107 @@ namespace Host::D3D11On12
 			barrier.Transition.StateBefore = a_before;
 			barrier.Transition.StateAfter = a_after;
 			a_cmdList->ResourceBarrier(1, &barrier);
+		}
+
+		// ---- UI alpha coverage ------------------------------------------------------------------
+		// The engine clears its backbuffer to opaque black and its UI blend states never touch the
+		// alpha channel, so the UI layer has no coverage information and compositing it over the
+		// path-traced image has to guess (translucent HUD/menus). Rewriting every alpha-blended state's
+		// alpha channel to accumulate coverage (`dst.a = src.a + dst.a * (1 - src.a)`) and clearing the
+		// backbuffer alpha to zero gives the compositor a real UI alpha channel.
+		using CreateBlendState_t = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_BLEND_DESC*, ID3D11BlendState**);
+		using CreateRenderTargetView_t = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*, const D3D11_RENDER_TARGET_VIEW_DESC*, ID3D11RenderTargetView**);
+		using ClearRenderTargetView_t = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11RenderTargetView*, const FLOAT*);
+
+		CreateBlendState_t g_origCreateBlendState = nullptr;
+		ClearRenderTargetView_t g_origClearRenderTargetView = nullptr;
+		ID3D11Texture2D* g_alphaBackbuffer = nullptr;
+		bool g_loggedAlphaClear = false;
+
+		void* PatchVtableSlot(void* a_object, size_t a_slotCount, int a_slot, void* a_newFunction, void** a_original)
+		{
+			auto* originalVtable = *reinterpret_cast<void***>(a_object);
+			auto* copy = new void*[a_slotCount];
+			for (size_t i = 0; i < a_slotCount; ++i) {
+				copy[i] = originalVtable[i];
+			}
+			*a_original = copy[a_slot];
+			copy[a_slot] = a_newFunction;
+			*reinterpret_cast<void***>(a_object) = copy;
+			return copy;
+		}
+
+		HRESULT STDMETHODCALLTYPE Hook_CreateBlendState(ID3D11Device* a_device, const D3D11_BLEND_DESC* a_desc, ID3D11BlendState** a_out)
+		{
+			if (!a_desc) {
+				return g_origCreateBlendState(a_device, a_desc, a_out);
+			}
+			D3D11_BLEND_DESC desc = *a_desc;
+			bool changed = false;
+			for (auto& target : desc.RenderTarget) {
+				if (!target.BlendEnable) {
+					continue;
+				}
+				if (target.BlendOpAlpha == D3D11_BLEND_OP_ADD &&
+					target.SrcBlendAlpha == D3D11_BLEND_ONE &&
+					target.DestBlendAlpha == D3D11_BLEND_INV_SRC_ALPHA) {
+					continue;
+				}
+				target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+				target.SrcBlendAlpha = D3D11_BLEND_ONE;
+				target.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+				changed = true;
+			}
+			return g_origCreateBlendState(a_device, changed ? &desc : a_desc, a_out);
+		}
+
+		void STDMETHODCALLTYPE Hook_ClearRenderTargetView(ID3D11DeviceContext* a_context, ID3D11RenderTargetView* a_rtv, const FLOAT* a_color)
+		{
+			FLOAT color[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			if (a_color) {
+				color[0] = a_color[0];
+				color[1] = a_color[1];
+				color[2] = a_color[2];
+				color[3] = a_color[3];
+			}
+			if (a_rtv && g_alphaBackbuffer) {
+				winrt::com_ptr<ID3D11Resource> resource;
+				a_rtv->GetResource(resource.put());
+				if (resource && resource.get() == static_cast<ID3D11Resource*>(g_alphaBackbuffer)) {
+					color[3] = 0.0f;
+					if (!g_loggedAlphaClear) {
+						g_loggedAlphaClear = true;
+						logger::info("[Host] D3D11On12: backbuffer clear detected, alpha reset for UI coverage");
+					}
+					static std::uint64_t s_backbufferClears = 0;
+					++s_backbufferClears;
+					if ((s_backbufferClears % 600) == 0) {
+						logger::info("[Host] D3D11On12: backbuffer clears={}", s_backbufferClears);
+					}
+				}
+			}
+			g_origClearRenderTargetView(a_context, a_rtv, color);
+		}
+
+		void SetAlphaBackbuffer(ID3D11Texture2D* a_backbuffer)
+		{
+			g_alphaBackbuffer = a_backbuffer;
+		}
+
+		void InstallAlphaHooks()
+		{
+			static bool installed = false;
+			if (installed || !g_d3d11Device || !g_d3d11Context) {
+				return;
+			}
+			installed = true;
+			// Slots from the Windows SDK header: ID3D11Device::CreateBlendState = 24,
+			// ID3D11DeviceContext::ClearRenderTargetView = 50 (IUnknown + ID3D11DeviceChild included).
+			PatchVtableSlot(g_d3d11Device.get(), 64, 24, reinterpret_cast<void*>(&Hook_CreateBlendState),
+				reinterpret_cast<void**>(&g_origCreateBlendState));
+			PatchVtableSlot(g_d3d11Context.get(), 128, 50, reinterpret_cast<void*>(&Hook_ClearRenderTargetView),
+				reinterpret_cast<void**>(&g_origClearRenderTargetView));
+			logger::info("[Host] D3D11On12: UI alpha coverage hooks installed (blend states + backbuffer clear)");
 		}
 
 		class SwapChainProxy final : public IDXGISwapChain4
@@ -591,6 +698,12 @@ namespace Host::D3D11On12
 					return false;
 				}
 
+				SetAlphaBackbuffer(m_wrappedBackbuffer11.get());
+				if (FAILED(m_d3d11Device->CreateRenderTargetView(m_wrappedBackbuffer11.get(), nullptr, m_backbufferRtv.put()))) {
+					logger::warn("[Host] D3D11On12: could not create the backbuffer RTV for the frame reset");
+					m_backbufferRtv = nullptr;
+				}
+
 				// Note: per Microsoft docs, CreateWrappedResource leaves the resource in the acquired state.
 				return true;
 			}
@@ -680,85 +793,31 @@ namespace Host::D3D11On12
 				m_on12Device->ReleaseWrappedResources(&wrappedRes, 1);
 				m_d3d11Context->Flush();
 
-				// CERT drives the path-traced frame when Community Shaders is absent. Order matters: this
-				// Present's engine frame (UI + particles over the culled world) goes to the preview
-				// compositor first, then CERT renders the path-traced frame and copies the composite into
-				// the game's current backbuffer - so the game window, in-game screenshots and the
-				// Alt-Tab view show PT instead of the engine's black frame.
-				const bool bootstrapActive = Host::Bootstrap::IsActive();
-				if (bootstrapActive) {
-					Host::GamePresent::SetSwapChain(m_realSwapChain.get());
-					static bool loggedQueueCheck = false;
-					if (!loggedQueueCheck) {
-						loggedQueueCheck = true;
-						logger::info("[Host] present: engine queue {} host queue (same={})",
-							static_cast<const void*>(m_graphicsQueue.get()),
-							Host::GetGraphicsQueue() == m_graphicsQueue.get() ? 1 : 0);
-					}
+				// CERT composites its path-traced frame into the engine's own render targets inside the
+				// frame (see CompositePathTracedToEngine), so the wrapped backbuffer already holds the
+				// finished image: forward it to the current swapchain buffer and present it.
+				const UINT bbIndex = m_realSwapChain->GetCurrentBackBufferIndex();
+				ID3D12Resource* target = m_swapChainBuffers[bbIndex].get();
 
-					if (DeveloperSettings::Get().hostPreview) {
-						if (auto* overlay = Host::Preview::GetEngineOverlayResource()) {
-							constexpr D3D12_RESOURCE_STATES kShaderResourceStates =
-								D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-							auto& copySlot = m_slots[m_slotIndex];
-							m_slotIndex = (m_slotIndex + 1) % kCommandSlotCount;
-							WaitForFenceValue(copySlot.fenceValue);
-							HRESULT copyHr = copySlot.allocator->Reset();
-							if (SUCCEEDED(copyHr)) {
-								copyHr = m_cmdList->Reset(copySlot.allocator.get(), nullptr);
-							}
-							if (SUCCEEDED(copyHr)) {
-								TransitionResource(m_cmdList.get(), overlay, kShaderResourceStates, D3D12_RESOURCE_STATE_COPY_DEST);
-								m_cmdList->CopyResource(overlay, m_backbuffer12.get());
-								TransitionResource(m_cmdList.get(), overlay, D3D12_RESOURCE_STATE_COPY_DEST, kShaderResourceStates);
-								copyHr = m_cmdList->Close();
-								if (SUCCEEDED(copyHr)) {
-									ID3D12CommandList* lists[] = { m_cmdList.get() };
-									m_graphicsQueue->ExecuteCommandLists(1, lists);
-									const UINT64 signalVal = ++m_fenceValue;
-									if (SUCCEEDED(m_graphicsQueue->Signal(m_fence.get(), signalVal))) {
-										copySlot.fenceValue = signalVal;
-									}
-									Host::Preview::NotifyEngineOverlayFilled();
-								}
-							}
-						}
-					}
+				auto& slot = m_slots[m_slotIndex];
+				m_slotIndex = (m_slotIndex + 1) % kCommandSlotCount;
+				WaitForFenceValue(slot.fenceValue);
 
-					Host::Bootstrap::FrameTick();
+				HRESULT hr = slot.allocator->Reset();
+				if (SUCCEEDED(hr)) {
+					hr = m_cmdList->Reset(slot.allocator.get(), nullptr);
 				}
-
-				// Throttled presents do not render a new path-traced frame; blit the cached composite into
-				// the current backbuffer anyway, or the game window alternates with the engine frame.
-				bool certPresentsInGameWindow = bootstrapActive && Host::Preview::ConsumeGameWindowCopyWritten();
-				if (!certPresentsInGameWindow && bootstrapActive) {
-					certPresentsInGameWindow = Host::Preview::BlitToGameBackBuffer();
-				}
-
-				if (!certPresentsInGameWindow) {
-					const UINT bbIndex = m_realSwapChain->GetCurrentBackBufferIndex();
-					ID3D12Resource* target = m_swapChainBuffers[bbIndex].get();
-
-					auto& slot = m_slots[m_slotIndex];
-					m_slotIndex = (m_slotIndex + 1) % kCommandSlotCount;
-					WaitForFenceValue(slot.fenceValue);
-
-					HRESULT hr = slot.allocator->Reset();
+				if (SUCCEEDED(hr)) {
+					TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+					m_cmdList->CopyResource(target, m_backbuffer12.get());
+					TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+					hr = m_cmdList->Close();
 					if (SUCCEEDED(hr)) {
-						hr = m_cmdList->Reset(slot.allocator.get(), nullptr);
-					}
-					if (SUCCEEDED(hr)) {
-						TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-						m_cmdList->CopyResource(target, m_backbuffer12.get());
-						TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-						hr = m_cmdList->Close();
-						if (SUCCEEDED(hr)) {
-							ID3D12CommandList* lists[] = { m_cmdList.get() };
-							m_graphicsQueue->ExecuteCommandLists(1, lists);
-							const UINT64 signalVal = ++m_fenceValue;
-							if (SUCCEEDED(m_graphicsQueue->Signal(m_fence.get(), signalVal))) {
-								slot.fenceValue = signalVal;
-							}
+						ID3D12CommandList* lists[] = { m_cmdList.get() };
+						m_graphicsQueue->ExecuteCommandLists(1, lists);
+						const UINT64 signalVal = ++m_fenceValue;
+						if (SUCCEEDED(m_graphicsQueue->Signal(m_fence.get(), signalVal))) {
+							slot.fenceValue = signalVal;
 						}
 					}
 				}
@@ -774,11 +833,7 @@ namespace Host::D3D11On12
 				} else {
 					presentHr = m_realSwapChain->Present(a_syncInterval, presentFlags);
 				}
-				if (certPresentsInGameWindow) {
-					++s_certPresents;
-				} else {
-					++s_enginePresents;
-				}
+				++s_certPresents;
 
 				static bool loggedFirst = false;
 				if (!loggedFirst) {
@@ -789,6 +844,7 @@ namespace Host::D3D11On12
 				}
 
 				m_on12Device->AcquireWrappedResources(&wrappedRes, 1);
+
 				return presentHr;
 			}
 
@@ -806,6 +862,7 @@ namespace Host::D3D11On12
 			std::vector<winrt::com_ptr<ID3D12Resource>> m_swapChainBuffers;
 			winrt::com_ptr<ID3D12Resource> m_backbuffer12;
 			winrt::com_ptr<ID3D11Texture2D> m_wrappedBackbuffer11;
+			winrt::com_ptr<ID3D11RenderTargetView> m_backbufferRtv;
 
 			std::array<CommandSlot, kCommandSlotCount> m_slots{};
 			UINT m_slotIndex = 0;
@@ -1190,6 +1247,197 @@ namespace Host::D3D11On12
 		g_pendingCopySources.push_back({ fenceVal, std::move(src12) });
 		*a_outDst12 = dst12.detach();
 		return true;
+	}
+
+	// ---- Path-traced frame -> engine render target (canonical D3D11On12 interop) ---------------
+	winrt::com_ptr<ID3D11Resource> g_ptWrapped;
+	winrt::com_ptr<ID3D11ShaderResourceView> g_ptWrappedSrv;
+	ID3D12Resource* g_ptWrappedSource = nullptr;
+	winrt::com_ptr<ID3D11VertexShader> g_compositeVS;
+	winrt::com_ptr<ID3D11PixelShader> g_compositePS;
+	winrt::com_ptr<ID3D11RasterizerState> g_compositeRaster;
+	bool g_compositeReady = false;
+
+	bool EnsureCompositePipeline()
+	{
+		if (g_compositeReady) {
+			return true;
+		}
+		if (!g_d3d11Device) {
+			return false;
+		}
+		static const char* kVertexShader = R"(
+struct VSOutput { float4 position : SV_Position; };
+VSOutput main(uint vertexID : SV_VertexID)
+{
+	float2 uv = float2((vertexID << 1) & 2, vertexID & 2);
+	VSOutput output;
+	output.position = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+	return output;
+})";
+		static const char* kPixelShader = R"(
+Texture2D<float4> PathTraced : register(t0);
+float4 main(float4 position : SV_Position) : SV_Target
+{
+	return float4(PathTraced.Load(int3(int2(position.xy), 0)).rgb, 1.0f);
+})";
+		winrt::com_ptr<ID3DBlob> vsBlob;
+		winrt::com_ptr<ID3DBlob> psBlob;
+		winrt::com_ptr<ID3DBlob> errorBlob;
+		const auto compile = [](const char* a_source, const char* a_target, ID3DBlob** a_blob, ID3DBlob** a_error) {
+			return D3DCompile(a_source, std::strlen(a_source), "cert-engine-composite", nullptr, nullptr, "main",
+				a_target, 0, 0, a_blob, a_error);
+		};
+		if (FAILED(compile(kVertexShader, "vs_5_0", vsBlob.put(), errorBlob.put())) ||
+			FAILED(compile(kPixelShader, "ps_5_0", psBlob.put(), nullptr))) {
+			logger::warn("[Host] D3D11On12: engine composite shader compilation failed ({})",
+				errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "?");
+			return false;
+		}
+		if (FAILED(g_d3d11Device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, g_compositeVS.put())) ||
+			FAILED(g_d3d11Device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, g_compositePS.put()))) {
+			logger::warn("[Host] D3D11On12: engine composite shader creation failed");
+			return false;
+		}
+		D3D11_RASTERIZER_DESC rasterizerDesc{};
+		rasterizerDesc.FillMode = D3D11_FILL_SOLID;
+		rasterizerDesc.CullMode = D3D11_CULL_NONE;
+		rasterizerDesc.ScissorEnable = FALSE;
+		rasterizerDesc.MultisampleEnable = FALSE;
+		if (FAILED(g_d3d11Device->CreateRasterizerState(&rasterizerDesc, g_compositeRaster.put()))) {
+			return false;
+		}
+		g_compositeReady = true;
+		return true;
+	}
+
+	bool EnsureWrappedPathTraced(ID3D12Resource* a_source)
+	{
+		if (g_ptWrapped && g_ptWrappedSource == a_source) {
+			return true;
+		}
+		g_ptWrapped = nullptr;
+		g_ptWrappedSrv = nullptr;
+		g_ptWrappedSource = nullptr;
+		if (!g_on12Device || !g_d3d11Device || !a_source) {
+			return false;
+		}
+		// The D3D12 renderer leaves the composite in the pixel-shader-resource state and uses it as an
+		// unordered-access target on the next frame; nvrhi declares the same states on its side.
+		D3D11_RESOURCE_FLAGS flags{};
+		flags.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+		winrt::com_ptr<ID3D11Resource> wrapped;
+		const HRESULT hr = g_on12Device->CreateWrappedResource(a_source, &flags,
+			D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+			IID_PPV_ARGS(wrapped.put()));
+		if (FAILED(hr)) {
+			logger::warn("[Host] D3D11On12: CreateWrappedResource for the path-traced frame failed (0x{:08X})",
+				static_cast<uint32_t>(hr));
+			return false;
+		}
+		if (FAILED(g_d3d11Device->CreateShaderResourceView(wrapped.get(), nullptr, g_ptWrappedSrv.put()))) {
+			logger::warn("[Host] D3D11On12: path-traced frame SRV creation failed");
+			return false;
+		}
+		g_ptWrapped = wrapped;
+		g_ptWrappedSource = a_source;
+		logger::info("[Host] D3D11On12: wrapped the path-traced frame for the engine composite");
+		return true;
+	}
+
+	void CompositePathTracedToEngine(ID3D12Resource* a_pathTraced12)
+	{
+		if (!g_d3d11Context || !g_on12Device || !a_pathTraced12) {
+			return;
+		}
+		if (!EnsureCompositePipeline() || !EnsureWrappedPathTraced(a_pathTraced12)) {
+			return;
+		}
+		auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+		if (!renderer) {
+			return;
+		}
+		auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+		if (!main.RTV || !main.texture) {
+			return;
+		}
+		auto* context = g_d3d11Context.get();
+
+		ID3D11RenderTargetView* savedRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+		ID3D11DepthStencilView* savedDsv = nullptr;
+		context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRtvs, &savedDsv);
+		ID3D11BlendState* savedBlend = nullptr;
+		FLOAT savedBlendFactor[4]{};
+		UINT savedSampleMask = 0;
+		context->OMGetBlendState(&savedBlend, savedBlendFactor, &savedSampleMask);
+		ID3D11DepthStencilState* savedDepth = nullptr;
+		UINT savedStencilRef = 0;
+		context->OMGetDepthStencilState(&savedDepth, &savedStencilRef);
+		ID3D11RasterizerState* savedRaster = nullptr;
+		context->RSGetState(&savedRaster);
+		D3D11_VIEWPORT savedViewport{};
+		UINT viewportCount = 1;
+		context->RSGetViewports(&viewportCount, &savedViewport);
+
+		D3D11_TEXTURE2D_DESC mainDesc{};
+		reinterpret_cast<ID3D11Texture2D*>(main.texture)->GetDesc(&mainDesc);
+		D3D11_VIEWPORT viewport{};
+		viewport.Width = static_cast<float>(mainDesc.Width);
+		viewport.Height = static_cast<float>(mainDesc.Height);
+		viewport.MinDepth = 0.0f;
+		viewport.MaxDepth = 1.0f;
+
+		ID3D11RenderTargetView* target = reinterpret_cast<ID3D11RenderTargetView*>(main.RTV);
+		ID3D11ShaderResourceView* source = g_ptWrappedSrv.get();
+		ID3D11Resource* wrappedResource = g_ptWrapped.get();
+
+		g_on12Device->AcquireWrappedResources(&wrappedResource, 1);
+		context->OMSetRenderTargets(1, &target, nullptr);
+		context->RSSetViewports(1, &viewport);
+		context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+		context->OMSetDepthStencilState(nullptr, 0);
+		context->RSSetState(g_compositeRaster.get());
+		context->IASetInputLayout(nullptr);
+		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		context->VSSetShader(g_compositeVS.get(), nullptr, 0);
+		context->PSSetShader(g_compositePS.get(), nullptr, 0);
+		context->PSSetShaderResources(0, 1, &source);
+		context->Draw(3, 0);
+		ID3D11ShaderResourceView* nullSource = nullptr;
+		context->PSSetShaderResources(0, 1, &nullSource);
+		g_on12Device->ReleaseWrappedResources(&wrappedResource, 1);
+		context->Flush();
+
+		context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRtvs, savedDsv);
+		context->OMSetBlendState(savedBlend, savedBlendFactor, savedSampleMask);
+		context->OMSetDepthStencilState(savedDepth, savedStencilRef);
+		context->RSSetState(savedRaster);
+		context->RSSetViewports(1, &savedViewport);
+		for (auto*& saved : savedRtvs) {
+			if (saved) {
+				saved->Release();
+				saved = nullptr;
+			}
+		}
+		if (savedDsv) {
+			savedDsv->Release();
+		}
+		if (savedBlend) {
+			savedBlend->Release();
+		}
+		if (savedDepth) {
+			savedDepth->Release();
+		}
+		if (savedRaster) {
+			savedRaster->Release();
+		}
+
+		static bool logged = false;
+		if (!logged) {
+			logged = true;
+			logger::info("[Host] D3D11On12: path-traced frame composited into kMAIN ({}x{})",
+				mainDesc.Width, mainDesc.Height);
+		}
 	}
 
 	void FlushD3D11()

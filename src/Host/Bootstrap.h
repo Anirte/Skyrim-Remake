@@ -10,5 +10,10 @@ namespace Host::Bootstrap
 {
 	void TryStart();
 	void FrameTick();
+
+	// Called from the engine's deferred-end hook (after the world, before water/particles/UI): renders a
+	// path-traced frame and composites it into the engine's kMAIN render target, so the engine's own
+	// particles and interface blend over it natively.
+	void CompositeFrameToEngine();
 	bool IsActive();
 }

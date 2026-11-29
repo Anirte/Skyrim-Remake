@@ -17,5 +17,12 @@ namespace Host::D3D11On12
 	bool CopyTextureToD3D12(ID3D11Resource* a_src11, ID3D12Resource** a_outDst12, const char* a_debugName = nullptr);
 
 	void FlushD3D11();
+
+	// Draws the path-traced frame (a D3D12 texture owned by CERT) into the engine's kMAIN render
+	// target from D3D11, using the canonical D3D11On12 interop path: the texture is wrapped once and
+	// acquired/released around the draw, and the D3D11 context is flushed afterwards. Must be called
+	// on the render thread while the engine's frame is in flight (after the world passes, before
+	// particles and UI), so the engine composites its own effects and interface over the result.
+	void CompositePathTracedToEngine(ID3D12Resource* a_pathTraced12);
 	void Shutdown();
 }

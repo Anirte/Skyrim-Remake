@@ -46,7 +46,8 @@ public:
 	int dumpCount = 0;                 // stop dumping after this many frames (0 = unlimited)
 	bool debugMarker = false;          // paint a marker quad encoding buffer index and frame parity
 	bool dumpEngineOverlay = false;    // dump one full-resolution engine frame (UI/particles) for compositing analysis
-	bool cullParticles = true;         // bootstrap: skip engine particle/effect passes (they are drawn without PT depth
+	bool cullParticles = true;
+	bool previewWindow = false;        // show the debug preview window; the PT composite runs either way         // bootstrap: skip engine particle/effect passes (they are drawn without PT depth
 	                                   // and shine through walls); disable to get engine flames back at the cost of bleed
 	bool previewFullscreen = false;    // borderless topmost fullscreen preview window
 

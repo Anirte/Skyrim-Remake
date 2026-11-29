@@ -521,24 +521,34 @@ namespace Hooks
 		// Path tracing occlusion-based culling
 		if (scene->ApplyPathTracingCull() && pass->shader && pass->geometry)
 		{
-			// Without Community Shaders the engine's frame is only used as the UI layer for the preview
-			// composite. Particles and leftover world passes would shine through the path-traced
-			// geometry (visible as light leaking through walls), so by default skip every scene pass.
-			// With [Host] CullParticles=0 the particle/effect passes are kept so engine flames stay
-			// visible, accepting that they are not occluded by path-traced geometry.
-			if (Host::Bootstrap::IsActive() && DeveloperSettings::Get().cullParticles) {
-				return;
-			}
-
-			switch (shaderType) {
-			case RE::BSShader::Type::Sky:
-			case RE::BSShader::Type::Water:
-			case RE::BSShader::Type::Effect:
-			case RE::BSShader::Type::Particle:
-				break;
-			default:
-				// Utility, Lighting, DistantTree, BloodSplatter, etc.
-				return;
+			if (Host::Bootstrap::IsActive()) {
+				// Without Community Shaders the engine's frame is only the UI/particle layer for the
+				// preview composite. With CullParticles=1 every scene pass is skipped (no effects, but
+				// nothing can bleed through path-traced geometry). With CullParticles=0 only particle
+				// and effect passes are kept for the flames - world, sky and water must stay culled,
+				// because the sky pass is an opaque fullscreen draw that writes alpha=1 across the whole
+				// buffer and would make the composite replace the path-traced image with the engine's.
+				if (DeveloperSettings::Get().cullParticles) {
+					return;
+				}
+				switch (shaderType) {
+				case RE::BSShader::Type::Effect:
+				case RE::BSShader::Type::Particle:
+					break;
+				default:
+					return;
+				}
+			} else {
+				switch (shaderType) {
+				case RE::BSShader::Type::Sky:
+				case RE::BSShader::Type::Water:
+				case RE::BSShader::Type::Effect:
+				case RE::BSShader::Type::Particle:
+					break;
+				default:
+					// Utility, Lighting, DistantTree, BloodSplatter, etc.
+					return;
+				}
 			}
 		}
 
@@ -701,6 +711,20 @@ namespace Hooks
 	};
 #endif
 
+	struct Main_RenderWorld_BlendedDecals
+	{
+		static void thunk(RE::BSShaderAccumulator* a_accumulator, std::uint32_t a_renderFlags)
+		{
+			func(a_accumulator, a_renderFlags);
+
+			// The world's opaque geometry and blended decals are done: hand this frame to the path
+			// tracer and composite its image into the engine's own kMAIN target, before water,
+			// particles and the interface are drawn on top of it.
+			Host::Bootstrap::CompositeFrameToEngine();
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
 	void InstallEarly()
 	{
 
@@ -710,6 +734,20 @@ namespace Hooks
 	{
 #if defined(SKYRIM)
 		stl::write_vfunc<0x0, NiSourceTexture_Destructor>(RE::VTABLE_NiSourceTexture[0]);
+		// Hook the end of the engine's world rendering (blended decals). The offset comes from the
+		// address library (id 106583 on AE); verify the call opcode first so a mismatched offset can
+		// never corrupt the engine.
+		const auto blendedDecalsCall = REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308);
+		const std::uint8_t blendedDecalsOpcode = *reinterpret_cast<const std::uint8_t*>(blendedDecalsCall);
+		if (blendedDecalsOpcode == 0xE8) {
+			stl::write_thunk_call<Main_RenderWorld_BlendedDecals>(blendedDecalsCall);
+			logger::info("[Host] hooked the engine's blended-decals pass at {} (path tracing takes over after it)",
+				reinterpret_cast<const void*>(blendedDecalsCall));
+		} else {
+			logger::warn("[Host] blended-decals hook skipped: opcode 0x{:02X} instead of a call at {}",
+				blendedDecalsOpcode, reinterpret_cast<const void*>(blendedDecalsCall));
+		}
+
 		const auto createTriShapeA = REL::RelocationID(75473, 77259);
 		const auto createTriShapeB = REL::RelocationID(75474, 77260);
 		const auto createTriShapeC = REL::RelocationID(75475, 77261);

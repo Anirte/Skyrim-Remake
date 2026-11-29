@@ -1,4 +1,5 @@
-#include "Bootstrap.h"
+﻿#include "Bootstrap.h"
+#include "Preview.h"
 #include "HostContext.h"
 #include "D3D11On12.h"
 #include "DeveloperSettings.h"
@@ -292,6 +293,20 @@ namespace Host::Bootstrap
 			if (auto* sceneGraph = scene->GetSceneGraph()) {
 				sceneGraph->LogWorldDiagnostics(GetCertCameraPosition(), GetCertCameraForward());
 			}
+		}
+	}
+
+	void CompositeFrameToEngine()
+	{
+		if (!g_active) {
+			return;
+		}
+		// The engine's pending D3D11 work must reach the queue before CERT's D3D12 frame is submitted
+		// (D3D11On12 contract), so flush first.
+		Host::D3D11On12::FlushD3D11();
+		FrameTick();
+		if (auto* composite = Host::Preview::GetPathTracedComposite()) {
+			Host::D3D11On12::CompositePathTracedToEngine(composite);
 		}
 	}
 

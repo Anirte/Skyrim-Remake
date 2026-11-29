@@ -1,4 +1,4 @@
-﻿#include "DeveloperSettings.h"
+#include "DeveloperSettings.h"
 
 #include <format>
 
@@ -77,11 +77,12 @@ void DeveloperSettings::Load()
 	debugMarker = getInt(L"Host", L"DebugMarker", 0) != 0;
 	dumpEngineOverlay = getInt(L"Host", L"DumpEngineOverlay", 0) != 0;
 	cullParticles = getInt(L"Host", L"CullParticles", 1) != 0;
+	previewWindow = getInt(L"Host", L"PreviewWindow", 0) != 0;
 	previewFullscreen = getInt(L"Host", L"PreviewFullscreen", 0) != 0;
 
 	logger::info(
 		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} mcp={} pollMs={} "
-		"filterFake={} fallbackISL={} debugCull={} ambientPermille={} exposurePermille={} gamePresent={}",
+		"filterFake={} fallbackISL={} debugCull={} ambientPermille={} exposurePermille={} gamePresent={} cullParticles={} previewFullscreen={}",
 		stl::utf16_to_utf8(iniPath).value_or("<unicode error>"),
 		lightStatsEnabled,
 		lightStatsLogIntervalFrames,
@@ -95,5 +96,8 @@ void DeveloperSettings::Load()
 		debugCull,
 		hostAmbientPermille,
 		hostExposurePermille,
-		gamePresent);
+		gamePresent,
+		cullParticles,
+		previewWindow,
+		previewFullscreen);
 }

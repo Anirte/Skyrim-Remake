@@ -11,6 +11,8 @@ namespace Host::Preview
 	// image in a separate window, which proves we can own a swapchain and copy our output into it.
 	// Copy() must be called on the render thread with the frame's command list, Present() after it
 	// has been submitted.
+	// The PT composite (tonemap into the injection texture) runs every frame; the debug window is
+	// optional ([Host] PreviewWindow). Copy() must be called on the render thread.
 	bool EnsureInitialized();
 	bool IsReady();
 	void Copy(nvrhi::ICommandList* a_commandList);
@@ -31,5 +33,9 @@ namespace Host::Preview
 	// The engine's frame (culled world = black, plus particles and the UI) is copied here by the
 	// D3D11On12 present path so Copy() can blend the HUD over the path-traced image.
 	ID3D12Resource* GetEngineOverlayResource();
+
+	// The path-traced image (tonemapped LDR, no engine overlay) that the D3D11 side composites into
+	// the engine's kMAIN render target. Left in the pixel-shader-resource state by Copy().
+	ID3D12Resource* GetPathTracedComposite();
 	nvrhi::ITexture* GetEngineOverlayTexture();
 }
