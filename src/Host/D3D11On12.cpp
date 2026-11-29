@@ -1500,6 +1500,28 @@ float4 main(float4 position : SV_Position) : SV_Target
 				}
 				}
 
+		// Clear the engine's depth buffers to the far plane after the PT injection: post-processing passes
+		// that run after BlendedDecals still read them, and with the world culled they keep the last frame
+		// the engine actually rendered, so any pass reconstructing geometry from depth painted a stale room
+		// silhouette over the path-traced image (visible while standing still, gone once you move).
+		if (savedDsv) {
+			context->ClearDepthStencilView(savedDsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+		}
+		auto& depthStencils = renderer->GetDepthStencilData().depthStencils;
+		const RE::RENDER_TARGETS_DEPTHSTENCIL::RENDER_TARGET_DEPTHSTENCIL neutralDepthTargets[] = {
+			RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN,
+			RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN_COPY,
+			RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY,
+		};
+		for (const auto neutralDepthTarget : neutralDepthTargets) {
+			auto& depthStencil = depthStencils[neutralDepthTarget];
+			if (depthStencil.views[0]) {
+				context->ClearDepthStencilView(
+					reinterpret_cast<ID3D11DepthStencilView*>(depthStencil.views[0]),
+					D3D11_CLEAR_DEPTH, 1.0f, 0);
+			}
+		}
+
 		auto& mainCopy = renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
 		if (mainCopy.texture) {
 			context->CopyResource(reinterpret_cast<ID3D11Resource*>(mainCopy.texture),

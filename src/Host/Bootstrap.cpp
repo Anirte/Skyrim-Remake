@@ -151,10 +151,15 @@ namespace Host::Bootstrap
 			bool           value;
 		};
 		static constexpr Entry kSettings[] = {
-			{ "bSAOEnable:Display", false },      // vanilla SSAO (the "photo of shadows" source)
-			{ "bIBLFEnable:Display", false },     // image-based lighting fill
-			{ "bDoDepthOfField:Display", false }, // depth of field
-			{ "bDoRadialBlur:Display", false },
+			{ "bSAOEnable:Display", false },                    // vanilla SSAO (the "photo of shadows" source)
+			{ "bSAO_CS_Enable:Display", false },                 // compute-shader SSAO toggle
+			{ "bUseTAA:Display", false },                        // temporal anti-aliasing
+			{ "bFXAAEnabled:Display", false },                   // fast approximate anti-aliasing
+			{ "bScreenSpaceReflectionEnabled:Display", false },  // screen-space reflections
+			{ "bIBLFEnable:Display", false },                    // image-based lighting fill
+			{ "bVolumetricLightingEnable:Display", false },      // volumetric lighting
+			{ "bDoDepthOfField:Imagespace", false },             // depth of field (lives under [Imagespace])
+			{ "bLensFlare:Imagespace", false },                  // lens flare
 		};
 		auto* collection = RE::INIPrefSettingCollection::GetSingleton();
 		if (!collection) {
