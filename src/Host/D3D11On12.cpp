@@ -1,4 +1,4 @@
-#include "D3D11On12.h"
+﻿#include "D3D11On12.h"
 
 #include <d3dcompiler.h>
 #include <cstring>
@@ -1469,20 +1469,36 @@ float4 main(float4 position : SV_Position) : SV_Target
 		// the first frame's content while the engine still multiplies them into the final image (a
 		// frozen "shadow negative" glued to the screen). White means "no occlusion / fully lit".
 		const FLOAT neutralWhite[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		const FLOAT neutralBlack[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 		const RE::RENDER_TARGETS::RENDER_TARGET neutralTargets[] = {
 			RE::RENDER_TARGETS::kSAO,
 			RE::RENDER_TARGETS::kSAO_DOWNSCALED,
 			RE::RENDER_TARGETS::kSAO_CAMERAZ,
 			RE::RENDER_TARGETS::kSAO_CAMERAZ_MIP_LEVEL_0,
 			RE::RENDER_TARGETS::kSHADOW_MASK,
+			RE::RENDER_TARGETS::kUNDERWATER_MASK,
+			RE::RENDER_TARGETS::kGETHIT_BUFFER,
+			RE::RENDER_TARGETS::kIMAGESPACE_VOLUMETRIC_LIGHTING,
+			RE::RENDER_TARGETS::kHDR_BLOOM,
+			RE::RENDER_TARGETS::kMAIN_ONLY_ALPHA,
 		};
 		for (const auto neutralTarget : neutralTargets) {
-			auto& renderTarget = renderTargets[neutralTarget];
-			if (renderTarget.RTV) {
-				context->ClearRenderTargetView(
-					reinterpret_cast<ID3D11RenderTargetView*>(renderTarget.RTV), neutralWhite);
-			}
-		}
+				if (neutralTarget == RE::RENDER_TARGETS::kMAIN_ONLY_ALPHA) {
+					continue;
+				}
+				auto& renderTarget = renderTargets[neutralTarget];
+				if (renderTarget.RTV) {
+					const FLOAT* neutralValue = (neutralTarget == RE::RENDER_TARGETS::kSAO ||
+						neutralTarget == RE::RENDER_TARGETS::kSAO_DOWNSCALED ||
+						neutralTarget == RE::RENDER_TARGETS::kSAO_CAMERAZ ||
+						neutralTarget == RE::RENDER_TARGETS::kSAO_CAMERAZ_MIP_LEVEL_0 ||
+						neutralTarget == RE::RENDER_TARGETS::kSHADOW_MASK)
+						? neutralWhite
+						: neutralBlack;
+					context->ClearRenderTargetView(
+						reinterpret_cast<ID3D11RenderTargetView*>(renderTarget.RTV), neutralValue);
+				}
+				}
 
 		auto& mainCopy = renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
 		if (mainCopy.texture) {
