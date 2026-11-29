@@ -44,6 +44,7 @@ public:
 	int dumpFrames = 0;                // dump every Nth presented frame to shots/dump (0 = off)
 	int frameThrottleMs = 8;           // minimum ms between CERT frames in bootstrap (0 = every present)
 	int dumpCount = 0;                 // stop dumping after this many frames (0 = unlimited)
+	bool debugMarker = false;          // paint a marker quad encoding buffer index and frame parity
 
 private:
 	static std::wstring GetINIPath();

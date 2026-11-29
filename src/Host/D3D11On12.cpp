@@ -655,6 +655,11 @@ namespace Host::D3D11On12
 				static std::atomic<int> s_certPresents{ 0 };
 				static std::atomic<int> s_enginePresents{ 0 };
 				const int presentCall = ++s_presentCalls;
+				static std::atomic<int> s_proxyPresents{ 0 };
+				const int proxyPresent = ++s_proxyPresents;
+				if ((proxyPresent % 200) == 0) {
+					logger::info("[Host] proxy presents: count={} cert={} engine={}", proxyPresent, s_certPresents.load(), s_enginePresents.load());
+				}
 				if (presentCall <= 3) {
 					DXGI_SWAP_CHAIN_DESC1 desc1{};
 					m_realSwapChain->GetDesc1(&desc1);
@@ -688,6 +693,10 @@ namespace Host::D3D11On12
 					}
 
 					if (Host::GamePresent::IsReady()) {
+						static std::uint32_t indexLog = 0;
+						if ((indexLog++ % 60) == 0) {
+							logger::info("[Host] index at present: {} (log {})", m_realSwapChain->GetCurrentBackBufferIndex(), indexLog);
+						}
 						// Throttled presents do not render a frame; blit the cached image into the
 						// current backbuffer anyway, or DXGI would show a stale buffer.
 						if (!Host::GamePresent::ConsumeFrameWritten()) {
@@ -701,10 +710,12 @@ namespace Host::D3D11On12
 						const HRESULT certHr = a_params
 							? m_realSwapChain->Present1(a_syncInterval, certFlags, a_params)
 							: m_realSwapChain->Present(a_syncInterval, certFlags);
-						static bool loggedCertPresent = false;
-						if (!loggedCertPresent) {
-							loggedCertPresent = true;
-							logger::info("[Host] game window presents CERT frame: hr=0x{:08X}", static_cast<std::uint32_t>(certHr));
+						static std::uint32_t certLog = 0;
+						if ((certLog++ % 60) == 0) {
+							UINT lastPresentCount = 0;
+							m_realSwapChain->GetLastPresentCount(&lastPresentCount);
+							logger::info("[Host] cert present: hr=0x{:08X} lastPresent={} nextIndex={}",
+								static_cast<std::uint32_t>(certHr), lastPresentCount, m_realSwapChain->GetCurrentBackBufferIndex());
 						}
 						ID3D11Resource* certRes = m_wrappedBackbuffer11.get();
 						m_on12Device->AcquireWrappedResources(&certRes, 1);
@@ -957,6 +968,9 @@ namespace Host::D3D11On12
 			// Keep DXGI from hijacking Alt+Enter unexpectedly while we wrap the swapchain.
 			factory4->MakeWindowAssociation(a_pSwapChainDesc->OutputWindow, DXGI_MWA_NO_ALT_ENTER);
 
+			static std::atomic<int> s_proxyCount{ 0 };
+			logger::info("[Host] swapchain proxy #{} created (real swapchain {})", ++s_proxyCount,
+				static_cast<const void*>(swapChain3.get()));
 			auto* proxy = new SwapChainProxy(
 				swapChain3.get(),
 				swapChain4.get(),

@@ -24,10 +24,15 @@ namespace Host::GamePresent
 		uint32_t g_width = 0;
 		uint32_t g_height = 0;
 
-		struct TonemapConstants
+				struct TonemapConstants
 		{
 			float exposure;
-			float padding[3];
+			float padding0;
+			float markerOrigin[2];
+			float markerSize[2];
+			float markerColor[3];
+			float markerEnabled;
+			float padding1[2];
 		};
 
 		bool EnsurePipeline(nvrhi::IDevice* a_device)
@@ -293,6 +298,21 @@ namespace Host::GamePresent
 
 		TonemapConstants constants{};
 		constants.exposure = static_cast<float>(DeveloperSettings::Get().hostExposurePermille) / 1000.0f;
+		if (DeveloperSettings::Get().debugMarker) {
+			// Marker sits inside the centre crop the dumps read, so both a dump and a screenshot show it.
+			constants.markerOrigin[0] = static_cast<float>((g_width > 640 ? (g_width - 640) / 2 : 0) + 16);
+			constants.markerOrigin[1] = static_cast<float>((g_height > 360 ? (g_height - 360) / 2 : 0) + 16);
+			constants.markerSize[0] = 96.0f;
+			constants.markerSize[1] = 96.0f;
+			constants.markerColor[0] = static_cast<float>(index + 1) / 3.0f;       // red: swapchain buffer
+			constants.markerColor[1] = (g_frameCounter & 1) ? 0.95f : 0.10f;        // green: frame parity
+			constants.markerColor[2] = 0.10f;
+			constants.markerEnabled = 1.0f;
+			static std::uint32_t markerLog = 0;
+			if ((markerLog++ % 60) == 0) {
+				logger::info("[Host] marker written: buffer={} parity={} frame={}", index, static_cast<int>(g_frameCounter & 1), g_frameCounter);
+			}
+		}
 		a_commandList->writeBuffer(g_constantBuffer, &constants, sizeof(constants));
 
 		a_commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);

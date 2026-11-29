@@ -1,11 +1,19 @@
-// Tonemap for the host preview window: linear HDR (RGBA16_FLOAT) -> sRGB-encoded LDR.
+// Tonemap for the host preview / game-window present: linear HDR (RGBA16_FLOAT) -> sRGB LDR.
 //
 // Community Shaders applied tonemapping in its own present path; with CS removed CERT has to do it,
 // otherwise the raw linear image looks either black or blown out.
+//
+// The optional marker quad paints a solid colour block that encodes which swapchain buffer and which
+// frame parity were written. It makes it visible from a screenshot which buffer is actually displayed.
 cbuffer TonemapConstants : register(b0)
 {
     float Exposure;
-    float3 _padding;
+    float Padding0;
+    float2 MarkerOrigin;
+    float2 MarkerSize;
+    float3 MarkerColor;
+    float MarkerEnabled;
+    float2 Padding1;
 };
 
 Texture2D<float4> Source : register(t0);
@@ -47,5 +55,13 @@ void main(uint3 a_dispatchThreadID : SV_DispatchThreadID)
     const float3 hdr = Source.Load(int3(a_dispatchThreadID.xy, 0)).rgb * Exposure;
     float3 ldr = ACESFitted(hdr);
     ldr = pow(max(ldr, 0.0), 1.0 / 2.2);
+
+    if (MarkerEnabled > 0.5) {
+        const float2 p = float2(a_dispatchThreadID.xy);
+        const bool inside = all(p >= MarkerOrigin) && all(p < MarkerOrigin + MarkerSize);
+        if (inside)
+            ldr = MarkerColor;
+    }
+
     Destination[a_dispatchThreadID.xy] = float4(ldr, 1.0);
 }

@@ -26,10 +26,15 @@ namespace Host::Preview
 		nvrhi::ComputePipelineHandle g_pipeline;
 		nvrhi::BufferHandle g_constantBuffer;
 
-		struct TonemapConstants
+				struct TonemapConstants
 		{
 			float exposure;
-			float padding[3];
+			float padding0;
+			float markerOrigin[2];
+			float markerSize[2];
+			float markerColor[3];
+			float markerEnabled;
+			float padding1[2];
 		};
 
 		LRESULT CALLBACK WindowProc(HWND a_window, UINT a_message, WPARAM a_wParam, LPARAM a_lParam)
