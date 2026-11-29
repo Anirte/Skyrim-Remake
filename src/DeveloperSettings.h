@@ -41,6 +41,9 @@ public:
 	int hostAmbientPermille = 80;  // fallback sky ambient when Community Shaders is absent (per mille)
 	int hostExposurePermille = 1000;  // tonemap exposure for the host preview (per mille)
 	bool gamePresent = false;          // present CERT's frame in the game window instead of the engine frame
+	int dumpFrames = 0;                // dump every Nth presented frame to shots/dump (0 = off)
+	int frameThrottleMs = 8;           // minimum ms between CERT frames in bootstrap (0 = every present)
+	int dumpCount = 0;                 // stop dumping after this many frames (0 = unlimited)
 
 private:
 	static std::wstring GetINIPath();

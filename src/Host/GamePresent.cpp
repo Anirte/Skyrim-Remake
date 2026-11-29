@@ -16,6 +16,10 @@ namespace Host::GamePresent
 		nvrhi::TextureHandle g_tonemapTarget;
 		std::vector<nvrhi::TextureHandle> g_backbufferHandles;
 		nvrhi::BindingSetHandle g_bindingSet;
+		nvrhi::ITexture* g_boundMain = nullptr;
+		uint32_t g_presentIndex = 0;
+		bool g_frameWritten = false;
+		uint32_t g_frameCounter = 0;
 
 		uint32_t g_width = 0;
 		uint32_t g_height = 0;
@@ -134,12 +138,87 @@ namespace Host::GamePresent
 		}
 	}
 
-	void SetSwapChain(IDXGISwapChain3* a_swapChain)
+		// ---- Optional in-game frame dump -------------------------------------------------
+		// Writes the image we actually put into a swapchain buffer to disk, so frames can be
+		// inspected without anybody looking at the (flickering) window.
+		nvrhi::StagingTextureHandle g_dumpStaging;
+		bool g_dumpPending = false;
+		uint32_t g_dumpIndex = 0;
+		uint32_t g_dumpFileIndex = 0;
+		std::string g_dumpTag;
+		uint32_t g_dumpWidth = 0;
+		uint32_t g_dumpHeight = 0;
+		size_t g_dumpRowPitch = 0;
+
+		std::filesystem::path DumpDirectory()
+		{
+			return std::filesystem::path("E:\\Dev\\skyrim_pt\\shots\\dump");
+		}
+
+		void FlushPendingDump(nvrhi::IDevice* a_device)
+		{
+			if (!g_dumpPending || !g_dumpStaging) {
+				return;
+			}
+			size_t rowPitch = 0;
+			if (const void* mapped = a_device->mapStagingTexture(g_dumpStaging, nvrhi::TextureSlice().setWidth(g_dumpWidth).setHeight(g_dumpHeight), nvrhi::CpuAccessMode::Read, &rowPitch)) {
+				std::error_code ec;
+				std::filesystem::create_directories(DumpDirectory(), ec);
+				const auto rawPath = DumpDirectory() / std::format("{}_{:05}.raw", g_dumpTag, g_dumpFileIndex);
+				const auto metaPath = DumpDirectory() / std::format("{}_{:05}.txt", g_dumpTag, g_dumpFileIndex);
+				if (FILE* f = fopen(rawPath.string().c_str(), "wb")) {
+					const auto* base = static_cast<const std::uint8_t*>(mapped);
+					const size_t rowBytes = static_cast<size_t>(g_dumpWidth) * 4;
+					for (uint32_t y = 0; y < g_dumpHeight; ++y) {
+						fwrite(base + static_cast<size_t>(y) * rowPitch, 1, rowBytes, f);
+					}
+					fclose(f);
+				}
+				if (FILE* m = fopen(metaPath.string().c_str(), "w")) {
+					fprintf(m, "%u %u\n", g_dumpWidth, g_dumpHeight);
+					fclose(m);
+				}
+				logger::info("[Host] dumped frame {}", rawPath.string());
+				a_device->unmapStagingTexture(g_dumpStaging);
+			}
+			g_dumpPending = false;
+		}
+
+		void QueueDump(nvrhi::ICommandList* a_commandList, nvrhi::IDevice* a_device, nvrhi::ITexture* a_source, const char* a_tag)
+		{
+			if (!a_commandList || !a_source) {
+				return;
+			}
+			if (!g_dumpStaging) {
+				nvrhi::TextureDesc desc{};
+				desc.width = 640;
+				desc.height = 360;
+				desc.format = nvrhi::Format::RGBA8_UNORM;
+				desc.dimension = nvrhi::TextureDimension::Texture2D;
+				g_dumpStaging = a_device->createStagingTexture(desc, nvrhi::CpuAccessMode::Read);
+				if (!g_dumpStaging) {
+					return;
+				}
+			}
+			g_dumpWidth = 640;
+			g_dumpHeight = 360;
+			g_dumpTag = a_tag;
+			const uint32_t sourceX = (g_width > 640) ? (g_width - 640) / 2 : 0;
+			const uint32_t sourceY = (g_height > 360) ? (g_height - 360) / 2 : 0;
+			a_commandList->copyTexture(g_dumpStaging, nvrhi::TextureSlice().setWidth(640).setHeight(360), a_source,
+				nvrhi::TextureSlice().setOrigin(sourceX, sourceY, 0).setWidth(640).setHeight(360));
+			g_dumpPending = true;
+			g_dumpFileIndex = g_dumpIndex++;
+			logger::info("[Host] dump {} slot={} frame={}", g_dumpFileIndex, Renderer::GetSingleton()->GetCurrentSlot(), Renderer::GetSingleton()->GetFrameIndex());
+		}
+
+		void SetSwapChain(IDXGISwapChain3* a_swapChain)
 	{
 		if (g_swapChain.get() == a_swapChain) {
 			return;
 		}
 		g_swapChain = nullptr;
+		g_boundMain = nullptr;
 		if (a_swapChain) {
 			winrt::com_ptr<IDXGISwapChain3> copy;
 			if (SUCCEEDED(a_swapChain->QueryInterface(IID_PPV_ARGS(copy.put())))) {
@@ -196,7 +275,9 @@ namespace Host::GamePresent
 			return;
 		}
 
-		if (!g_bindingSet) {
+		// RenderTarget::Main is a per-frame ring buffer: the binding set must follow the current slot,
+		// otherwise half the frames read a stale (black) texture - which is exactly the flicker.
+		if (!g_bindingSet || g_boundMain != main) {
 			nvrhi::BindingSetDesc setDesc;
 			setDesc.bindings = {
 				nvrhi::BindingSetItem::ConstantBuffer(0, g_constantBuffer),
@@ -207,6 +288,7 @@ namespace Host::GamePresent
 			if (!g_bindingSet) {
 				return;
 			}
+			g_boundMain = main;
 		}
 
 		TonemapConstants constants{};
@@ -220,7 +302,65 @@ namespace Host::GamePresent
 		a_commandList->setComputeState(state);
 		a_commandList->dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
 
+		// Only the current backbuffer may be written: DXGI owns the others. Throttled presents are
+		// covered by BlitToBackbuffer(), which copies the cached image into the then-current buffer.
 		a_commandList->copyTexture(g_backbufferHandles[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
+		g_frameWritten = true;
+
+		// Optional in-game frame dump: capture what we present without anybody looking at the window.
+		const int dumpInterval = DeveloperSettings::Get().dumpFrames;
+		const int dumpCount = DeveloperSettings::Get().dumpCount;
+		if (dumpInterval > 0 && (dumpCount <= 0 || g_dumpIndex < static_cast<uint32_t>(dumpCount))) {
+			FlushPendingDump(device);
+			if ((g_frameCounter++ % static_cast<uint32_t>(dumpInterval)) == 0) {
+				QueueDump(a_commandList, device, g_backbufferHandles[index], "frame");
+			}
+		}
+	}
+
+	bool BlitToBackbuffer()
+	{
+		if (!g_tonemapTarget || g_backbufferHandles.empty() || !g_swapChain) {
+			return false;
+		}
+
+		auto* renderer = Renderer::GetSingleton();
+		auto* device = renderer ? renderer->GetDevice() : nullptr;
+		if (!device) {
+			return false;
+		}
+
+		const UINT index = g_swapChain->GetCurrentBackBufferIndex();
+		if (index >= g_backbufferHandles.size()) {
+			return false;
+		}
+
+		const int dumpInterval = DeveloperSettings::Get().dumpFrames;
+		if (dumpInterval > 0) {
+			FlushPendingDump(device);
+		}
+
+		auto commandList = device->createCommandList();
+		if (!commandList) {
+			return false;
+		}
+		commandList->open();
+		// A fresh command list does not know the state the cached image was left in by the frame list.
+		commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+		commandList->copyTexture(g_backbufferHandles[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
+		if (dumpInterval > 0 && (g_frameCounter++ % static_cast<uint32_t>(dumpInterval)) == 0) {
+			QueueDump(commandList, device, g_backbufferHandles[index], "blit");
+		}
+		commandList->close();
+		device->executeCommandList(commandList);
+		return true;
+	}
+
+	bool ConsumeFrameWritten()
+	{
+		const bool written = g_frameWritten;
+		g_frameWritten = false;
+		return written;
 	}
 
 	void Shutdown()
@@ -232,6 +372,7 @@ namespace Host::GamePresent
 		g_bindingLayout = nullptr;
 		g_constantBuffer = nullptr;
 		g_swapChain = nullptr;
+		g_boundMain = nullptr;
 		g_width = g_height = 0;
 	}
 }

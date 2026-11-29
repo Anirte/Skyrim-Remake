@@ -1,4 +1,4 @@
-#include "D3D11On12.h"
+﻿#include "D3D11On12.h"
 #include "Bootstrap.h"
 #include "GamePresent.h"
 #include "HostContext.h"
@@ -651,6 +651,21 @@ namespace Host::D3D11On12
 			{
 				std::scoped_lock lock(m_mutex);
 
+				static std::atomic<int> s_presentCalls{ 0 };
+				static std::atomic<int> s_certPresents{ 0 };
+				static std::atomic<int> s_enginePresents{ 0 };
+				const int presentCall = ++s_presentCalls;
+				if (presentCall <= 3) {
+					DXGI_SWAP_CHAIN_DESC1 desc1{};
+					m_realSwapChain->GetDesc1(&desc1);
+					logger::info("[Host] present args: sync={} flags=0x{:X} tearing={} buffers={} effect={} fmt={}",
+						a_syncInterval, a_flags, m_tearingEnabled ? 1 : 0, desc1.BufferCount, static_cast<int>(desc1.SwapEffect), static_cast<int>(desc1.Format));
+				}
+				if ((presentCall % 60) == 0) {
+					logger::info("[Host] presents: total={} cert={} engine={}",
+						presentCall, s_certPresents.load(), s_enginePresents.load());
+				}
+
 				if (!m_wrappedBackbuffer11 || !m_backbuffer12 || m_swapChainBuffers.empty()) {
 					return m_realSwapChain->Present(a_syncInterval, a_flags);
 				}
@@ -673,6 +688,12 @@ namespace Host::D3D11On12
 					}
 
 					if (Host::GamePresent::IsReady()) {
+						// Throttled presents do not render a frame; blit the cached image into the
+						// current backbuffer anyway, or DXGI would show a stale buffer.
+						if (!Host::GamePresent::ConsumeFrameWritten()) {
+							Host::GamePresent::BlitToBackbuffer();
+						}
+						++s_certPresents;
 						UINT certFlags = a_flags;
 						if (!m_tearingEnabled || a_syncInterval != 0) {
 							certFlags &= ~DXGI_PRESENT_ALLOW_TEARING;
@@ -728,6 +749,7 @@ namespace Host::D3D11On12
 				} else {
 					presentHr = m_realSwapChain->Present(a_syncInterval, presentFlags);
 				}
+				++s_enginePresents;
 
 				static bool loggedFirst = false;
 				if (!loggedFirst) {

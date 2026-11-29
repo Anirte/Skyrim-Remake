@@ -12,6 +12,13 @@ namespace Host::GamePresent
 	// Records tonemap of RenderTarget::Main into the current game swapchain backbuffer.
 	void Copy(nvrhi::ICommandList* a_commandList);
 
+	// Copies the cached tonemapped image into the current swapchain backbuffer. Must run on every
+	// present: with flip-model buffers, a present without a write shows a stale buffer.
+	bool BlitToBackbuffer();
+
+	// True when this frame rendered and already wrote the current backbuffer.
+	bool ConsumeFrameWritten();
+
 	bool IsReady();
 	bool HasSwapChain();
 	void Shutdown();

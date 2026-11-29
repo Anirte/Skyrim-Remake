@@ -176,7 +176,8 @@ namespace Host::Bootstrap
 
 		// Drive at most ~120 fps: the hook fires for every render pass of every frame.
 		const auto now = std::chrono::steady_clock::now();
-		if (now - g_lastFrame < std::chrono::milliseconds(8)) {
+		const int throttleMs = DeveloperSettings::Get().frameThrottleMs;
+		if (throttleMs > 0 && now - g_lastFrame < std::chrono::milliseconds(throttleMs)) {
 			return;
 		}
 		g_lastFrame = now;
