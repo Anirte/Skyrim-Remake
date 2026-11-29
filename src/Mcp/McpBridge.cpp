@@ -467,6 +467,33 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 		return;
 	}
 
+	if (a_name == "ptfeat") {
+		// Toggle a path-tracing feature cache at runtime: ptfeat / <ReSTIRGI|Sharc|NRD> / <0|1>.
+		if (a_args.size() < 2) {
+			WriteResponse(a_commandPath, false, { "reason=usage: ptfeat <name> <0|1>" });
+			return;
+		}
+		std::string name = a_args[0];
+		for (auto& character : name) {
+			character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+		}
+		const bool enabled = std::atoi(a_args[1].c_str()) != 0;
+		Settings settings = scene->m_Settings;
+		if (name == "restirgi") {
+			settings.ReSTIRGI.Enabled = enabled;
+		} else if (name == "sharc") {
+			settings.SHaRCSettings.Enabled = enabled;
+		} else if (name == "nrd") {
+			settings.GeneralSettings.Denoiser = enabled ? Denoiser::NRD_Relax : Denoiser::None;
+		} else {
+			WriteResponse(a_commandPath, false, { std::format("reason=unknown feature {}", name) });
+			return;
+		}
+		scene->UpdateSettings(settings);
+		WriteResponse(a_commandPath, true, { std::format("{}={}", name, enabled ? 1 : 0) });
+		return;
+	}
+
 	if (a_name == "debugtarget") {
 		// Debug: 0 = path tracing, 1..N = draw that engine render target instead.
 		const std::string value = a_args.empty() ? std::string("0") : a_args.front();
