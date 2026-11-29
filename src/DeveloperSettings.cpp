@@ -78,7 +78,7 @@ void DeveloperSettings::Load()
 	dumpEngineOverlay = getInt(L"Host", L"DumpEngineOverlay", 0) != 0;
 	cullParticles = getInt(L"Host", L"CullParticles", 1) != 0;
 	previewWindow = getInt(L"Host", L"PreviewWindow", 0) != 0;
-	skipImagespace = getInt(L"Host", L"SkipImagespace", 0) != 0;
+	skipImagespace = getInt(L"Host", L"SkipImagespace", 1) != 0;
 	previewFullscreen = getInt(L"Host", L"PreviewFullscreen", 0) != 0;
 
 	logger::info(

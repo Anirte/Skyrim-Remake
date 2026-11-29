@@ -1622,30 +1622,9 @@ float main(float4 position : SV_Position) : SV_Depth
 				context->PSSetShaderResources(0, 1, &nullDepthSrv);
 				g_on12Device->ReleaseWrappedResources(&wrappedDepthResource, 1);
 
-				// Soft-particle shaders sample the depth copies, so refresh them as well.
-				if (mainDepth.texture) {
-					auto* mainDepthTexture = reinterpret_cast<ID3D11Texture2D*>(mainDepth.texture);
-					D3D11_TEXTURE2D_DESC sourceDepthDesc{};
-					mainDepthTexture->GetDesc(&sourceDepthDesc);
-					const RE::RENDER_TARGETS_DEPTHSTENCIL::RENDER_TARGET_DEPTHSTENCIL copyTargets[] = {
-						RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN_COPY,
-						RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY,
-					};
-					for (const auto copyTarget : copyTargets) {
-						auto* copyDepthTexture = reinterpret_cast<ID3D11Texture2D*>(depthStencils[copyTarget].texture);
-						if (!copyDepthTexture || copyDepthTexture == mainDepthTexture) {
-							continue;
-						}
-						D3D11_TEXTURE2D_DESC copyDepthDesc{};
-						copyDepthTexture->GetDesc(&copyDepthDesc);
-						if (sourceDepthDesc.Width == copyDepthDesc.Width &&
-							sourceDepthDesc.Height == copyDepthDesc.Height &&
-							sourceDepthDesc.Format == copyDepthDesc.Format &&
-							sourceDepthDesc.SampleDesc.Count == copyDepthDesc.SampleDesc.Count) {
-							context->CopyResource(copyDepthTexture, mainDepthTexture);
-						}
-					}
-				}
+				// kMAIN_COPY and kPOST_ZPREPASS_COPY stay cleared to 1.0f: only kMAIN needs the path-traced
+				// depth (particle occlusion). Copying it into the spare buffers let hidden post passes
+				// rebuild blotchy screen-space ambient occlusion over the path-traced image.
 			}
 		}
 
