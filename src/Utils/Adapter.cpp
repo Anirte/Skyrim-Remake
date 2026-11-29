@@ -1,4 +1,4 @@
-#include "Adapter.h"
+﻿#include "Adapter.h"
 #include "Constants.h"
 #include "Scene.h"
 
@@ -633,8 +633,23 @@ namespace Util
 			auto* worldCamera = RE::Main::WorldRootCamera();
 			if (worldCamera) {
 				const float3 shadowPosAdjust = data.posAdjust;
-				const auto& cameraTransform = worldCamera->world;
-				const float3 cameraPos{ cameraTransform.translate.x, cameraTransform.translate.y, cameraTransform.translate.z };
+				// The world root camera is NOT the render camera (measured 120 units above and 140 aside
+				// from the player, and it drifts on its own), so read the eye position from the player
+				// camera and only fall back to the world root camera if it is unset.
+				auto* playerCameraForPos = RE::PlayerCamera::GetSingleton();
+				float3 cameraPos{};
+				bool haveCameraPos = false;
+				if (playerCameraForPos) {
+					const auto& cameraRuntime = playerCameraForPos->GetRuntimeData2();
+					if (cameraRuntime.pos.x != 0.0f || cameraRuntime.pos.y != 0.0f || cameraRuntime.pos.z != 0.0f) {
+						cameraPos = float3{ cameraRuntime.pos.x, cameraRuntime.pos.y, cameraRuntime.pos.z };
+						haveCameraPos = true;
+					}
+				}
+				if (!haveCameraPos) {
+					const auto& cameraTransform = worldCamera->world;
+					cameraPos = float3{ cameraTransform.translate.x, cameraTransform.translate.y, cameraTransform.translate.z };
+				}
 				data.posAdjust = cameraPos;
 				data.previousPosAdjust = s_PreviousPosAdjust;
 				s_PreviousPosAdjust = cameraPos;
