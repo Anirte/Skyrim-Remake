@@ -1,4 +1,4 @@
-#include "GamePresent.h"
+﻿#include "GamePresent.h"
 #include "DeveloperSettings.h"
 #include "Renderer.h"
 #include "ShaderUtils.h"
@@ -9,6 +9,7 @@ namespace Host::GamePresent
 {
 	namespace
 	{
+		winrt::com_ptr<IDXGISwapChain3> g_swapChain;
 		nvrhi::BindingLayoutHandle g_bindingLayout;
 		nvrhi::ComputePipelineHandle g_pipeline;
 		nvrhi::BufferHandle g_constantBuffer;
@@ -65,10 +66,14 @@ namespace Host::GamePresent
 			return g_constantBuffer != nullptr;
 		}
 
-		bool EnsureTargets(nvrhi::IDevice* a_device, IDXGISwapChain3* a_swapChain)
+		bool EnsureTargets(nvrhi::IDevice* a_device)
 		{
+			if (!g_swapChain) {
+				return false;
+			}
+
 			DXGI_SWAP_CHAIN_DESC1 desc{};
-			if (FAILED(a_swapChain->GetDesc1(&desc)) || desc.Width == 0 || desc.Height == 0) {
+			if (FAILED(g_swapChain->GetDesc1(&desc)) || desc.Width == 0 || desc.Height == 0) {
 				return false;
 			}
 
@@ -95,7 +100,7 @@ namespace Host::GamePresent
 			g_backbufferHandles.clear();
 			for (UINT i = 0; i < desc.BufferCount; ++i) {
 				winrt::com_ptr<ID3D12Resource> buffer;
-				if (FAILED(a_swapChain->GetBuffer(i, IID_PPV_ARGS(buffer.put())))) {
+				if (FAILED(g_swapChain->GetBuffer(i, IID_PPV_ARGS(buffer.put())))) {
 					g_backbufferHandles.clear();
 					return false;
 				}
@@ -120,7 +125,7 @@ namespace Host::GamePresent
 
 			// The engine may have configured a linear (HDR) colour space on its swapchain; our
 			// tonemapped LDR output must be presented as sRGB-like gamma 2.2 or it looks dark and tinted.
-			if (SUCCEEDED(a_swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) {
+			if (SUCCEEDED(g_swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))) {
 				logger::info("[Host] game present: swapchain colour space set to RGB_FULL_G22_NONE_P709");
 			}
 
@@ -129,29 +134,66 @@ namespace Host::GamePresent
 		}
 	}
 
-	bool TonemapToBackbuffer(IDXGISwapChain3* a_swapChain, ID3D12Device* a_device, ID3D12CommandQueue* a_queue)
+	void SetSwapChain(IDXGISwapChain3* a_swapChain)
 	{
-		(void)a_device;
-		(void)a_queue;
+		if (g_swapChain.get() == a_swapChain) {
+			return;
+		}
+		g_swapChain = nullptr;
+		if (a_swapChain) {
+			winrt::com_ptr<IDXGISwapChain3> copy;
+			if (SUCCEEDED(a_swapChain->QueryInterface(IID_PPV_ARGS(copy.put())))) {
+				g_swapChain = copy;
+			}
+		}
+		g_backbufferHandles.clear();
+		g_tonemapTarget = nullptr;
+		g_bindingSet = nullptr;
+		logger::info("[Host] game present: set swapchain {}", a_swapChain != nullptr ? 1 : 0);
+	}
+
+	bool IsReady()
+	{
+		return g_swapChain != nullptr && g_tonemapTarget != nullptr;
+	}
+
+	bool HasSwapChain()
+	{
+		return g_swapChain != nullptr;
+	}
+
+	void Copy(nvrhi::ICommandList* a_commandList)
+	{
+		static bool loggedCopy = false;
+		if (!loggedCopy) {
+			loggedCopy = true;
+			logger::info("[Host] game present copy: entered list={} swapChain={}", a_commandList ? 1 : 0, g_swapChain ? 1 : 0);
+		}
+		if (!a_commandList || !g_swapChain) {
+			return;
+		}
 
 		auto* renderer = Renderer::GetSingleton();
 		auto* device = renderer ? renderer->GetDevice() : nullptr;
-		if (!device || !a_swapChain) {
-			return false;
+		if (!device) {
+			return;
 		}
 
 		auto* main = renderer->RenderTargetManager().GetTexture(RenderTarget::Main);
 		if (!main) {
-			return false;
+			return;
 		}
 
-		if (!EnsurePipeline(device) || !EnsureTargets(device, a_swapChain)) {
-			return false;
+		if (!g_pipeline && !EnsurePipeline(device)) {
+			return;
+		}
+		if (!EnsureTargets(device)) {
+			return;
 		}
 
-		const UINT index = a_swapChain->GetCurrentBackBufferIndex();
+		const UINT index = g_swapChain->GetCurrentBackBufferIndex();
 		if (index >= g_backbufferHandles.size()) {
-			return false;
+			return;
 		}
 
 		if (!g_bindingSet) {
@@ -163,32 +205,22 @@ namespace Host::GamePresent
 			};
 			g_bindingSet = device->createBindingSet(setDesc, g_bindingLayout);
 			if (!g_bindingSet) {
-				return false;
+				return;
 			}
 		}
 
-		auto commandList = device->createCommandList();
-		if (!commandList) {
-			return false;
-		}
-		commandList->open();
-
 		TonemapConstants constants{};
 		constants.exposure = static_cast<float>(DeveloperSettings::Get().hostExposurePermille) / 1000.0f;
-		commandList->writeBuffer(g_constantBuffer, &constants, sizeof(constants));
+		a_commandList->writeBuffer(g_constantBuffer, &constants, sizeof(constants));
 
-		commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+		a_commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
 		nvrhi::ComputeState state;
 		state.pipeline = g_pipeline;
 		state.bindings = { g_bindingSet };
-		commandList->setComputeState(state);
-		commandList->dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
+		a_commandList->setComputeState(state);
+		a_commandList->dispatch((g_width + 7) / 8, (g_height + 7) / 8, 1);
 
-		commandList->copyTexture(g_backbufferHandles[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
-		commandList->close();
-
-		device->executeCommandList(commandList);
-		return true;
+		a_commandList->copyTexture(g_backbufferHandles[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
 	}
 
 	void Shutdown()
@@ -199,6 +231,7 @@ namespace Host::GamePresent
 		g_pipeline = nullptr;
 		g_bindingLayout = nullptr;
 		g_constantBuffer = nullptr;
+		g_swapChain = nullptr;
 		g_width = g_height = 0;
 	}
 }

@@ -1,4 +1,4 @@
-﻿#include "DeveloperSettings.h"
+#include "DeveloperSettings.h"
 
 #include <format>
 
@@ -74,7 +74,7 @@ void DeveloperSettings::Load()
 
 	logger::info(
 		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} mcp={} pollMs={} "
-		"filterFake={} fallbackISL={} debugCull={} ambientPermille={} exposurePermille={}",
+		"filterFake={} fallbackISL={} debugCull={} ambientPermille={} exposurePermille={} gamePresent={}",
 		stl::utf16_to_utf8(iniPath).value_or("<unicode error>"),
 		lightStatsEnabled,
 		lightStatsLogIntervalFrames,
@@ -87,5 +87,6 @@ void DeveloperSettings::Load()
 		fallbackISL,
 		debugCull,
 		hostAmbientPermille,
-		hostExposurePermille);
+		hostExposurePermille,
+		gamePresent);
 }

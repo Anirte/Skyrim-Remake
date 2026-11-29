@@ -10,6 +10,7 @@
 #include "Window/WindowActive.h"
 #include "Host/HostContext.h"
 #include "Host/D3D11On12.h"
+#include "Host/GamePresent.h"
 #include "Host/Preview.h"
 
 #include "Hooks.h"
@@ -469,6 +470,19 @@ void Scene::Execute()
 	// Step 2 of dropping CS: mirror our final image into our own preview window/swapchain.
 	if (!m_IsDXVK && DeveloperSettings::Get().hostPreview) {
 		Host::Preview::Copy(commandList);
+	}
+
+	// Present the CERT frame in the game window: recorded into this frame's command list so it reads
+	// exactly the image this frame produced (same timing as the preview window).
+	{
+		static bool loggedGamePresentGate = false;
+		if (!loggedGamePresentGate) {
+			loggedGamePresentGate = true;
+			logger::info("[Host] game present gate: setting={} swapChain={}", DeveloperSettings::Get().gamePresent ? 1 : 0, Host::GamePresent::HasSwapChain() ? 1 : 0);
+		}
+	}
+	if (DeveloperSettings::Get().gamePresent && Host::GamePresent::HasSwapChain()) {
+		Host::GamePresent::Copy(commandList);
 	}
 
 	renderer->EndExecution();

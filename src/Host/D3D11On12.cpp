@@ -662,8 +662,17 @@ namespace Host::D3D11On12
 				// Present CERT's own frame when Community Shaders is not driving the renderer: render
 				// the PT frame, tonemap it into the game swapchain and present instead of the engine frame.
 				if (DeveloperSettings::Get().gamePresent && Host::Bootstrap::IsActive()) {
+					Host::GamePresent::SetSwapChain(m_realSwapChain.get());
 					Host::Bootstrap::FrameTick();
-					if (Host::GamePresent::TonemapToBackbuffer(m_realSwapChain.get(), m_d3d12Device.get(), m_graphicsQueue.get())) {
+					static bool loggedQueueCheck = false;
+					if (!loggedQueueCheck) {
+						loggedQueueCheck = true;
+						logger::info("[Host] present: engine queue {} host queue (same={})",
+							static_cast<const void*>(m_graphicsQueue.get()),
+							Host::GetGraphicsQueue() == m_graphicsQueue.get() ? 1 : 0);
+					}
+
+					if (Host::GamePresent::IsReady()) {
 						UINT certFlags = a_flags;
 						if (!m_tearingEnabled || a_syncInterval != 0) {
 							certFlags &= ~DXGI_PRESENT_ALLOW_TEARING;
