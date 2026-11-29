@@ -600,8 +600,8 @@ namespace Util
 			// the same culled world pass as the rest of the shadow state, so keep our own history.
 			static float3 s_PreviousPosAdjust{};
 			static float4x4 s_PreviousViewProj = float4x4::Identity;
+			static bool s_hasPreviousCamera = false;
 			static bool s_loggedCameraSource = false;
-			static bool s_loggedCameraFallback = false;
 
 			// The shadow state only exists once the game has a rendered world; at the main menu
 			// (or during bootstrap before the first frame) it is null - return identity data then.
@@ -633,83 +633,52 @@ namespace Util
 			auto* worldCamera = RE::Main::WorldRootCamera();
 			if (worldCamera) {
 				const float3 shadowPosAdjust = data.posAdjust;
-				// The world root camera is NOT the render camera (measured 120 units above and 140 aside
-				// from the player, and it drifts on its own), so read the eye position from the player
-				// camera and only fall back to the world root camera if it is unset.
-				auto* playerCameraForPos = RE::PlayerCamera::GetSingleton();
-				float3 cameraPos{};
-				bool haveCameraPos = false;
-				if (playerCameraForPos) {
-					const auto& cameraRuntime = playerCameraForPos->GetRuntimeData2();
-					if (cameraRuntime.pos.x != 0.0f || cameraRuntime.pos.y != 0.0f || cameraRuntime.pos.z != 0.0f) {
-						cameraPos = float3{ cameraRuntime.pos.x, cameraRuntime.pos.y, cameraRuntime.pos.z };
-						haveCameraPos = true;
-					}
+				const auto& cameraTransform = worldCamera->world;
+				const float3 cameraPos{
+					cameraTransform.translate.x,
+					cameraTransform.translate.y,
+					cameraTransform.translate.z
+				};
+
+				// NiCamera::world.rotate stores its basis columns as [-forward, up, right], while Skyrim's
+				// viewMat expects [right, up, -forward] in its own columns. Taking position and orientation
+				// from this single transform keeps path tracing aligned with the engine's smoothed camera
+				// (so engine particles stay glued to their candles while strafing) and works the same in
+				// first person, third person and the vanity/free camera.
+				const auto& rot = cameraTransform.rotate;
+				float4x4 view = float4x4::Identity;
+				view.m[0][0] = rot.entry[0][2];
+				view.m[1][0] = rot.entry[1][2];
+				view.m[2][0] = rot.entry[2][2];
+				view.m[0][1] = rot.entry[0][1];
+				view.m[1][1] = rot.entry[1][1];
+				view.m[2][1] = rot.entry[2][1];
+				view.m[0][2] = rot.entry[0][0];
+				view.m[1][2] = rot.entry[1][0];
+				view.m[2][2] = rot.entry[2][0];
+				view.m[0][3] = view.m[1][3] = view.m[2][3] = 0.0f;
+				view.m[3][0] = view.m[3][1] = view.m[3][2] = 0.0f;
+				view.m[3][3] = 1.0f;
+
+				const float4x4 viewProj = view * data.projMat;
+				if (!s_hasPreviousCamera) {
+					s_PreviousPosAdjust = cameraPos;
+					s_PreviousViewProj = viewProj;
+					s_hasPreviousCamera = true;
 				}
-				if (!haveCameraPos) {
-					const auto& cameraTransform = worldCamera->world;
-					cameraPos = float3{ cameraTransform.translate.x, cameraTransform.translate.y, cameraTransform.translate.z };
-				}
-				// Keep the eye position on the player's own horizontal position: the engine camera position
-				// is interpolated/smoothed and mixing it with the player's angles made the path-traced
-				// image jitter against the game's camera every frame. Height still comes from the camera,
-				// which is what changes when crouching.
-				if (auto* playerForPos = RE::PlayerCharacter::GetSingleton()) {
-					const auto playerPosition = playerForPos->GetPosition();
-					cameraPos.x = playerPosition.x;
-					cameraPos.y = playerPosition.y;
-				}
+
 				data.posAdjust = cameraPos;
 				data.previousPosAdjust = s_PreviousPosAdjust;
+				data.viewMat = view;
+				data.viewProjMatrixUnjittered = viewProj;
+				data.previousViewProjMatrixUnjittered = s_PreviousViewProj;
+
 				s_PreviousPosAdjust = cameraPos;
-
-				auto* player = RE::PlayerCharacter::GetSingleton();
-				auto* playerCamera = RE::PlayerCamera::GetSingleton();
-				const bool firstPerson = player && playerCamera && playerCamera->currentState &&
-					playerCamera->currentState->id == RE::CameraState::kFirstPerson;
-				if (firstPerson) {
-					const auto angle = player->GetAngle();
-					const float pitch = angle.x;
-					const float yaw = angle.z;
-					const float sinYaw = std::sin(yaw);
-					const float cosYaw = std::cos(yaw);
-					const float sinPitch = std::sin(pitch);
-					const float cosPitch = std::cos(pitch);
-
-					const float3 forward{ -sinYaw * cosPitch, -cosYaw * cosPitch, sinPitch };
-					const float3 right{ cosYaw, -sinYaw, 0.0f };
-					const float3 up{
-						forward.y * right.z - forward.z * right.y,
-						forward.z * right.x - forward.x * right.z,
-						forward.x * right.y - forward.y * right.x
-					};
-
-					float4x4 view = float4x4::Identity;
-					view.m[0][0] = right.x;
-					view.m[1][0] = right.y;
-					view.m[2][0] = right.z;
-					view.m[0][1] = up.x;
-					view.m[1][1] = up.y;
-					view.m[2][1] = up.z;
-					view.m[0][2] = -forward.x;
-					view.m[1][2] = -forward.y;
-					view.m[2][2] = -forward.z;
-					view.m[0][3] = view.m[1][3] = view.m[2][3] = 0.0f;
-					view.m[3][0] = view.m[3][1] = view.m[3][2] = 0.0f;
-					view.m[3][3] = 1.0f;
-
-					data.viewMat = view;
-					data.viewProjMatrixUnjittered = view * data.projMat;
-					data.previousViewProjMatrixUnjittered = s_PreviousViewProj;
-					s_PreviousViewProj = data.viewProjMatrixUnjittered;
-				} else if (!s_loggedCameraFallback) {
-					s_loggedCameraFallback = true;
-					logger::warn("[Adapter] camera: player camera is not first person; using shadow-state view matrices (may lag)");
-				}
+				s_PreviousViewProj = viewProj;
 
 				if (!s_loggedCameraSource) {
 					s_loggedCameraSource = true;
-					logger::info("[Adapter] camera source: world root camera pos=({:.1f},{:.1f},{:.1f}), shadow state pos=({:.1f},{:.1f},{:.1f})",
+					logger::info("[Adapter] camera source: WorldRootCamera pos=({:.1f},{:.1f},{:.1f}), shadow state pos=({:.1f},{:.1f},{:.1f})",
 						cameraPos.x, cameraPos.y, cameraPos.z, shadowPosAdjust.x, shadowPosAdjust.y, shadowPosAdjust.z);
 				}
 			}
