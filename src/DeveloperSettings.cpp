@@ -75,6 +75,7 @@ void DeveloperSettings::Load()
 	frameThrottleMs = getInt(L"Host", L"FrameThrottleMs", 8);
 	dumpCount = getInt(L"Host", L"DumpCount", 0);
 	debugMarker = getInt(L"Host", L"DebugMarker", 0) != 0;
+	dumpEngineOverlay = getInt(L"Host", L"DumpEngineOverlay", 0) != 0;
 	previewFullscreen = getInt(L"Host", L"PreviewFullscreen", 0) != 0;
 
 	logger::info(

@@ -19,6 +19,10 @@ namespace Host::GamePresent
 	// True when this frame rendered and already wrote the current backbuffer.
 	bool ConsumeFrameWritten();
 
+	// Wrapped swapchain backbuffer that the next Present will show, or null without a swapchain.
+	// CERT copies its composited frame here so the game window (and in-game screenshots) show PT.
+	nvrhi::ITexture* GetCurrentBackBuffer();
+
 	bool IsReady();
 	bool HasSwapChain();
 	void Shutdown();

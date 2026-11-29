@@ -1,6 +1,7 @@
-﻿#include "D3D11On12.h"
+#include "D3D11On12.h"
 #include "Bootstrap.h"
 #include "GamePresent.h"
+#include "Preview.h"
 #include "HostContext.h"
 #include "Renderer.h"
 #include "DeveloperSettings.h"
@@ -679,11 +680,14 @@ namespace Host::D3D11On12
 				m_on12Device->ReleaseWrappedResources(&wrappedRes, 1);
 				m_d3d11Context->Flush();
 
-				// Present CERT's own frame when Community Shaders is not driving the renderer: render
-				// the PT frame, tonemap it into the game swapchain and present instead of the engine frame.
-				if (DeveloperSettings::Get().gamePresent && Host::Bootstrap::IsActive()) {
+				// CERT drives the path-traced frame when Community Shaders is absent. Order matters: this
+				// Present's engine frame (UI + particles over the culled world) goes to the preview
+				// compositor first, then CERT renders the path-traced frame and copies the composite into
+				// the game's current backbuffer - so the game window, in-game screenshots and the
+				// Alt-Tab view show PT instead of the engine's black frame.
+				const bool bootstrapActive = Host::Bootstrap::IsActive();
+				if (bootstrapActive) {
 					Host::GamePresent::SetSwapChain(m_realSwapChain.get());
-					Host::Bootstrap::FrameTick();
 					static bool loggedQueueCheck = false;
 					if (!loggedQueueCheck) {
 						loggedQueueCheck = true;
@@ -692,59 +696,69 @@ namespace Host::D3D11On12
 							Host::GetGraphicsQueue() == m_graphicsQueue.get() ? 1 : 0);
 					}
 
-					if (Host::GamePresent::IsReady()) {
-						static std::uint32_t indexLog = 0;
-						if ((indexLog++ % 60) == 0) {
-							logger::info("[Host] index at present: {} (log {})", m_realSwapChain->GetCurrentBackBufferIndex(), indexLog);
+					if (DeveloperSettings::Get().hostPreview) {
+						if (auto* overlay = Host::Preview::GetEngineOverlayResource()) {
+							constexpr D3D12_RESOURCE_STATES kShaderResourceStates =
+								D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+							auto& copySlot = m_slots[m_slotIndex];
+							m_slotIndex = (m_slotIndex + 1) % kCommandSlotCount;
+							WaitForFenceValue(copySlot.fenceValue);
+							HRESULT copyHr = copySlot.allocator->Reset();
+							if (SUCCEEDED(copyHr)) {
+								copyHr = m_cmdList->Reset(copySlot.allocator.get(), nullptr);
+							}
+							if (SUCCEEDED(copyHr)) {
+								TransitionResource(m_cmdList.get(), overlay, kShaderResourceStates, D3D12_RESOURCE_STATE_COPY_DEST);
+								m_cmdList->CopyResource(overlay, m_backbuffer12.get());
+								TransitionResource(m_cmdList.get(), overlay, D3D12_RESOURCE_STATE_COPY_DEST, kShaderResourceStates);
+								copyHr = m_cmdList->Close();
+								if (SUCCEEDED(copyHr)) {
+									ID3D12CommandList* lists[] = { m_cmdList.get() };
+									m_graphicsQueue->ExecuteCommandLists(1, lists);
+									const UINT64 signalVal = ++m_fenceValue;
+									if (SUCCEEDED(m_graphicsQueue->Signal(m_fence.get(), signalVal))) {
+										copySlot.fenceValue = signalVal;
+									}
+									Host::Preview::NotifyEngineOverlayFilled();
+								}
+							}
 						}
-						// Throttled presents do not render a frame; blit the cached image into the
-						// current backbuffer anyway, or DXGI would show a stale buffer.
-						if (!Host::GamePresent::ConsumeFrameWritten()) {
-							Host::GamePresent::BlitToBackbuffer();
-						}
-						++s_certPresents;
-						UINT certFlags = a_flags;
-						if (!m_tearingEnabled || a_syncInterval != 0) {
-							certFlags &= ~DXGI_PRESENT_ALLOW_TEARING;
-						}
-						const HRESULT certHr = a_params
-							? m_realSwapChain->Present1(a_syncInterval, certFlags, a_params)
-							: m_realSwapChain->Present(a_syncInterval, certFlags);
-						static std::uint32_t certLog = 0;
-						if ((certLog++ % 60) == 0) {
-							UINT lastPresentCount = 0;
-							m_realSwapChain->GetLastPresentCount(&lastPresentCount);
-							logger::info("[Host] cert present: hr=0x{:08X} lastPresent={} nextIndex={}",
-								static_cast<std::uint32_t>(certHr), lastPresentCount, m_realSwapChain->GetCurrentBackBufferIndex());
-						}
-						ID3D11Resource* certRes = m_wrappedBackbuffer11.get();
-						m_on12Device->AcquireWrappedResources(&certRes, 1);
-						return certHr;
 					}
+
+					Host::Bootstrap::FrameTick();
 				}
 
-				const UINT bbIndex = m_realSwapChain->GetCurrentBackBufferIndex();
-				ID3D12Resource* target = m_swapChainBuffers[bbIndex].get();
-
-				auto& slot = m_slots[m_slotIndex];
-				m_slotIndex = (m_slotIndex + 1) % kCommandSlotCount;
-				WaitForFenceValue(slot.fenceValue);
-
-				HRESULT hr = slot.allocator->Reset();
-				if (SUCCEEDED(hr)) {
-					hr = m_cmdList->Reset(slot.allocator.get(), nullptr);
+				// Throttled presents do not render a new path-traced frame; blit the cached composite into
+				// the current backbuffer anyway, or the game window alternates with the engine frame.
+				bool certPresentsInGameWindow = bootstrapActive && Host::Preview::ConsumeGameWindowCopyWritten();
+				if (!certPresentsInGameWindow && bootstrapActive) {
+					certPresentsInGameWindow = Host::Preview::BlitToGameBackBuffer();
 				}
-				if (SUCCEEDED(hr)) {
-					TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-					m_cmdList->CopyResource(target, m_backbuffer12.get());
-					TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-					hr = m_cmdList->Close();
+
+				if (!certPresentsInGameWindow) {
+					const UINT bbIndex = m_realSwapChain->GetCurrentBackBufferIndex();
+					ID3D12Resource* target = m_swapChainBuffers[bbIndex].get();
+
+					auto& slot = m_slots[m_slotIndex];
+					m_slotIndex = (m_slotIndex + 1) % kCommandSlotCount;
+					WaitForFenceValue(slot.fenceValue);
+
+					HRESULT hr = slot.allocator->Reset();
 					if (SUCCEEDED(hr)) {
-						ID3D12CommandList* lists[] = { m_cmdList.get() };
-						m_graphicsQueue->ExecuteCommandLists(1, lists);
-						const UINT64 signalVal = ++m_fenceValue;
-						if (SUCCEEDED(m_graphicsQueue->Signal(m_fence.get(), signalVal))) {
-							slot.fenceValue = signalVal;
+						hr = m_cmdList->Reset(slot.allocator.get(), nullptr);
+					}
+					if (SUCCEEDED(hr)) {
+						TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+						m_cmdList->CopyResource(target, m_backbuffer12.get());
+						TransitionResource(m_cmdList.get(), target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+						hr = m_cmdList->Close();
+						if (SUCCEEDED(hr)) {
+							ID3D12CommandList* lists[] = { m_cmdList.get() };
+							m_graphicsQueue->ExecuteCommandLists(1, lists);
+							const UINT64 signalVal = ++m_fenceValue;
+							if (SUCCEEDED(m_graphicsQueue->Signal(m_fence.get(), signalVal))) {
+								slot.fenceValue = signalVal;
+							}
 						}
 					}
 				}
@@ -760,7 +774,11 @@ namespace Host::D3D11On12
 				} else {
 					presentHr = m_realSwapChain->Present(a_syncInterval, presentFlags);
 				}
-				++s_enginePresents;
+				if (certPresentsInGameWindow) {
+					++s_certPresents;
+				} else {
+					++s_enginePresents;
+				}
 
 				static bool loggedFirst = false;
 				if (!loggedFirst) {
@@ -768,10 +786,6 @@ namespace Host::D3D11On12
 					logger::info("[Host] D3D11On12: first Present() hr=0x{:08X} removed12=0x{:08X}",
 						static_cast<uint32_t>(presentHr),
 						static_cast<uint32_t>(m_d3d12Device->GetDeviceRemovedReason()));
-				}
-
-				if (Host::Bootstrap::IsActive()) {
-					Host::Bootstrap::FrameTick();
 				}
 
 				m_on12Device->AcquireWrappedResources(&wrappedRes, 1);

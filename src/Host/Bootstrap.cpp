@@ -63,6 +63,52 @@ namespace Host::Bootstrap
 				viewInversePos.x, viewInversePos.y, viewInversePos.z, viewForward.x, viewForward.y, viewForward.z,
 				scene->GetCameraRuntimeData().projMat.m[0][0], scene->GetCameraRuntimeData().projMat.m[1][1],
 				worldCameraPos.x, worldCameraPos.y, worldCameraPos.z, worldCameraForward.x, worldCameraForward.y, worldCameraForward.z);
+
+			// Raw matrices: the shadow-state camera can lag behind the engine's world camera while the
+			// player moves. These lines tell which matrix to trust and how they relate.
+			const auto& rt = scene->GetCameraRuntimeData();
+			if (auto* worldCamera = RE::Main::WorldRootCamera()) {
+				const auto& w2c = worldCamera->GetRuntimeData().worldToCam;
+				const auto& view = rt.viewMat;
+				logger::info("[Host] cam mat: shadowView=[{:.3f},{:.3f},{:.3f},{:.3f} | {:.3f},{:.3f},{:.3f},{:.3f} | {:.3f},{:.3f},{:.3f},{:.3f}] worldToCam=[{:.3f},{:.3f},{:.3f},{:.3f} | {:.3f},{:.3f},{:.3f},{:.3f} | {:.3f},{:.3f},{:.3f},{:.3f}]",
+					view.m[0][0], view.m[0][1], view.m[0][2], view.m[0][3],
+					view.m[1][0], view.m[1][1], view.m[1][2], view.m[1][3],
+					view.m[2][0], view.m[2][1], view.m[2][2], view.m[2][3],
+					w2c[0][0], w2c[0][1], w2c[0][2], w2c[0][3],
+					w2c[1][0], w2c[1][1], w2c[1][2], w2c[1][3],
+					w2c[2][0], w2c[2][1], w2c[2][2], w2c[2][3]);
+			}
+
+			// Which convention does the engine use for viewProj? If shadow viewProj == view * proj the
+			// renderer's matrices are row-vector and can be rebuilt from a fresh view matrix.
+			const auto computedViewProj = rt.viewMat * rt.projMat;
+			float maxDiff = 0.0f;
+			for (int row = 0; row < 4; ++row) {
+				for (int column = 0; column < 4; ++column) {
+					maxDiff = std::max(maxDiff, std::abs(computedViewProj.m[row][column] - rt.viewProjMatrixUnjittered.m[row][column]));
+				}
+			}
+			logger::info("[Host] cam mat: viewProj-vs-view*proj diff={:.5f}", maxDiff);
+
+			// Alternative camera sources: the camera node transform and the frustum/PlayerCamera FOV,
+			// so a view matrix can be rebuilt every frame instead of relying on the (lagging) shadow state.
+			if (auto* worldCamera = RE::Main::WorldRootCamera()) {
+				const auto& rotation = worldCamera->world.rotate;
+				const auto& frustum = worldCamera->GetRuntimeData2().viewFrustum;
+				logger::info("[Host] cam node: rotate=[{:.3f},{:.3f},{:.3f} | {:.3f},{:.3f},{:.3f} | {:.3f},{:.3f},{:.3f}] frustum near={:.2f} far={:.1f} l={:.3f} r={:.3f} t={:.3f} b={:.3f} ortho={}",
+					rotation.entry[0][0], rotation.entry[0][1], rotation.entry[0][2],
+					rotation.entry[1][0], rotation.entry[1][1], rotation.entry[1][2],
+					rotation.entry[2][0], rotation.entry[2][1], rotation.entry[2][2],
+					frustum.fNear, frustum.fFar, frustum.fLeft, frustum.fRight, frustum.fTop, frustum.fBottom,
+					frustum.bOrtho ? 1 : 0);
+			}
+			if (auto* playerCamera = RE::PlayerCamera::GetSingleton()) {
+				const auto& cameraRuntime = playerCamera->GetRuntimeData2();
+				logger::info("[Host] player camera: worldFOV={:.2f} firstPersonFOV={:.2f} pos=({:.1f},{:.1f},{:.1f}) yaw={:.3f} state={}",
+					cameraRuntime.worldFOV, cameraRuntime.firstPersonFOV,
+					cameraRuntime.pos.x, cameraRuntime.pos.y, cameraRuntime.pos.z, cameraRuntime.yaw,
+					static_cast<std::uint32_t>(playerCamera->currentState ? playerCamera->currentState->id : 0xFF));
+			}
 		}
 
 		void EnsureBootstrapRenderTargets(uint2 a_resolution)
@@ -241,7 +287,7 @@ namespace Host::Bootstrap
 		if (g_frames == 1 || g_frames == 60 || g_frames % 600 == 0) {
 			logger::info("[Host] bootstrap frames: {}", g_frames);
 		}
-		if (g_frames == 30 || g_frames % 1200 == 0) {
+		if (g_frames == 30 || g_frames % 120 == 0) {
 			LogCameraDiagnostics();
 			if (auto* sceneGraph = scene->GetSceneGraph()) {
 				sceneGraph->LogWorldDiagnostics(GetCertCameraPosition(), GetCertCameraForward());

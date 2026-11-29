@@ -387,6 +387,23 @@ namespace Host::GamePresent
 		return written;
 	}
 
+	nvrhi::ITexture* GetCurrentBackBuffer()
+	{
+		auto* renderer = Renderer::GetSingleton();
+		auto* device = renderer ? renderer->GetDevice() : nullptr;
+		if (!device || !g_swapChain) {
+			return nullptr;
+		}
+		if (!EnsureTargets(device)) {
+			return nullptr;
+		}
+		const UINT index = g_swapChain->GetCurrentBackBufferIndex();
+		if (index >= g_backbufferHandles.size()) {
+			return nullptr;
+		}
+		return g_backbufferHandles[index];
+	}
+
 	void Shutdown()
 	{
 		g_bindingSet = nullptr;

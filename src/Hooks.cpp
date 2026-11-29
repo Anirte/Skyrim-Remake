@@ -520,6 +520,13 @@ namespace Hooks
 		// Path tracing occlusion-based culling
 		if (scene->ApplyPathTracingCull() && pass->shader && pass->geometry)
 		{
+			// Without Community Shaders the engine's frame is only used as the UI layer for the preview
+			// composite. Particles and leftover world passes would shine through the path-traced
+			// geometry (visible as light leaking through walls), so skip every scene pass.
+			if (Host::Bootstrap::IsActive()) {
+				return;
+			}
+
 			switch (shaderType) {
 			case RE::BSShader::Type::Sky:
 			case RE::BSShader::Type::Water:

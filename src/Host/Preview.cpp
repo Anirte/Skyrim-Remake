@@ -1,4 +1,5 @@
 #include "Preview.h"
+#include "GamePresent.h"
 #include "HostContext.h"
 #include "DeveloperSettings.h"
 #include "Renderer.h"
@@ -21,6 +22,8 @@ namespace Host::Preview
 		// so they cannot be UAV targets: the tonemap writes here and the result is copied to the
 		// backbuffer.
 		nvrhi::TextureHandle g_tonemapTarget;
+		nvrhi::TextureHandle g_engineOverlay;
+		nvrhi::ITexture* g_boundOverlay = nullptr;
 		uint32_t g_width = 0;
 		uint32_t g_height = 0;
 		bool g_ready = false;
@@ -312,6 +315,59 @@ namespace Host::Preview
 			return true;
 		}
 
+		bool g_gameWindowCopyWritten = false;
+
+		// ---- One-shot full-resolution engine-frame dump (compositing analysis) ---------------
+		nvrhi::StagingTextureHandle g_overlayDumpStaging;
+		bool g_overlayDumpPending = false;
+		bool g_overlayDumpDone = false;
+		bool g_engineOverlayFilled = false;
+
+		void QueueOverlayDump(nvrhi::ICommandList* a_commandList, nvrhi::IDevice* a_device, nvrhi::ITexture* a_source)
+		{
+			if (!a_commandList || !a_source) {
+				return;
+			}
+			if (!g_overlayDumpStaging) {
+				nvrhi::TextureDesc desc{};
+				desc.width = g_width;
+				desc.height = g_height;
+				desc.format = nvrhi::Format::RGBA8_UNORM;
+				desc.dimension = nvrhi::TextureDimension::Texture2D;
+				g_overlayDumpStaging = a_device->createStagingTexture(desc, nvrhi::CpuAccessMode::Read);
+				if (!g_overlayDumpStaging) {
+					return;
+				}
+			}
+			a_commandList->copyTexture(g_overlayDumpStaging, nvrhi::TextureSlice().setWidth(g_width).setHeight(g_height), a_source,
+				nvrhi::TextureSlice().setWidth(g_width).setHeight(g_height));
+			g_overlayDumpPending = true;
+		}
+
+		void FlushOverlayDump(nvrhi::IDevice* a_device)
+		{
+			if (!g_overlayDumpPending || !g_overlayDumpStaging) {
+				return;
+			}
+			size_t rowPitch = 0;
+			if (const void* mapped = a_device->mapStagingTexture(g_overlayDumpStaging, nvrhi::TextureSlice().setWidth(g_width).setHeight(g_height), nvrhi::CpuAccessMode::Read, &rowPitch)) {
+				std::error_code ec;
+				std::filesystem::create_directories(DumpDirectory(), ec);
+				const auto path = DumpDirectory() / "overlay_full.raw";
+				if (FILE* f = fopen(path.string().c_str(), "wb")) {
+					const auto* base = static_cast<const std::uint8_t*>(mapped);
+					for (uint32_t y = 0; y < g_height; ++y) {
+						fwrite(base + static_cast<size_t>(y) * rowPitch, 1, static_cast<size_t>(g_width) * 4, f);
+					}
+					fclose(f);
+					logger::info("[Host] preview: dumped engine overlay {}x{} to {}", g_width, g_height, path.string());
+				}
+				a_device->unmapStagingTexture(g_overlayDumpStaging);
+			}
+			g_overlayDumpPending = false;
+			g_overlayDumpDone = true;
+		}
+
 		bool CreateTonemapPipeline()
 		{
 			auto* renderer = Renderer::GetSingleton();
@@ -324,6 +380,7 @@ namespace Host::Preview
 			layoutDesc.bindings = {
 				nvrhi::BindingLayoutItem::VolatileConstantBuffer(0),
 				nvrhi::BindingLayoutItem::Texture_SRV(0),
+				nvrhi::BindingLayoutItem::Texture_SRV(1),
 				nvrhi::BindingLayoutItem::Texture_UAV(0)
 			};
 			g_bindingLayout = device->createBindingLayout(layoutDesc);
@@ -333,7 +390,7 @@ namespace Host::Preview
 
 			winrt::com_ptr<IDxcBlob> shaderBlob;
 			try {
-				ShaderUtils::CompileShader(shaderBlob, L"data/shaders/Tonemap.hlsl", {}, ShaderStage::Compute, L"main");
+				ShaderUtils::CompileShader(shaderBlob, L"data/shaders/PreviewComposite.hlsl", {}, ShaderStage::Compute, L"main");
 			} catch (const std::exception& e) {
 				logger::error("[Host] preview tonemap shader failed to compile: {}", e.what());
 				return false;
@@ -355,6 +412,49 @@ namespace Host::Preview
 				sizeof(TonemapConstants), "Host preview tonemap constants", 16));
 			return g_constantBuffer != nullptr;
 		}
+	}
+
+	bool IsReady()
+	{
+		return g_ready && g_swapChain && g_tonemapTarget;
+	}
+
+	bool ConsumeGameWindowCopyWritten()
+	{
+		const bool written = g_gameWindowCopyWritten;
+		g_gameWindowCopyWritten = false;
+		return written;
+	}
+
+	void NotifyEngineOverlayFilled()
+	{
+		g_engineOverlayFilled = true;
+	}
+
+	bool BlitToGameBackBuffer()
+	{
+		if (!IsReady()) {
+			return false;
+		}
+		auto* renderer = Renderer::GetSingleton();
+		auto* device = renderer ? renderer->GetDevice() : nullptr;
+		if (!device) {
+			return false;
+		}
+		auto* gameBackBuffer = Host::GamePresent::GetCurrentBackBuffer();
+		if (!gameBackBuffer) {
+			return false;
+		}
+		auto commandList = device->createCommandList();
+		if (!commandList) {
+			return false;
+		}
+		commandList->open();
+		commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+		commandList->copyTexture(gameBackBuffer, nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
+		commandList->close();
+		device->executeCommandList(commandList);
+		return true;
 	}
 
 	bool EnsureInitialized()
@@ -407,6 +507,22 @@ namespace Host::Preview
 				return false;
 			}
 		}
+		if (!g_engineOverlay) {
+			nvrhi::TextureDesc overlayDesc{};
+			overlayDesc.width = g_width;
+			overlayDesc.height = g_height;
+			overlayDesc.format = nvrhi::Format::RGBA8_UNORM;
+			overlayDesc.dimension = nvrhi::TextureDimension::Texture2D;
+			overlayDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+			overlayDesc.keepInitialState = true;
+			overlayDesc.setDebugName("Host preview engine overlay");
+			g_engineOverlay = renderer->GetDevice()->createTexture(overlayDesc);
+			g_bindingSets.clear();
+			if (!g_engineOverlay) {
+				logger::error("[Host] failed to create preview engine overlay");
+				return false;
+			}
+		}
 		if (!g_pipeline && !CreateTonemapPipeline()) {
 			return false;
 		}
@@ -422,6 +538,11 @@ namespace Host::Preview
 			return;
 		}
 
+		auto* device = Renderer::GetSingleton()->GetDevice();
+		if (DeveloperSettings::Get().dumpEngineOverlay) {
+			FlushOverlayDump(device);
+		}
+
 		auto* main = Renderer::GetSingleton()->RenderTargetManager().GetTexture(RenderTarget::Main);
 		if (!main) {
 			return;
@@ -435,14 +556,16 @@ namespace Host::Preview
 		if (g_bindingSets.size() <= index) {
 			g_bindingSets.resize(index + 1);
 		}
-		if (!g_bindingSets[index]) {
+		if (!g_bindingSets[index] || g_boundOverlay != g_engineOverlay) {
 			nvrhi::BindingSetDesc setDesc;
 			setDesc.bindings = {
 				nvrhi::BindingSetItem::ConstantBuffer(0, g_constantBuffer),
 				nvrhi::BindingSetItem::Texture_SRV(0, main),
+				nvrhi::BindingSetItem::Texture_SRV(1, g_engineOverlay),
 				nvrhi::BindingSetItem::Texture_UAV(0, g_tonemapTarget)
 			};
 			g_bindingSets[index] = Renderer::GetSingleton()->GetDevice()->createBindingSet(setDesc, g_bindingLayout);
+			g_boundOverlay = g_engineOverlay;
 		}
 
 		TonemapConstants constants{};
@@ -450,7 +573,15 @@ namespace Host::Preview
 		a_commandList->writeBuffer(g_constantBuffer, &constants, sizeof(constants));
 
 		// nvrhi cannot guess the prior state of a texture it did not create this frame; declare it.
+		// The engine overlay is filled by the D3D11On12 present path with a raw D3D12 copy and is left
+		// in the shader-resource state there.
 		a_commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+		if (g_engineOverlay) {
+			a_commandList->beginTrackingTextureState(g_engineOverlay, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+			if (DeveloperSettings::Get().dumpEngineOverlay && g_engineOverlayFilled && !g_overlayDumpDone) {
+				QueueOverlayDump(a_commandList, device, g_engineOverlay);
+			}
+		}
 
 		nvrhi::ComputeState state;
 		state.pipeline = g_pipeline;
@@ -461,11 +592,18 @@ namespace Host::Preview
 		// The swapchain backbuffer cannot be a UAV target, so copy the tonemapped result into it.
 		a_commandList->copyTexture(g_backbuffers[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
 
+		// Also put the same composited frame into the game's swapchain backbuffer: path tracing culls
+		// the engine's world passes, so the game window would otherwise show a black frame (visible
+		// whenever the preview overlay hides, e.g. on Alt-Tab, and in in-game screenshots).
+		if (auto* gameBackBuffer = Host::GamePresent::GetCurrentBackBuffer()) {
+			a_commandList->copyTexture(gameBackBuffer, nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
+			g_gameWindowCopyWritten = true;
+		}
+
 		// Optional PT frame dump: capture the image the preview is about to show.
 		const int dumpInterval = DeveloperSettings::Get().dumpFrames;
 		const int dumpCount = DeveloperSettings::Get().dumpCount;
 		if (dumpInterval > 0 && (dumpCount <= 0 || g_dumpFileIndex < static_cast<uint32_t>(dumpCount))) {
-			auto* device = Renderer::GetSingleton()->GetDevice();
 			FlushPendingDump(device);
 			const auto frameIndex = Renderer::GetSingleton()->GetFrameIndex();
 			if ((frameIndex % static_cast<uint64_t>(dumpInterval)) == 0) {
@@ -496,12 +634,29 @@ namespace Host::Preview
 		}
 	}
 
+	ID3D12Resource* GetEngineOverlayResource()
+	{
+		if (!g_engineOverlay) {
+			return nullptr;
+		}
+		return static_cast<ID3D12Resource*>(g_engineOverlay->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource));
+	}
+
+	nvrhi::ITexture* GetEngineOverlayTexture()
+	{
+		return g_engineOverlay;
+	}
+
 	void Shutdown()
 	{
 		StopVisibilityWatchdog();
 		g_bindingSets.clear();
 		g_backbuffers.clear();
 		g_tonemapTarget = nullptr;
+		g_overlayDumpStaging = nullptr;
+		g_overlayDumpPending = false;
+		g_engineOverlay = nullptr;
+		g_boundOverlay = nullptr;
 		g_pipeline = nullptr;
 		g_bindingLayout = nullptr;
 		g_constantBuffer = nullptr;

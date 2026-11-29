@@ -596,9 +596,12 @@ namespace Util
 		{
 			CameraRuntimeData data{};
 #if defined(SKYRIM)
-			// Previous-frame eye position, used when the shadow-state copy cannot be trusted.
+			// Previous-frame camera state: the engine's previousPosAdjust/previousViewProj are refreshed by
+			// the same culled world pass as the rest of the shadow state, so keep our own history.
 			static float3 s_PreviousPosAdjust{};
+			static float4x4 s_PreviousViewProj = float4x4::Identity;
 			static bool s_loggedCameraSource = false;
+			static bool s_loggedCameraFallback = false;
 
 			// The shadow state only exists once the game has a rendered world; at the main menu
 			// (or during bootstrap before the first frame) it is null - return identity data then.
@@ -618,21 +621,67 @@ namespace Util
 
 			// Without Community Shaders CERT renders the world and the engine's own world pass is
 			// culled (Hooks::DrawWorld_BuildSceneLists returns early). That culled pass is what
-			// refreshes RendererShadowState::posAdjust, so it can stay stuck at a stale or default
-			// value - observed as rays starting at (0, 0, 120.5) while the player is somewhere else
-			// entirely, which renders the cell from the world origin (the "stray tower" bug in
-			// DROP_CS_PLAN.md). The world root camera is driven by the engine's camera controller every
-			// frame and stays correct, so the eye position comes from there. The matrices above stay
-			// as-is: the shadow state's view/proj data was current in the observed failures, and its
-			// storage convention differs from NiCamera::worldToCam.
-			if (auto* worldCamera = RE::Main::WorldRootCamera()) {
+			// refreshes RendererShadowState::posAdjust and the camera matrices, so they can stay stuck at
+			// stale values. Two bugs came from that: rays starting at (0,0,120.5) rendered the cell from
+			// the world origin (the "stray tower" in DROP_CS_PLAN.md), and a lagging view matrix made the
+			// image swim while the player turned (NRD reprojection with wrong motion vectors).
+			//
+			// The world root camera is driven by the engine's camera controller every frame, so position
+			// and - in first person - the orientation come from the player camera instead. The matrix
+			// storage matches the engine's: the camera basis (right, up, -forward) are the COLUMNS of the
+			// view matrix and the translation is zero (position travels in CameraData::Position).
+			auto* worldCamera = RE::Main::WorldRootCamera();
+			if (worldCamera) {
 				const float3 shadowPosAdjust = data.posAdjust;
 				const auto& cameraTransform = worldCamera->world;
 				const float3 cameraPos{ cameraTransform.translate.x, cameraTransform.translate.y, cameraTransform.translate.z };
-
 				data.posAdjust = cameraPos;
 				data.previousPosAdjust = s_PreviousPosAdjust;
 				s_PreviousPosAdjust = cameraPos;
+
+				auto* player = RE::PlayerCharacter::GetSingleton();
+				auto* playerCamera = RE::PlayerCamera::GetSingleton();
+				const bool firstPerson = player && playerCamera && playerCamera->currentState &&
+					playerCamera->currentState->id == RE::CameraState::kFirstPerson;
+				if (firstPerson) {
+					const auto angle = player->GetAngle();
+					const float pitch = angle.x;
+					const float yaw = angle.z;
+					const float sinYaw = std::sin(yaw);
+					const float cosYaw = std::cos(yaw);
+					const float sinPitch = std::sin(pitch);
+					const float cosPitch = std::cos(pitch);
+
+					const float3 forward{ -sinYaw * cosPitch, -cosYaw * cosPitch, sinPitch };
+					const float3 right{ cosYaw, -sinYaw, 0.0f };
+					const float3 up{
+						forward.y * right.z - forward.z * right.y,
+						forward.z * right.x - forward.x * right.z,
+						forward.x * right.y - forward.y * right.x
+					};
+
+					float4x4 view = float4x4::Identity;
+					view.m[0][0] = right.x;
+					view.m[1][0] = right.y;
+					view.m[2][0] = right.z;
+					view.m[0][1] = up.x;
+					view.m[1][1] = up.y;
+					view.m[2][1] = up.z;
+					view.m[0][2] = -forward.x;
+					view.m[1][2] = -forward.y;
+					view.m[2][2] = -forward.z;
+					view.m[0][3] = view.m[1][3] = view.m[2][3] = 0.0f;
+					view.m[3][0] = view.m[3][1] = view.m[3][2] = 0.0f;
+					view.m[3][3] = 1.0f;
+
+					data.viewMat = view;
+					data.viewProjMatrixUnjittered = view * data.projMat;
+					data.previousViewProjMatrixUnjittered = s_PreviousViewProj;
+					s_PreviousViewProj = data.viewProjMatrixUnjittered;
+				} else if (!s_loggedCameraFallback) {
+					s_loggedCameraFallback = true;
+					logger::warn("[Adapter] camera: player camera is not first person; using shadow-state view matrices (may lag)");
+				}
 
 				if (!s_loggedCameraSource) {
 					s_loggedCameraSource = true;
