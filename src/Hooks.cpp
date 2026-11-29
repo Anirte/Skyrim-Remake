@@ -725,6 +725,26 @@ namespace Hooks
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	struct BSImagespaceShader_DispatchComputeShader
+	{
+		static void thunk(void* a_shader, std::uint32_t a_threadGroupCountX, std::uint32_t a_threadGroupCountY,
+			std::uint32_t a_threadGroupCountZ)
+		{
+			// Bootstrap mode renders the image itself, so the engine's imagespace compute passes only
+			// post-process it with stale inputs (a frozen screen-space mask shows up as a "photo of
+			// shadows"). Skipping them is both cheaper and more correct.
+			if (Host::Bootstrap::IsActive() && DeveloperSettings::Get().skipImagespace) {
+				static std::atomic<int> logged{ 0 };
+				if (logged.fetch_add(1) < 10) {
+					logger::info("[Host] skipping imagespace compute dispatch (shader={})", a_shader);
+				}
+				return;
+			}
+			func(a_shader, a_threadGroupCountX, a_threadGroupCountY, a_threadGroupCountZ);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
 	void InstallEarly()
 	{
 
@@ -734,6 +754,7 @@ namespace Hooks
 	{
 #if defined(SKYRIM)
 		stl::write_vfunc<0x0, NiSourceTexture_Destructor>(RE::VTABLE_NiSourceTexture[0]);
+		stl::detour_thunk<BSImagespaceShader_DispatchComputeShader>(REL::RelocationID(100952, 107734));
 		// Hook the end of the engine's world rendering (blended decals). The offset comes from the
 		// address library (id 106583 on AE); verify the call opcode first so a mismatched offset can
 		// never corrupt the engine.

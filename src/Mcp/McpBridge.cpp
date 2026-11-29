@@ -1,10 +1,11 @@
-#include "Mcp/McpBridge.h"
+﻿#include "Mcp/McpBridge.h"
 
 #include "DeveloperSettings.h"
 #include "Scene.h"
 #include "SceneGraph.h"
 #include "Window/WindowActive.h"
 #include "Host/Bootstrap.h"
+#include "Host/D3D11On12.h"
 
 #include "Types/RE/RE.h"
 
@@ -463,6 +464,23 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 		settings.GeneralSettings.Mode = static_cast<Mode>(mode);
 		scene->UpdateSettings(settings);
 		WriteResponse(a_commandPath, true, { std::format("mode={}", mode) });
+		return;
+	}
+
+	if (a_name == "debugtarget") {
+		// Debug: 0 = path tracing, 1..N = draw that engine render target instead.
+		const std::string value = a_args.empty() ? std::string("0") : a_args.front();
+		const int index = std::atoi(value.c_str());
+		Host::D3D11On12::SetDebugEngineTarget(index);
+		WriteResponse(a_commandPath, true, { std::format("debugtarget={}", index) });
+		return;
+	}
+
+	if (a_name == "skipimagespace") {
+		const std::string value = a_args.empty() ? std::string("1") : a_args.front();
+		const bool enabled = std::atoi(value.c_str()) != 0;
+		DeveloperSettings::Get().skipImagespace = enabled;
+		WriteResponse(a_commandPath, true, { std::format("skipimagespace={}", enabled ? 1 : 0) });
 		return;
 	}
 

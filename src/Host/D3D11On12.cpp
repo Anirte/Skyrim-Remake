@@ -1,4 +1,4 @@
-﻿#include "D3D11On12.h"
+#include "D3D11On12.h"
 
 #include <d3dcompiler.h>
 #include <cstring>
@@ -1345,20 +1345,68 @@ float4 main(float4 position : SV_Position) : SV_Target
 		return true;
 	}
 
+	std::atomic<int> g_debugEngineTarget{ 0 };
+
+	void SetDebugEngineTarget(int a_index)
+	{
+		g_debugEngineTarget.store(a_index, std::memory_order_release);
+	}
+
+	int GetDebugEngineTarget()
+	{
+		return g_debugEngineTarget.load(std::memory_order_acquire);
+	}
+
 	void CompositePathTracedToEngine(ID3D12Resource* a_pathTraced12)
 	{
-		if (!g_d3d11Context || !g_on12Device || !a_pathTraced12) {
+		if (!g_d3d11Context || !g_on12Device) {
 			return;
 		}
-		if (!EnsureCompositePipeline() || !EnsureWrappedPathTraced(a_pathTraced12)) {
+		if (!EnsureCompositePipeline()) {
 			return;
 		}
 		auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
 		if (!renderer) {
 			return;
 		}
-		auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+		auto& renderTargets = renderer->GetRuntimeData().renderTargets;
+		auto& main = renderTargets[RE::RENDER_TARGETS::kMAIN];
 		if (!main.RTV || !main.texture) {
+			return;
+		}
+
+		// Debug: draw an engine render target instead of the path-traced image.
+		ID3D11ShaderResourceView* debugSource = nullptr;
+		ID3D11Resource* debugResource = nullptr;
+		const int debugTarget = GetDebugEngineTarget();
+		if (debugTarget > 0) {
+			using RT = RE::RENDER_TARGETS::RENDER_TARGET;
+			static const RT kDebugTargets[] = {
+				RE::RENDER_TARGETS::kMAIN_ONLY_ALPHA,
+				RE::RENDER_TARGETS::kUNDERWATER_MASK,
+				RE::RENDER_TARGETS::kGETHIT_BUFFER,
+				RE::RENDER_TARGETS::kIMAGESPACE_VOLUMETRIC_LIGHTING,
+				RE::RENDER_TARGETS::kLDR_DOWNSAMPLE0,
+				RE::RENDER_TARGETS::kHDR_BLOOM,
+				RE::RENDER_TARGETS::kSAO,
+				RE::RENDER_TARGETS::kSHADOW_MASK,
+				RE::RENDER_TARGETS::kMAIN,
+			};
+			constexpr int kDebugTargetCount = static_cast<int>(std::size(kDebugTargets));
+			if (debugTarget > kDebugTargetCount) {
+				return;
+			}
+			auto& target = renderTargets[kDebugTargets[debugTarget - 1]];
+			debugSource = reinterpret_cast<ID3D11ShaderResourceView*>(target.SRV);
+			debugResource = reinterpret_cast<ID3D11Resource*>(target.texture);
+			if (!debugSource || !debugResource) {
+				return;
+			}
+			static std::atomic<int> loggedDebug{ -1 };
+			if (loggedDebug.exchange(debugTarget) != debugTarget) {
+				logger::info("[Host] debug engine target {} drawn instead of path tracing", debugTarget);
+			}
+		} else if (!a_pathTraced12 || !EnsureWrappedPathTraced(a_pathTraced12) || !g_ptWrappedSrv) {
 			return;
 		}
 		auto* context = g_d3d11Context.get();
@@ -1388,10 +1436,12 @@ float4 main(float4 position : SV_Position) : SV_Target
 		viewport.MaxDepth = 1.0f;
 
 		ID3D11RenderTargetView* target = reinterpret_cast<ID3D11RenderTargetView*>(main.RTV);
-		ID3D11ShaderResourceView* source = g_ptWrappedSrv.get();
-		ID3D11Resource* wrappedResource = g_ptWrapped.get();
+		ID3D11ShaderResourceView* source = debugTarget > 0 ? debugSource : g_ptWrappedSrv.get();
+		ID3D11Resource* wrappedResource = debugTarget > 0 ? nullptr : g_ptWrapped.get();
 
-		g_on12Device->AcquireWrappedResources(&wrappedResource, 1);
+		if (wrappedResource) {
+			g_on12Device->AcquireWrappedResources(&wrappedResource, 1);
+		}
 		context->OMSetRenderTargets(1, &target, nullptr);
 		context->RSSetViewports(1, &viewport);
 		context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -1405,12 +1455,15 @@ float4 main(float4 position : SV_Position) : SV_Target
 		context->Draw(3, 0);
 		ID3D11ShaderResourceView* nullSource = nullptr;
 		context->PSSetShaderResources(0, 1, &nullSource);
+		if (debugTarget <= 0 && g_ptWrapped) {
+			ID3D11Resource* releasedResource = g_ptWrapped.get();
+			g_on12Device->ReleaseWrappedResources(&releasedResource, 1);
+		}
 
 		// The engine's post chain (TAA-style passes, bloom/DOF helpers) reads the previous frame from
 		// kMAIN_COPY, and the world pass that normally refreshes it is culled together with the rest of
 		// the world. Without this copy the copy target stays frozen at the first path-traced frame and
 		// the composite shows it as a snapshot ghost glued to the screen.
-		auto& renderTargets = renderer->GetRuntimeData().renderTargets;
 
 		// Screen-space occlusion/shadow masks are produced by the same culled world passes, so they hold
 		// the first frame's content while the engine still multiplies them into the final image (a
@@ -1437,7 +1490,6 @@ float4 main(float4 position : SV_Position) : SV_Target
 				reinterpret_cast<ID3D11Resource*>(main.texture));
 		}
 
-		g_on12Device->ReleaseWrappedResources(&wrappedResource, 1);
 		context->Flush();
 
 		context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRtvs, savedDsv);

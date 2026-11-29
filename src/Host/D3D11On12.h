@@ -24,5 +24,11 @@ namespace Host::D3D11On12
 	// on the render thread while the engine's frame is in flight (after the world passes, before
 	// particles and UI), so the engine composites its own effects and interface over the result.
 	void CompositePathTracedToEngine(ID3D12Resource* a_pathTraced12);
+
+	// Debug: when non-zero the engine composite draws that engine render target instead of the
+	// path-traced image (1-based index into the debug target table), so frozen engine buffers can be
+	// identified live.
+	void SetDebugEngineTarget(int a_index);
+	int  GetDebugEngineTarget();
 	void Shutdown();
 }
