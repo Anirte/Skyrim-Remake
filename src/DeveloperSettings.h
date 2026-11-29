@@ -45,6 +45,7 @@ public:
 	int frameThrottleMs = 8;           // minimum ms between CERT frames in bootstrap (0 = every present)
 	int dumpCount = 0;                 // stop dumping after this many frames (0 = unlimited)
 	bool debugMarker = false;          // paint a marker quad encoding buffer index and frame parity
+	bool previewFullscreen = false;    // borderless topmost fullscreen preview window
 
 private:
 	static std::wstring GetINIPath();

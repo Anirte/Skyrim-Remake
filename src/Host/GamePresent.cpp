@@ -304,13 +304,15 @@ namespace Host::GamePresent
 			constants.markerOrigin[1] = static_cast<float>((g_height > 360 ? (g_height - 360) / 2 : 0) + 16);
 			constants.markerSize[0] = 96.0f;
 			constants.markerSize[1] = 96.0f;
-			constants.markerColor[0] = static_cast<float>(index + 1) / 3.0f;       // red: swapchain buffer
-			constants.markerColor[1] = (g_frameCounter & 1) ? 0.95f : 0.10f;        // green: frame parity
-			constants.markerColor[2] = 0.10f;
+			// id mod 16 in base 4 across R/G, swapchain buffer index in B
+			const std::uint32_t id = g_frameCounter & 0xF;
+			constants.markerColor[0] = static_cast<float>(id % 4) / 4.0f + 0.12f;
+			constants.markerColor[1] = static_cast<float>((id / 4) % 4) / 4.0f + 0.12f;
+			constants.markerColor[2] = static_cast<float>(index) / 4.0f + 0.12f;
 			constants.markerEnabled = 1.0f;
 			static std::uint32_t markerLog = 0;
-			if ((markerLog++ % 60) == 0) {
-				logger::info("[Host] marker written: buffer={} parity={} frame={}", index, static_cast<int>(g_frameCounter & 1), g_frameCounter);
+			if ((markerLog++ % 10) == 0) {
+				logger::info("[Host] marker id={} buf={} frame={}", id, index, g_frameCounter);
 			}
 		}
 		a_commandList->writeBuffer(g_constantBuffer, &constants, sizeof(constants));
@@ -327,12 +329,14 @@ namespace Host::GamePresent
 		a_commandList->copyTexture(g_backbufferHandles[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
 		g_frameWritten = true;
 
+		++g_frameCounter;
+
 		// Optional in-game frame dump: capture what we present without anybody looking at the window.
 		const int dumpInterval = DeveloperSettings::Get().dumpFrames;
 		const int dumpCount = DeveloperSettings::Get().dumpCount;
 		if (dumpInterval > 0 && (dumpCount <= 0 || g_dumpIndex < static_cast<uint32_t>(dumpCount))) {
 			FlushPendingDump(device);
-			if ((g_frameCounter++ % static_cast<uint32_t>(dumpInterval)) == 0) {
+			if ((g_frameCounter % static_cast<uint32_t>(dumpInterval)) == 0) {
 				QueueDump(a_commandList, device, g_backbufferHandles[index], "frame");
 			}
 		}

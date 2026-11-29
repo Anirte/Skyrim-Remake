@@ -75,9 +75,10 @@ namespace Host::Preview
 			const int windowWidth = rect.right - rect.left;
 			const int windowHeight = rect.bottom - rect.top;
 
-			g_window = ::CreateWindowExW(0, className, L"CERT host preview",
-				WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME,
-				CW_USEDEFAULT, CW_USEDEFAULT, windowWidth, windowHeight,
+			const bool fullscreen = DeveloperSettings::Get().previewFullscreen;
+			g_window = ::CreateWindowExW(fullscreen ? WS_EX_TOPMOST : 0, className, L"CERT host preview",
+				fullscreen ? WS_POPUP : (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME),
+				0, 0, fullscreen ? ::GetSystemMetrics(SM_CXSCREEN) : windowWidth, fullscreen ? ::GetSystemMetrics(SM_CYSCREEN) : windowHeight,
 				nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 			if (!g_window) {
 				logger::error("[Host] CreateWindowExW failed, error {}", ::GetLastError());
