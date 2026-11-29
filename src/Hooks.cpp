@@ -1,4 +1,5 @@
 #include "Hooks.h"
+#include "DeveloperSettings.h"
 #include "Renderer.h"
 #include "Host/Bootstrap.h"
 #include "Host/D3D11On12.h"
@@ -522,8 +523,10 @@ namespace Hooks
 		{
 			// Without Community Shaders the engine's frame is only used as the UI layer for the preview
 			// composite. Particles and leftover world passes would shine through the path-traced
-			// geometry (visible as light leaking through walls), so skip every scene pass.
-			if (Host::Bootstrap::IsActive()) {
+			// geometry (visible as light leaking through walls), so by default skip every scene pass.
+			// With [Host] CullParticles=0 the particle/effect passes are kept so engine flames stay
+			// visible, accepting that they are not occluded by path-traced geometry.
+			if (Host::Bootstrap::IsActive() && DeveloperSettings::Get().cullParticles) {
 				return;
 			}
 

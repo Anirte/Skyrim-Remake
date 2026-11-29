@@ -62,11 +62,14 @@ void main(uint3 a_dispatchThreadID : SV_DispatchThreadID)
 
     // The engine frame only holds the UI now (the world and particles are culled; the backbuffer is
     // cleared opaque black, so there is no usable alpha channel). Recover the UI as premultiplied
-    // colour over black: bright HUD pixels become opaque, darker ones blend proportionally.
+    // colour over black: bright HUD pixels become opaque, darker ones blend proportionally. The
+    // coverage curve is boosted because dark translucent UI (menu panels) carries very little
+    // luminance in the premultiplied colour and would look washed out otherwise.
     const float3 premultiplied = saturate(Overlay.Load(int3(a_dispatchThreadID.xy, 0)).rgb);
-    const float coverage = saturate(max(premultiplied.r, max(premultiplied.g, premultiplied.b)));
-    if (coverage > 0.002) {
-        const float3 uiColor = premultiplied / coverage;
+    const float peak = saturate(max(premultiplied.r, max(premultiplied.g, premultiplied.b)));
+    const float coverage = saturate(pow(peak, 0.4));
+    if (peak > 0.002) {
+        const float3 uiColor = premultiplied / peak;
         ldr = lerp(ldr, uiColor, coverage);
     }
 
