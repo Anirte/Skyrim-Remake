@@ -143,7 +143,36 @@ namespace Host::Bootstrap
 			}
 		}
 
-		bool InitFromEngine()
+		void DisableVanillaScreenSpaceEffects()
+	{
+		struct Entry
+		{
+			const char* name;
+			bool           value;
+		};
+		static constexpr Entry kSettings[] = {
+			{ "bSAOEnable:Display", false },      // vanilla SSAO (the "photo of shadows" source)
+			{ "bIBLFEnable:Display", false },     // image-based lighting fill
+			{ "bDoDepthOfField:Display", false }, // depth of field
+			{ "bDoRadialBlur:Display", false },
+		};
+		auto* collection = RE::INIPrefSettingCollection::GetSingleton();
+		if (!collection) {
+			return;
+		}
+		for (const auto& entry : kSettings) {
+			auto* setting = collection->GetSetting(entry.name);
+			if (!setting) {
+				continue;
+			}
+			if (setting->GetType() == RE::Setting::Type::kBool) {
+				setting->data.b = entry.value;
+				logger::info("[Host] disabled vanilla screen-space setting {}", entry.name);
+			}
+		}
+	}
+
+	bool InitFromEngine()
 		{
 			auto* certRenderer = Renderer::GetSingleton();
 			const bool on12Active = Host::D3D11On12::IsActive();
@@ -222,6 +251,13 @@ namespace Host::Bootstrap
 			}
 			Scene::GetSingleton()->UpdateSettings(settings);
 
+			// Vanilla screen-space effects are computed from the gbuffer/depth buffers, which the culled
+			// world passes no longer fill: SSAO then multiplies stale shadow patterns over the
+			// path-traced image (camera-locked "photo of shadows"). Community Shaders disables these
+			// passes the same way - through the game settings - because path tracing produces the
+			// lighting itself.
+			DisableVanillaScreenSpaceEffects();
+
 			logger::info("[Host] bootstrap: CERT renderer initialized ({}) resolution {}x{}",
 				on12Active ? "D3D11On12" : "fallback", resolution.x, resolution.y);
 			return true;
@@ -244,22 +280,6 @@ namespace Host::Bootstrap
 	{
 		if (!g_active) {
 			return;
-		}
-
-		// ReSTIR GI reuses reservoirs temporally through motion vectors; the culled engine world passes no
-		// longer produce them, and the reuse paints displaced shadows glued to the camera ("photo of
-		// shadows"). CERT re-applies its settings after data load / cell change, so enforce it per frame.
-		if (auto* scene = Scene::GetSingleton()) {
-			if (scene->m_Settings.ReSTIRGI.Enabled) {
-				static std::atomic<int> s_reenabledCount{ 0 };
-				const int count = s_reenabledCount.fetch_add(1) + 1;
-				if (count <= 5) {
-					logger::warn("[Host] ReSTIR GI was re-enabled by settings application, forcing it off again (#{})", count);
-				}
-				Settings enforced = scene->m_Settings;
-				enforced.ReSTIRGI.Enabled = false;
-				scene->UpdateSettings(enforced);
-			}
 		}
 
 		thread_local bool inTick = false;
