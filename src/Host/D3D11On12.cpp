@@ -1405,6 +1405,38 @@ float4 main(float4 position : SV_Position) : SV_Target
 		context->Draw(3, 0);
 		ID3D11ShaderResourceView* nullSource = nullptr;
 		context->PSSetShaderResources(0, 1, &nullSource);
+
+		// The engine's post chain (TAA-style passes, bloom/DOF helpers) reads the previous frame from
+		// kMAIN_COPY, and the world pass that normally refreshes it is culled together with the rest of
+		// the world. Without this copy the copy target stays frozen at the first path-traced frame and
+		// the composite shows it as a snapshot ghost glued to the screen.
+		auto& renderTargets = renderer->GetRuntimeData().renderTargets;
+
+		// Screen-space occlusion/shadow masks are produced by the same culled world passes, so they hold
+		// the first frame's content while the engine still multiplies them into the final image (a
+		// frozen "shadow negative" glued to the screen). White means "no occlusion / fully lit".
+		const FLOAT neutralWhite[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+		const RE::RENDER_TARGETS::RENDER_TARGET neutralTargets[] = {
+			RE::RENDER_TARGETS::kSAO,
+			RE::RENDER_TARGETS::kSAO_DOWNSCALED,
+			RE::RENDER_TARGETS::kSAO_CAMERAZ,
+			RE::RENDER_TARGETS::kSAO_CAMERAZ_MIP_LEVEL_0,
+			RE::RENDER_TARGETS::kSHADOW_MASK,
+		};
+		for (const auto neutralTarget : neutralTargets) {
+			auto& renderTarget = renderTargets[neutralTarget];
+			if (renderTarget.RTV) {
+				context->ClearRenderTargetView(
+					reinterpret_cast<ID3D11RenderTargetView*>(renderTarget.RTV), neutralWhite);
+			}
+		}
+
+		auto& mainCopy = renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
+		if (mainCopy.texture) {
+			context->CopyResource(reinterpret_cast<ID3D11Resource*>(mainCopy.texture),
+				reinterpret_cast<ID3D11Resource*>(main.texture));
+		}
+
 		g_on12Device->ReleaseWrappedResources(&wrappedResource, 1);
 		context->Flush();
 
