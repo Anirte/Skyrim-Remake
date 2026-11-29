@@ -650,6 +650,15 @@ namespace Util
 					const auto& cameraTransform = worldCamera->world;
 					cameraPos = float3{ cameraTransform.translate.x, cameraTransform.translate.y, cameraTransform.translate.z };
 				}
+				// Keep the eye position on the player's own horizontal position: the engine camera position
+				// is interpolated/smoothed and mixing it with the player's angles made the path-traced
+				// image jitter against the game's camera every frame. Height still comes from the camera,
+				// which is what changes when crouching.
+				if (auto* playerForPos = RE::PlayerCharacter::GetSingleton()) {
+					const auto playerPosition = playerForPos->GetPosition();
+					cameraPos.x = playerPosition.x;
+					cameraPos.y = playerPosition.y;
+				}
 				data.posAdjust = cameraPos;
 				data.previousPosAdjust = s_PreviousPosAdjust;
 				s_PreviousPosAdjust = cameraPos;
