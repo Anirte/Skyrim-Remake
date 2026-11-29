@@ -246,6 +246,22 @@ namespace Host::Bootstrap
 			return;
 		}
 
+		// ReSTIR GI reuses reservoirs temporally through motion vectors; the culled engine world passes no
+		// longer produce them, and the reuse paints displaced shadows glued to the camera ("photo of
+		// shadows"). CERT re-applies its settings after data load / cell change, so enforce it per frame.
+		if (auto* scene = Scene::GetSingleton()) {
+			if (scene->m_Settings.ReSTIRGI.Enabled) {
+				static std::atomic<int> s_reenabledCount{ 0 };
+				const int count = s_reenabledCount.fetch_add(1) + 1;
+				if (count <= 5) {
+					logger::warn("[Host] ReSTIR GI was re-enabled by settings application, forcing it off again (#{})", count);
+				}
+				Settings enforced = scene->m_Settings;
+				enforced.ReSTIRGI.Enabled = false;
+				scene->UpdateSettings(enforced);
+			}
+		}
+
 		thread_local bool inTick = false;
 		if (inTick) {
 			return;
