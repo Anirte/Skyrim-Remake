@@ -92,6 +92,32 @@ class SceneGraph
 	eastl::array<LightData, Constants::LIGHTS_MAX> m_LightData;
 	RingBuffer m_LightBuffer;
 
+	// Synthetic candle lights: vanilla candles/sconces often have a mesh and flame particles but no
+	// TESObjectLIGH, so the path tracer never sees them. Scanned once per cell, then packed into the
+	// light buffer after the real lights.
+	struct SyntheticCandleCluster
+	{
+		float x = 0.0f;
+		float y = 0.0f;
+		float z = 0.0f;
+		float minX = 0.0f, minY = 0.0f, minZ = 0.0f;
+		float maxX = 0.0f, maxY = 0.0f, maxZ = 0.0f;
+		float spreadUnits = 0.0f;
+		std::uint32_t candleCount = 0;
+		std::string editorID;
+		std::string model;
+	};
+	eastl::vector<SyntheticCandleCluster> m_SyntheticCandleLights;
+	std::uint32_t m_SyntheticCandleCellFormID = 0;
+	bool m_SyntheticCandlesScanned = false;
+
+	// Number of LightData entries actually written this frame (real lights + synthetic candles).
+	// SceneTLAS publishes this as RaytracingData.NumLights; using tracked light count silently cut the
+	// synthetic candles off the GPU side.
+	std::uint32_t m_NumWrittenLights = 0;
+	// 1 = "fill" profile (portal-window / large-interior) for the light at that index.
+	eastl::array<std::uint8_t, Constants::LIGHTS_MAX> m_LightFillFlags{};
+
 	// Iteration 1 diagnostics (see ITERATION_1_PLAN.md): per-frame counters and an optional CSV dump.
 	LightFrameStats m_LightFrameStats;
 	eastl::vector<LightDumpRow> m_LightDumpRows;
@@ -269,6 +295,10 @@ public:
 	inline auto& GetLandLODMeshUpdates() { return m_LandLODMeshUpdates; }
 
 	inline auto& GetLights() { return m_Lights; }
+
+	// LightData entries written this frame (tracked lights + synthetic candles). Published to the GPU
+	// as RaytracingData.NumLights.
+	inline std::uint32_t GetNumWrittenLights() const { return m_NumWrittenLights; }
 	inline auto& GetLightData() { return m_LightData; }
 
 	// Diagnostics: per-frame light pipeline counters and a one-shot light dump request.

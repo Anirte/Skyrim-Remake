@@ -7,8 +7,10 @@
 
 #include "Utils/DXVKInterop.h"
 #include "Renderer/RenderNode.h"
+#include "DeveloperSettings.h"
 #include "Host/Bootstrap.h"
 #include "Host/D3D11On12.h"
+#include "Host/PerfStats.h"
 #include "interop/PackedSurfaceData.hlsli"
 
 namespace
@@ -806,15 +808,44 @@ uint32_t Renderer::PostExecution()
 	return m_CurrentSlot;
 }
 
+namespace
+{
+	// Kept for the light-process view of the menu; the performance overlay lists every pass.
+	[[maybe_unused]] bool IsLightProcess(const eastl::string& a_name)
+	{
+		static constexpr const char* kLightProcesses[] = {
+			"Scene TLAS",
+			"Instance Light Culling",
+			"SHaRC",
+			"PathTracing",
+			"ReSTIRGI",
+			"NRD Relax Radiance",
+			"NRD Reblur Radiance",
+			"PT Composite",
+			"Global Illumination",
+			"GI Composite",
+			"SG::UpdateLights"
+		};
+		for (const char* process : kLightProcesses) {
+			if (a_name == process) {
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
 void Renderer::RunPostExecutionForSlot(uint32_t slot)
 {
 	auto device = GetDevice();
 	auto* scene = Scene::GetSingleton();
 	const auto timings = scene->m_Settings.DebugSettings.Timings;
-
+	// The performance overlay needs the same data as TimingMode::Standard so its CPU/GPU columns
+	// are never empty, even with the debug timing mode left at Disabled.
+	const bool timingsEnabled = timings != TimingMode::Disabled || Host::Perf::StatsEnabled();
 	m_PassTimings.clear();
 
-	if (timings != TimingMode::Disabled) {
+	if (timingsEnabled) {
 		if (timings == TimingMode::Extended) {
 			if (auto* sg = scene->GetSceneGraph()) {
 				for (auto& pt : sg->GetUpdateTimings())
@@ -837,6 +868,52 @@ void Renderer::RunPostExecutionForSlot(uint32_t slot)
 			logger::info("Name: {}, CPU: {}, GPU: {}", passTiming.name.c_str(), passTiming.cpuTiming, passTiming.gpuTiming);
 		}
 #endif
+	}
+
+	if (DeveloperSettings::Get().perfMenu) {
+		static uint64_t s_frameIndex = 0;
+
+		Host::Perf::Snapshot snapshot;
+		snapshot.valid = true;
+		snapshot.frameIndex = ++s_frameIndex;
+
+		for (const auto& passTiming : m_PassTimings) {
+			if (passTiming.name == "Total") {
+				snapshot.frameGpuMs = passTiming.gpuTiming;
+				snapshot.frameCpuMs = passTiming.cpuTiming;
+			} else if (passTiming.name.find("SG::") != 0) {
+				// Every executed RenderGraph pass, not just the light-related ones: the overlay lists
+				// the whole graph so a spike can be attributed to the pass that caused it. SceneGraph
+				// update phases ("SG::...") are excluded - they are not render passes.
+				snapshot.passes.push_back({ passTiming.name.c_str(), passTiming.gpuTiming, passTiming.cpuTiming });
+			}
+		}
+
+		const auto& lighting = scene->GetLightingState();
+		snapshot.linearLighting = lighting.linearLighting;
+		snapshot.acescg = lighting.acescg;
+		snapshot.interior = lighting.interior;
+		snapshot.openSky = lighting.openSky;
+		snapshot.directional[0] = lighting.directional[0];
+		snapshot.directional[1] = lighting.directional[1];
+		snapshot.directional[2] = lighting.directional[2];
+		snapshot.directionalFade = lighting.directionalFade;
+		snapshot.sky[0] = lighting.sky[0];
+		snapshot.sky[1] = lighting.sky[1];
+		snapshot.sky[2] = lighting.sky[2];
+		snapshot.bounces = scene->m_Settings.RaytracingSettings.Bounces;
+		snapshot.samplesPerPixel = scene->m_Settings.RaytracingSettings.SamplesPerPixel;
+		snapshot.denoiser = static_cast<int>(scene->m_Settings.GeneralSettings.Denoiser);
+
+		if (auto* sceneGraph = scene->GetSceneGraph()) {
+			const auto& stats = sceneGraph->GetLightFrameStats();
+			snapshot.lightsActive = stats.active;
+			snapshot.lightsWritten = stats.written;
+			snapshot.shadowLights = stats.activeShadowLights;
+			snapshot.updateLightsMs = stats.updateLightsMs;
+		}
+
+		Host::Perf::Publish(snapshot);
 	}
 
 	device->runGarbageCollection();

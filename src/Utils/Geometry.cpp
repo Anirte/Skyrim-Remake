@@ -140,6 +140,25 @@ namespace Util
 #endif
 		}
 
+		void ExtractVertexPositions(const void* a_vertexData, RE::BSGraphics::VertexDesc a_desc, uint32_t a_vertexCount, eastl::vector<float3>& a_out)
+		{
+			a_out.clear();
+			if (!a_vertexData || a_vertexCount == 0)
+				return;
+
+			const std::uint32_t stride = GetStoredVertexSize(a_desc);
+			if (stride == 0)
+				return;
+
+			const std::uint32_t positionOffset = a_desc.GetAttributeOffset(RE::BSGraphics::Vertex::VA_POSITION);
+			const auto* bytes = static_cast<const std::uint8_t*>(a_vertexData);
+
+			a_out.resize(a_vertexCount);
+			for (std::uint32_t i = 0; i < a_vertexCount; ++i) {
+				std::memcpy(&a_out[i], bytes + static_cast<size_t>(i) * stride + positionOffset, sizeof(float3));
+			}
+		}
+
 		bool IsDismemberSkinInstance(RE::NiObject* skinInstance)
 		{
 			if (!skinInstance) return false;

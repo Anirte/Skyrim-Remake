@@ -34,6 +34,8 @@ struct Surface
     float3 DiffuseAlbedo;
     float Roughness;
     float Metallic;
+    // > 0 for two-sided cut-out foliage: fraction of light that passes through the leaf from behind.
+    float FoliageTranslucency;
     float3 Emissive;
     float AO;
     float3 F0;

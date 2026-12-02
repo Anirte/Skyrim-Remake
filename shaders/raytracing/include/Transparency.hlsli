@@ -27,9 +27,58 @@
 #   include "interop/Material/Fallout4/GlowmapMaterialData.hlsli"
 #endif
 
-bool ConsiderTransparentMaterial(uint instanceIndex, uint geometryIndex, uint primitiveIndex, float2 barycentrics, inout uint randomSeed)
+// Distance-based mip selection for any-hit alpha lookups. Samples at mip 0 thrash the texture cache
+// and make far-away cut-outs collapse into solid blocks; close-range alpha stays crisp because the
+// mip only grows beyond ANYHIT_SHADOW_ALPHA_MIP_REF_DIST.
+#ifndef ANYHIT_SHADOW_ALPHA_MIP
+#   define ANYHIT_SHADOW_ALPHA_MIP 1
+#endif
+#ifndef ANYHIT_SHADOW_ALPHA_MIP_REF_DIST
+#   define ANYHIT_SHADOW_ALPHA_MIP_REF_DIST 4.0
+#endif
+#ifndef ANYHIT_SHADOW_ALPHA_MIP_MAX
+#   define ANYHIT_SHADOW_ALPHA_MIP_MAX 3.0
+#endif
+
+float ComputeShadowAlphaMip(float rayT)
 {
-    Instance instance;
+#if ANYHIT_SHADOW_ALPHA_MIP
+    return clamp(log2(max(rayT / ANYHIT_SHADOW_ALPHA_MIP_REF_DIST, 1.0)), 0.0, ANYHIT_SHADOW_ALPHA_MIP_MAX);
+#else
+    return 0.0;
+#endif
+}
+
+// Hashed alpha testing (Wyman, "Hashed Alpha Testing", 2017). A hard `alpha < threshold` cutoff makes
+// cut-out foliage shimmer at 1 spp: neighbouring pixels flip independently, and after the denoiser the
+// leaf edges boil. The mask must be temporally stable, but a *world-space* hash is not: a swaying
+// TREE_ANIM leaf drags its world cells across the frame every frame, so the cut-out coverage - and the
+// shadow density through the canopy - rolls as travelling waves. Hashing the leaf's own UV and triangle
+// keeps the mask glued to the leaf while the leaf moves.
+float FoliageAlphaHashUV(float2 texCoord, uint primitiveIndex)
+{
+    const int2 cell = (int2)floor(texCoord * 1024.0f);
+    uint h = asuint(cell.x) * 73856093u ^ asuint(cell.y) * 19349663u ^ primitiveIndex * 83492791u;
+    h ^= h >> 13;
+    h *= 0x5bd1e995u;
+    h ^= h >> 15;
+    return float(h & 0x00FFFFFFu) / 16777216.0f;
+}
+
+// Keep fully covered texels always; on the cut-out edge keep them with probability alpha/threshold,
+// which preserves the mean coverage of the original hard test instead of thickening/thinning it.
+bool HashedAlphaKeep(float alpha, float threshold, float2 texCoord, uint primitiveIndex)
+{
+    const float t = max(threshold, 1e-4f);
+    if (alpha >= t)
+        return true;
+    return FoliageAlphaHashUV(texCoord, primitiveIndex) * t < alpha;
+}
+
+// hitPosition is kept for signature symmetry with the shadow variant; the cut-out mask itself is now
+// hashed in UV space (see FoliageAlphaHashUV).
+bool ConsiderTransparentMaterial(uint instanceIndex, uint geometryIndex, uint primitiveIndex, float2 barycentrics, inout uint randomSeed, float3 hitPosition)
+{    Instance instance;
     uint meshSlot;
     Mesh mesh = GetMesh(instanceIndex, geometryIndex, instance, meshSlot);
     if (mesh.Type == MeshType::MergedInstance)
@@ -50,6 +99,7 @@ bool ConsiderTransparentMaterial(uint instanceIndex, uint geometryIndex, uint pr
 
         half2 texcoord0 = (half2)0, texcoord1 = (half2)0, texcoord2 = (half2)0;
         half alpha0 = (half)0, alpha1 = (half)0, alpha2 = (half)0;
+        float2 texCoord = 0.0f;
 
         [branch]
         if (alpha > 0.0f)
@@ -67,7 +117,7 @@ bool ConsiderTransparentMaterial(uint instanceIndex, uint geometryIndex, uint pr
         [branch]
         if (alpha > 0.0f)
         {
-            const float2 texCoord = baseMaterial.TexCoord(Interpolate(texcoord0, texcoord1, texcoord2, uvw));
+            texCoord = baseMaterial.TexCoord(Interpolate(texcoord0, texcoord1, texcoord2, uvw));
             
             // Only Fallout 4 has alpha blended effect support
 #if defined(FALLOUT4)
@@ -103,7 +153,21 @@ bool ConsiderTransparentMaterial(uint instanceIndex, uint geometryIndex, uint pr
         [branch]
         if (props.AlphaFlags & AlphaFlags::Test)
         {
-            if (alpha < props.AlphaThreshold)
+            // Two cut-out strategies, chosen by whether the geometry stands still this frame
+            // (measured in WhiterunTempleofKynareth, 17:30, ReBLUR, 10 frames):
+            //  - static foliage: deterministic cutoff. It is immune to the per-frame subpixel ray
+            //    jitter, so a pixel keeps its leaf/background decision: the hashed test re-randomises
+            //    border texels every frame and shows up as white specks (measured 3294 spark pixels on
+            //    the hanging plant vs 197 here).
+            //  - animated foliage (wind / skinned / dynamic / leaf animation): vertices move every
+            //    frame, so a deterministic cutoff drops or regains whole leaf cards at once and the
+            //    bush blinks in chunks. The hash keeps the average coverage while the card sways.
+            const bool animated = mesh.HasWindPositions() || mesh.HasPrevPositions() ||
+                (props.ShaderFlags & ShaderFlags::kTreeAnim) != 0;
+            const bool keep = animated
+                ? HashedAlphaKeep(alpha, props.AlphaThreshold, texCoord, primitiveIndex)
+                : alpha >= props.AlphaThreshold;
+            if (!keep)
                 return false;
         }
 
@@ -128,24 +192,7 @@ bool ConsiderTransparentMaterial(uint instanceIndex, uint geometryIndex, uint pr
 // density and thrashes the texture cache for a heavily denoised, stochastic
 // signal. Close-range alpha (crisp silhouettes where it matters) is untouched
 // because the mip only grows beyond ANYHIT_SHADOW_ALPHA_MIP_REF_DIST.
-#ifndef ANYHIT_SHADOW_ALPHA_MIP
-#   define ANYHIT_SHADOW_ALPHA_MIP 1
-#endif
-#ifndef ANYHIT_SHADOW_ALPHA_MIP_REF_DIST
-#   define ANYHIT_SHADOW_ALPHA_MIP_REF_DIST 4.0
-#endif
-#ifndef ANYHIT_SHADOW_ALPHA_MIP_MAX
-#   define ANYHIT_SHADOW_ALPHA_MIP_MAX 3.0
-#endif
-
-float ComputeShadowAlphaMip(float rayT)
-{
-#if ANYHIT_SHADOW_ALPHA_MIP
-    return clamp(log2(max(rayT / ANYHIT_SHADOW_ALPHA_MIP_REF_DIST, 1.0)), 0.0, ANYHIT_SHADOW_ALPHA_MIP_MAX);
-#else
-    return 0.0;
-#endif
-}
+// (The defines and ComputeShadowAlphaMip live at the top of this file.)
 
 float3 ComputeShadowNormal(
     Instance instance, Mesh mesh, Transform meshTransform,
@@ -204,7 +251,7 @@ bool ApplyFresnelTransmittance(
     return false;
 }
 
-bool ConsiderTransparentMaterialShadow(uint instanceIndex, uint geometryIndex, uint primitiveIndex, float2 barycentrics, inout uint randomSeed, in float3 direction, float hitDistance, inout float3 transmitanceInOut)
+bool ConsiderTransparentMaterialShadow(uint instanceIndex, uint geometryIndex, uint primitiveIndex, float2 barycentrics, inout uint randomSeed, in float3 direction, float hitDistance, float3 hitPosition, inout float3 transmitanceInOut)
 {
     Instance instance;
     uint meshSlot;
@@ -314,8 +361,11 @@ bool ConsiderTransparentMaterialShadow(uint instanceIndex, uint geometryIndex, u
             alpha *= Interpolate(alpha0, alpha1, alpha2, uvw);
 
         [branch]
-        if (needsAlphaTest && alpha < props.AlphaThreshold)
-            return false;
+        if (needsAlphaTest)
+        {
+            if (!HashedAlphaKeep(alpha, props.AlphaThreshold, texCoord, primitiveIndex))
+                return false;
+        }
 
         if (isAdditive)
             alpha = 0.0f;

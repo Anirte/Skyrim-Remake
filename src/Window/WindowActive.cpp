@@ -1,5 +1,6 @@
 #include "WindowActive.h"
 #include "DeveloperSettings.h"
+#include "Host/PerfMenu.h"
 
 #include <Windows.h>
 
@@ -97,6 +98,10 @@ namespace WindowActive
 
 		LRESULT CALLBACK ActiveWindowProc(HWND a_hwnd, UINT a_message, WPARAM a_wParam, LPARAM a_lParam)
 		{
+			if (Host::PerfMenu::HandleWindowMessage(a_hwnd, a_message, a_wParam, a_lParam)) {
+				return 0;
+			}
+
 			if (DeveloperSettings::Get().forceWindowActive) {
 				switch (a_message) {
 				// "Your window lost activation" -> present it to the engine as a normal activation.
@@ -166,15 +171,17 @@ namespace WindowActive
 
 	void Tick()
 	{
-		if (!DeveloperSettings::Get().forceWindowActive) {
-			return;
-		}
-
-		// The window may not exist yet when the plugin loads, so retry until it does.
+		// The window may not exist yet when the plugin loads, so retry until it does. The subclass
+		// is installed even when the window-active workarounds are off, because the in-game menu
+		// takes its input through the same window procedure.
 		if (!g_originalWndProc) {
 			if (!InstallOnGameWindow()) {
 				return;
 			}
+		}
+
+		if (!DeveloperSettings::Get().forceWindowActive) {
+			return;
 		}
 
 		// Belt and braces: the engine also polls these flags directly (e.g. after a loading

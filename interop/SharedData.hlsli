@@ -215,6 +215,18 @@ struct SkinData
 static_assert(sizeof(SkinData) % 16 == 0);
 #endif
 
+// Diagnostic switches used by the in-game Debug tab; the default 0 path is the shipping one.
+struct DebugViewSettings
+{
+    int AlbedoMode;      // 0 = normal, 1 = albedo without vertex colour, 2 = vertex colour only, 3 = albedo without coat tint
+    int pad0;
+    int pad1;
+    int pad2;
+};
+#ifdef __cplusplus
+static_assert(sizeof(DebugViewSettings) % 16 == 0);
+#endif
+
 INTEROP_STRUCT(FeatureData, 16)
 {
     CPMSettings ExtendedMaterial;
@@ -226,6 +238,7 @@ INTEROP_STRUCT(FeatureData, 16)
     ExponentialHeightFogSettings ExponentialHeightFog;
     LODBlendingSettings LODBlending;
     SkinData Skin;
+    DebugViewSettings DebugView;
 };
 VALIDATE_CBUFFER(FeatureData, 16);
 

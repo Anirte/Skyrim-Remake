@@ -9,9 +9,11 @@
 namespace ShaderUtils
 {
 	struct DirectXShaderCompiler {
+		// Thread-local: the preprocessor include handler and the compiler wrapper are not shared
+		// between threads, so shader warmup can compile on several cores in parallel.
 		static DirectXShaderCompiler* GetSingleton()
 		{
-			static DirectXShaderCompiler singleton;
+			thread_local DirectXShaderCompiler singleton;
 			return &singleton;
 		}
 

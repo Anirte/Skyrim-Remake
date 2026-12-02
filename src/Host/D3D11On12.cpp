@@ -1,4 +1,4 @@
-﻿#include "D3D11On12.h"
+#include "D3D11On12.h"
 
 #include <d3dcompiler.h>
 #include <cstring>
@@ -7,6 +7,7 @@
 #include "RE/R/Renderer.h"
 #include "Bootstrap.h"
 #include "GamePresent.h"
+#include "PerfMenu.h"
 #include "Preview.h"
 #include "HostContext.h"
 #include "Renderer.h"
@@ -15,8 +16,11 @@
 
 #include <dxgi1_6.h>
 #include <d3d12.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <mutex>
 #include <vector>
 
@@ -295,6 +299,7 @@ namespace Host::D3D11On12
 			~SwapChainProxy()
 			{
 				WaitForGpuIdle();
+				Host::PerfMenu::Shutdown();
 				ReleaseBackbuffers();
 				if (m_fenceEvent) {
 					::CloseHandle(m_fenceEvent);
@@ -791,6 +796,20 @@ namespace Host::D3D11On12
 				}
 
 				ID3D11Resource* wrappedRes = m_wrappedBackbuffer11.get();
+
+				// Light performance overlay (End) draws into the finished engine frame before it is
+				// released to D3D12 and copied to the real swapchain.
+				if (m_backbufferRtv) {
+					HWND gameWindow = nullptr;
+					if (auto* main = RE::Main::GetSingleton()) {
+						gameWindow = reinterpret_cast<HWND>(main->wnd);
+					}
+					Host::PerfMenu::Initialize(m_d3d11Device.get(), m_d3d11Context.get(), gameWindow);
+					D3D11_TEXTURE2D_DESC backbufferDesc{};
+					m_wrappedBackbuffer11->GetDesc(&backbufferDesc);
+					Host::PerfMenu::Render(m_backbufferRtv.get(), backbufferDesc.Width, backbufferDesc.Height);
+				}
+
 				m_on12Device->ReleaseWrappedResources(&wrappedRes, 1);
 				m_d3d11Context->Flush();
 
@@ -1108,6 +1127,8 @@ namespace Host::D3D11On12
 		g_origCreateDXGIFactory = reinterpret_cast<decltype(&CreateDXGIFactory)>(origFactory);
 		g_origD3D11CreateDeviceAndSwapChain = reinterpret_cast<decltype(&D3D11CreateDeviceAndSwapChain)>(origD3D11);
 
+		Host::PerfMenu::InstallInputHook();
+
 		logger::info("[Host] D3D11On12 IAT hooks installed: CreateDXGIFactory={}, D3D11CreateDeviceAndSwapChain={}",
 			g_origCreateDXGIFactory != nullptr, g_origD3D11CreateDeviceAndSwapChain != nullptr);
 	}
@@ -1251,6 +1272,17 @@ namespace Host::D3D11On12
 	}
 
 	// ---- Path-traced frame -> engine render target (canonical D3D11On12 interop) ---------------
+	struct alignas(16) CompositeParamsCB
+	{
+		float exposure;
+		int tonemapMode;
+		int convertAP1ToSRGB;
+		int applyGamma;
+	};
+
+	constexpr UINT kLumaGridSize = 16;
+	constexpr UINT kLumaStagingSlots = 6;
+
 	winrt::com_ptr<ID3D11Resource> g_ptWrapped;
 	winrt::com_ptr<ID3D11ShaderResourceView> g_ptWrappedSrv;
 	ID3D12Resource* g_ptWrappedSource = nullptr;
@@ -1260,9 +1292,43 @@ namespace Host::D3D11On12
 	winrt::com_ptr<ID3D11VertexShader> g_compositeVS;
 	winrt::com_ptr<ID3D11PixelShader> g_compositePS;
 	winrt::com_ptr<ID3D11PixelShader> g_depthPS;
+	winrt::com_ptr<ID3D11PixelShader> g_lumaPS;
+	winrt::com_ptr<ID3D11Buffer> g_compositeCB;
+	winrt::com_ptr<ID3D11Texture2D> g_lumaRT;
+	winrt::com_ptr<ID3D11RenderTargetView> g_lumaRtv;
+	std::array<winrt::com_ptr<ID3D11Texture2D>, kLumaStagingSlots> g_lumaStaging{};
+	std::array<bool, kLumaStagingSlots> g_lumaSlotWritten{};
+	UINT g_lumaSlotIndex = 0;
 	winrt::com_ptr<ID3D11RasterizerState> g_compositeRaster;
 	winrt::com_ptr<ID3D11DepthStencilState> g_depthWriteState;
 	bool g_compositeReady = false;
+
+	std::mutex g_tonemapMutex;
+	ToneMapSettings g_tonemapSettings{};
+	ToneMapTelemetry g_tonemapTelemetry{};
+	float g_adaptedEV = 0.0f;
+	float g_lastAvgLuma = 0.0f;
+	float g_lastTargetEV = 0.0f;
+	bool g_hasAdaptedEV = false;
+	std::chrono::steady_clock::time_point g_lastAdaptTime{};
+
+	ToneMapSettings GetToneMapSettings()
+	{
+		std::scoped_lock lock(g_tonemapMutex);
+		return g_tonemapSettings;
+	}
+
+	void SetToneMapSettings(const ToneMapSettings& a_settings)
+	{
+		std::scoped_lock lock(g_tonemapMutex);
+		g_tonemapSettings = a_settings;
+	}
+
+	ToneMapTelemetry GetToneMapTelemetry()
+	{
+		std::scoped_lock lock(g_tonemapMutex);
+		return g_tonemapTelemetry;
+	}
 
 	bool EnsureCompositePipeline()
 	{
@@ -1282,10 +1348,103 @@ VSOutput main(uint vertexID : SV_VertexID)
 	return output;
 })";
 		static const char* kPixelShader = R"(
+cbuffer CompositeParams : register(b0)
+{
+	float Exposure;
+	int TonemapMode;
+	int ConvertAP1ToSRGB;
+	int ApplyGamma;
+};
 Texture2D<float4> PathTraced : register(t0);
+
+float3 AP1ToLinearSRGB(float3 c)
+{
+	return float3(
+		 1.705051f * c.r - 0.621792f * c.g - 0.083259f * c.b,
+		-0.130256f * c.r + 1.140805f * c.g - 0.010548f * c.b,
+		-0.024003f * c.r - 0.128969f * c.g + 1.152972f * c.b
+	);
+}
+
+float3 TonemapACES(float3 x)
+{
+	const float a = 2.51f;
+	const float b = 0.03f;
+	const float c = 2.43f;
+	const float d = 0.59f;
+	const float e = 0.14f;
+	return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float3 TonemapAgX(float3 color)
+{
+	const float3x3 agxInset = float3x3(
+		0.842479062253094f, 0.0784335999999992f, 0.0792237451477643f,
+		0.0423282422610123f, 0.878468636469772f, 0.0791661274605434f,
+		0.0423756549057051f, 0.0784336f, 0.879142973793104f);
+	const float3x3 agxOutset = float3x3(
+		1.19687900512017f, -0.0980208811401368f, -0.0990297440797205f,
+		-0.0528968517574562f, 1.15190312990417f, -0.0989611768448433f,
+		-0.0529716355144438f, -0.0980434501171241f, 1.15107367264116f);
+	float3 v = mul(agxInset, max(color, 0.0f));
+	v = clamp(log2(max(v, 1e-6f)), -12.47393f, 4.026069f);
+	v = (v + 12.47393f) / (4.026069f + 12.47393f);
+	float3 v2 = v * v;
+	float3 v4 = v2 * v2;
+	v = 15.5f * v4 * v2 - 40.14f * v4 * v + 31.96f * v4 - 6.868f * v2 * v + 0.4298f * v2 + 0.1191f * v - 0.00232f;
+	v = mul(agxOutset, v);
+	return pow(saturate(v), 2.2f);
+}
+
+float3 TonemapReinhard(float3 x)
+{
+	return x / (1.0f + x);
+}
+
 float4 main(float4 position : SV_Position) : SV_Target
 {
-	return float4(PathTraced.Load(int3(int2(position.xy), 0)).rgb, 1.0f);
+	float3 color = PathTraced.Load(int3(int2(position.xy), 0)).rgb;
+	if (TonemapMode == 3) {
+		return float4(color, 1.0f);
+	}
+	color = max(color, 0.0f);
+	if (ConvertAP1ToSRGB != 0) {
+		color = max(AP1ToLinearSRGB(color), 0.0f);
+	}
+	color *= Exposure;
+	if (TonemapMode == 0) {
+		color = TonemapACES(color);
+	} else if (TonemapMode == 1) {
+		color = TonemapAgX(color);
+	} else {
+		color = TonemapReinhard(color);
+	}
+	if (ApplyGamma != 0) {
+		color = pow(saturate(color), 1.0f / 2.2f);
+	}
+	return float4(color, 1.0f);
+})";
+		static const char* kLumaPixelShader = R"(
+Texture2D<float4> PathTraced : register(t0);
+float main(float4 position : SV_Position) : SV_Target
+{
+	uint width, height;
+	PathTraced.GetDimensions(width, height);
+	int2 cell = int2(position.xy);
+	float sumLog = 0.0f;
+	[unroll]
+	for (int dy = 0; dy < 4; ++dy) {
+		[unroll]
+		for (int dx = 0; dx < 4; ++dx) {
+			float2 uv = (float2(cell * 4 + int2(dx, dy)) + 0.5f) / 64.0f;
+			int2 px = clamp(int2(uv * float2(width, height)), int2(0, 0), int2(int(width) - 1, int(height) - 1));
+			float3 rgb = max(PathTraced.Load(int3(px, 0)).rgb, 0.0f);
+			// ACEScg (AP1) luminance weights
+			float luma = dot(rgb, float3(0.2722287f, 0.6740818f, 0.0536895f));
+			sumLog += log2(max(luma, 1e-4f));
+		}
+	}
+	return sumLog * (1.0f / 16.0f);
 })";
 		static const char* kDepthPixelShader = R"(
 Texture2D<float> PathTracedDepth : register(t0);
@@ -1296,6 +1455,7 @@ float main(float4 position : SV_Position) : SV_Depth
 })";
 		winrt::com_ptr<ID3DBlob> vsBlob;
 		winrt::com_ptr<ID3DBlob> psBlob;
+		winrt::com_ptr<ID3DBlob> lumaPsBlob;
 		winrt::com_ptr<ID3DBlob> depthPsBlob;
 		winrt::com_ptr<ID3DBlob> errorBlob;
 		const auto compile = [](const char* a_source, const char* a_target, ID3DBlob** a_blob, ID3DBlob** a_error) {
@@ -1303,18 +1463,55 @@ float main(float4 position : SV_Position) : SV_Depth
 				a_target, 0, 0, a_blob, a_error);
 		};
 		if (FAILED(compile(kVertexShader, "vs_5_0", vsBlob.put(), errorBlob.put())) ||
-			FAILED(compile(kPixelShader, "ps_5_0", psBlob.put(), nullptr)) ||
-			FAILED(compile(kDepthPixelShader, "ps_5_0", depthPsBlob.put(), nullptr))) {
+			FAILED(compile(kPixelShader, "ps_5_0", psBlob.put(), errorBlob.put())) ||
+			FAILED(compile(kLumaPixelShader, "ps_5_0", lumaPsBlob.put(), errorBlob.put())) ||
+			FAILED(compile(kDepthPixelShader, "ps_5_0", depthPsBlob.put(), errorBlob.put()))) {
 			logger::warn("[Host] D3D11On12: engine composite shader compilation failed ({})",
 				errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "?");
 			return false;
 		}
 		if (FAILED(g_d3d11Device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, g_compositeVS.put())) ||
 			FAILED(g_d3d11Device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, g_compositePS.put())) ||
+			FAILED(g_d3d11Device->CreatePixelShader(lumaPsBlob->GetBufferPointer(), lumaPsBlob->GetBufferSize(), nullptr, g_lumaPS.put())) ||
 			FAILED(g_d3d11Device->CreatePixelShader(depthPsBlob->GetBufferPointer(), depthPsBlob->GetBufferSize(), nullptr, g_depthPS.put()))) {
 			logger::warn("[Host] D3D11On12: engine composite shader creation failed");
 			return false;
 		}
+
+		D3D11_BUFFER_DESC cbDesc{};
+		cbDesc.ByteWidth = sizeof(CompositeParamsCB);
+		cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+		cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		if (FAILED(g_d3d11Device->CreateBuffer(&cbDesc, nullptr, g_compositeCB.put()))) {
+			return false;
+		}
+
+		D3D11_TEXTURE2D_DESC lumaDesc{};
+		lumaDesc.Width = kLumaGridSize;
+		lumaDesc.Height = kLumaGridSize;
+		lumaDesc.MipLevels = 1;
+		lumaDesc.ArraySize = 1;
+		lumaDesc.Format = DXGI_FORMAT_R32_FLOAT;
+		lumaDesc.SampleDesc.Count = 1;
+		lumaDesc.Usage = D3D11_USAGE_DEFAULT;
+		lumaDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+		if (FAILED(g_d3d11Device->CreateTexture2D(&lumaDesc, nullptr, g_lumaRT.put())) ||
+			FAILED(g_d3d11Device->CreateRenderTargetView(g_lumaRT.get(), nullptr, g_lumaRtv.put()))) {
+			return false;
+		}
+
+		D3D11_TEXTURE2D_DESC stagingDesc = lumaDesc;
+		stagingDesc.Usage = D3D11_USAGE_STAGING;
+		stagingDesc.BindFlags = 0;
+		stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+		for (UINT i = 0; i < kLumaStagingSlots; ++i) {
+			if (FAILED(g_d3d11Device->CreateTexture2D(&stagingDesc, nullptr, g_lumaStaging[i].put()))) {
+				return false;
+			}
+			g_lumaSlotWritten[i] = false;
+		}
+
 		D3D11_RASTERIZER_DESC rasterizerDesc{};
 		rasterizerDesc.FillMode = D3D11_FILL_SOLID;
 		rasterizerDesc.CullMode = D3D11_CULL_NONE;
@@ -1503,9 +1700,118 @@ float main(float4 position : SV_Position) : SV_Depth
 		ID3D11ShaderResourceView* source = debugTarget > 0 ? debugSource : g_ptWrappedSrv.get();
 		ID3D11Resource* wrappedResource = debugTarget > 0 ? nullptr : g_ptWrapped.get();
 
+		ID3D11Buffer* savedPsCb = nullptr;
+		context->PSGetConstantBuffers(0, 1, &savedPsCb);
+
 		if (wrappedResource) {
 			g_on12Device->AcquireWrappedResources(&wrappedResource, 1);
 		}
+
+		// Compute average log-luminance on a 16x16 target and read it back two frames later (no GPU stall).
+		const ToneMapSettings tmSettings = GetToneMapSettings();
+		static const bool s_noCommunityShaders = (::GetModuleHandleW(L"CommunityShaders.dll") == nullptr);
+		const bool convertAP1 = s_noCommunityShaders && (debugTarget <= 0) && tmSettings.convertAP1ToSRGB;
+		const bool applyGamma = s_noCommunityShaders && (debugTarget <= 0) && tmSettings.applyGamma;
+
+		if (debugTarget <= 0 && g_lumaRtv && g_lumaPS) {
+			D3D11_VIEWPORT lumaViewport{};
+			lumaViewport.Width = static_cast<float>(kLumaGridSize);
+			lumaViewport.Height = static_cast<float>(kLumaGridSize);
+			lumaViewport.MinDepth = 0.0f;
+			lumaViewport.MaxDepth = 1.0f;
+
+			ID3D11RenderTargetView* lumaRtv = g_lumaRtv.get();
+			context->OMSetRenderTargets(1, &lumaRtv, nullptr);
+			context->RSSetViewports(1, &lumaViewport);
+			context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+			context->OMSetDepthStencilState(nullptr, 0);
+			context->RSSetState(g_compositeRaster.get());
+			context->IASetInputLayout(nullptr);
+			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			context->VSSetShader(g_compositeVS.get(), nullptr, 0);
+			context->PSSetShader(g_lumaPS.get(), nullptr, 0);
+			context->PSSetShaderResources(0, 1, &source);
+			context->Draw(3, 0);
+
+			const UINT writeSlot = g_lumaSlotIndex;
+			const UINT readSlot = (g_lumaSlotIndex + 1) % kLumaStagingSlots;
+			g_lumaSlotIndex = (g_lumaSlotIndex + 1) % kLumaStagingSlots;
+
+			context->CopyResource(g_lumaStaging[writeSlot].get(), g_lumaRT.get());
+			g_lumaSlotWritten[writeSlot] = true;
+
+			static int s_lumaMapFailures = 0;
+			if (g_lumaSlotWritten[readSlot]) {
+				D3D11_MAPPED_SUBRESOURCE mapped{};
+				// DO_NOT_WAIT keeps the present thread from stalling, but with a 3 slot ring the copy was
+				// often still in flight and Map kept failing, so avgLuma froze at the first value it ever
+				// read (0.0083 in every hour). The ring is deeper now; if the non-blocking Map still fails
+				// for a while, one blocking Map resynchronises the readback instead of freezing it.
+				const bool forceBlocking = s_lumaMapFailures > 120;
+				HRESULT mapResult = forceBlocking
+					? context->Map(g_lumaStaging[readSlot].get(), 0, D3D11_MAP_READ, 0, &mapped)
+					: context->Map(g_lumaStaging[readSlot].get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+				if (FAILED(mapResult)) {
+					++s_lumaMapFailures;
+				} else {
+					s_lumaMapFailures = 0;
+				}
+				if (SUCCEEDED(mapResult)) {
+					double sumLog = 0.0;
+					for (UINT y = 0; y < kLumaGridSize; ++y) {
+						const auto* row = reinterpret_cast<const float*>(static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch);
+						for (UINT x = 0; x < kLumaGridSize; ++x) {
+							sumLog += static_cast<double>(row[x]);
+						}
+					}
+					context->Unmap(g_lumaStaging[readSlot].get(), 0);
+					const double avgLog2 = sumLog / static_cast<double>(kLumaGridSize * kLumaGridSize);
+					g_lastAvgLuma = static_cast<float>(std::exp2(avgLog2));
+					const float rawExposure = tmSettings.keyValue / std::max(g_lastAvgLuma, 1e-4f);
+					g_lastTargetEV = std::clamp(std::log2(std::max(rawExposure, 1e-4f)), tmSettings.minEV, tmSettings.maxEV);
+
+					const auto now = std::chrono::steady_clock::now();
+					if (!g_hasAdaptedEV) {
+						g_adaptedEV = g_lastTargetEV;
+						g_hasAdaptedEV = true;
+					} else {
+						const float dt = std::clamp(std::chrono::duration<float>(now - g_lastAdaptTime).count(), 0.0f, 0.25f);
+						const float alpha = 1.0f - std::exp(-dt * std::max(tmSettings.adaptSpeed, 0.1f));
+						g_adaptedEV += (g_lastTargetEV - g_adaptedEV) * alpha;
+					}
+					g_lastAdaptTime = now;
+					g_lumaSlotWritten[readSlot] = false;
+				}
+			}
+		}
+
+		const float totalEV = (tmSettings.autoExposure ? g_adaptedEV : 0.0f) + tmSettings.exposureBiasEV;
+		const float appliedExposure = std::exp2(totalEV);
+
+		if (g_compositeCB) {
+			D3D11_MAPPED_SUBRESOURCE mapped{};
+			if (SUCCEEDED(context->Map(g_compositeCB.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+				auto* cb = static_cast<CompositeParamsCB*>(mapped.pData);
+				cb->exposure = appliedExposure;
+				cb->tonemapMode = (debugTarget > 0) ? 3 : tmSettings.tonemapMode;
+				cb->convertAP1ToSRGB = convertAP1 ? 1 : 0;
+				cb->applyGamma = applyGamma ? 1 : 0;
+				context->Unmap(g_compositeCB.get(), 0);
+			}
+		}
+
+		{
+			std::scoped_lock lock(g_tonemapMutex);
+			g_tonemapTelemetry.avgLuminance = g_lastAvgLuma;
+			g_tonemapTelemetry.targetEV = g_lastTargetEV;
+			g_tonemapTelemetry.adaptedEV = g_adaptedEV;
+			g_tonemapTelemetry.appliedExposure = appliedExposure;
+			g_tonemapTelemetry.tonemapMode = tmSettings.tonemapMode;
+			g_tonemapTelemetry.autoExposure = tmSettings.autoExposure;
+			g_tonemapTelemetry.acesCgToSrgb = convertAP1;
+			g_tonemapTelemetry.gammaEncoded = applyGamma;
+		}
+
 		context->OMSetRenderTargets(1, &target, nullptr);
 		context->RSSetViewports(1, &viewport);
 		context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -1515,10 +1821,16 @@ float main(float4 position : SV_Position) : SV_Depth
 		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		context->VSSetShader(g_compositeVS.get(), nullptr, 0);
 		context->PSSetShader(g_compositePS.get(), nullptr, 0);
+		ID3D11Buffer* cbPtr = g_compositeCB.get();
+		context->PSSetConstantBuffers(0, 1, &cbPtr);
 		context->PSSetShaderResources(0, 1, &source);
 		context->Draw(3, 0);
 		ID3D11ShaderResourceView* nullSource = nullptr;
 		context->PSSetShaderResources(0, 1, &nullSource);
+		context->PSSetConstantBuffers(0, 1, &savedPsCb);
+		if (savedPsCb) {
+			savedPsCb->Release();
+		}
 		if (debugTarget <= 0 && g_ptWrapped) {
 			ID3D11Resource* releasedResource = g_ptWrapped.get();
 			g_on12Device->ReleaseWrappedResources(&releasedResource, 1);
@@ -1677,7 +1989,16 @@ float main(float4 position : SV_Position) : SV_Depth
 
 	void Shutdown()
 	{
+		Host::Bootstrap::StopShaderWarmup();
 		g_active = false;
+		g_compositeReady = false;
+		g_compositeCB = nullptr;
+		g_lumaPS = nullptr;
+		g_lumaRtv = nullptr;
+		g_lumaRT = nullptr;
+		for (auto& s : g_lumaStaging) {
+			s = nullptr;
+		}
 		g_ptDepthWrappedSrv = nullptr;
 		g_ptDepthWrapped = nullptr;
 		g_ptDepthWrappedSource = nullptr;

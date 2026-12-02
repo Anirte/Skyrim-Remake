@@ -63,6 +63,17 @@ TreeAnimMesh::TreeAnimMesh(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* comm
 	if (!m_PrevPositionBuffer)
 		return;
 
+	// Start prev positions at the rest pose. The ray tracing pass reads them before VertexAnimation has
+	// ever dispatched, and a zeroed buffer reports every hit as coming from the object-space origin:
+	// motion vectors of tens of pixels that destroy the denoiser history.
+	{
+		const auto* vertexData = rendererData ? Util::Adapter::GetVertexData(rendererData) : nullptr;
+		eastl::vector<float3> restPositions;
+		Util::Geometry::ExtractVertexPositions(vertexData, m_VertexDesc, m_VertexCount, restPositions);
+		if (!restPositions.empty())
+			commandList->writeBuffer(m_PrevPositionBuffer, restPositions.data(), restPositions.size() * sizeof(float3));
+	}
+
 	// Repoint the geometry desc to the live buffer for BLAS reads.
 	for (auto& entry : m_GeometryEntries) {
 		entry.desc.geometryData.triangles.vertexBuffer = m_LiveVertexBuffer;
@@ -100,8 +111,13 @@ void TreeAnimMesh::Update(nvrhi::ICommandList* commandList)
 		return;
 
 	VertexAnimationData data{};
-	if (!m_TreeAnim.Update(Util::Adapter::GetGeometryRuntimeData(m_BSTriShape).shaderProperty, data.Params))
+	const bool animated = m_TreeAnim.Update(Util::Adapter::GetGeometryRuntimeData(m_BSTriShape).shaderProperty, data.Params);
+
+	// One dispatch after creation even without animation: VertexAnimation rewrites prev positions from the
+	// live buffer, which is what settles them if the CPU seed was unavailable (no vertex data copy).
+	if (!animated && !m_PrevSyncPending)
 		return;
+	m_PrevSyncPending = false;
 
 	data.Index = GetVertexID();
 	data.VertexCount = m_VertexCount;

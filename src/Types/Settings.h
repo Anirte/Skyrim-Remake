@@ -172,12 +172,12 @@ enum struct CelestialColorMode
 
 struct LightingSettings
 {
-	float Directional = 5.0f;
-	float Point = 5.0f;
+	float Directional = 1.0f;
+	float Point = 1.0f;
 	bool LodDimmer = false;
-	float Emissive = 5.0f;
-	float Effect = 5.0f;
-	float Sky = 5.0f;
+	float Emissive = 1.0f;
+	float Effect = 1.0f;
+	float Sky = 1.0f;
 	CelestialColorMode CelestialColors = CelestialColorMode::Default;
 };
 
@@ -326,6 +326,11 @@ struct DebugSettings
 {
 	bool Markers = false;
 	TimingMode Timings = TimingMode::Disabled;
+	// PTComposite output view: 0 = normal, 1 = diffuse albedo, 2 = direct light, 3 = indirect light.
+	int PTDebugView = 0;
+	// Material albedo view: 0 = normal, 1 = albedo without vertex colour, 2 = vertex colour only,
+	// 3 = albedo written to the NRD G-buffer without the coat tint.
+	int AlbedoDebug = 0;
 };
 
 struct Settings

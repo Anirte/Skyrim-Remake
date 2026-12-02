@@ -35,7 +35,9 @@ namespace Pass
 		m_RaytracingData->PixelConeSpreadAngle = std::atan((2.0f / reinterpret_cast<const DirectX::XMFLOAT4X4&>(cameraData.projMat).m[1][1]) / GetRenderer()->GetDynamicResolution().y);
 		m_RaytracingData->TexLODBias = settings.AdvancedSettings.TexLODBias;
 
-		m_RaytracingData->NumLights = static_cast<uint32_t>(sceneGraph->GetLights().size());
+		// Must be the number of LightData entries actually written (real lights + synthetic candles);
+	// GetLights().size() only counts tracked BSLight records and silently hid the candles.
+	m_RaytracingData->NumLights = sceneGraph->GetNumWrittenLights();
 		m_RaytracingData->Roughness = settings.MaterialSettings.Roughness;
 		m_RaytracingData->Metalness = settings.MaterialSettings.Metalness;
 
@@ -47,6 +49,10 @@ namespace Pass
 		m_RaytracingData->WaterAbsorptionScale = settings.WaterSettings.AbsorptionScale;
 		m_RaytracingData->EnableReSTIRGI = settings.ReSTIRGI.Enabled ? 1 : 0;
 		m_RaytracingData->ResolutionScale = scene->GetResolutionScale();
+		m_RaytracingData->MaxBounces = static_cast<uint32_t>(std::max(1, settings.RaytracingSettings.Bounces));
+		m_RaytracingData->MaxSamples = static_cast<uint32_t>(std::max(1, settings.RaytracingSettings.SamplesPerPixel));
+		m_RaytracingData->RussianRoulette = static_cast<uint32_t>(settings.RaytracingSettings.RussianRoulette);
+		m_RaytracingData->UseReblur = (settings.GeneralSettings.Denoiser == Denoiser::NRD_Reblur) ? 1u : 0u;
 
 		m_RaytracingData->NumMeshes = sceneGraph->GetNumMeshesFrame();
 		m_RaytracingData->NumInstances = sceneGraph->GetNumInstancesFrame();

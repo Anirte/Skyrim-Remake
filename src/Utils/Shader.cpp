@@ -52,7 +52,16 @@ namespace Util
 
 		eastl::vector<ShaderDefine> GetPathTracingDefines(const Settings& settings, bool sharc, bool sharcUpdate)
 		{
-			eastl::vector<ShaderDefine> defines = GetRaytracingDefines(settings, sharc, sharcUpdate);
+			// Path tracing reads Bounces, SamplesPerPixel, RussianRoulette, and NRD Reblur/Relax
+			// dynamically from RaytracingData so toggling them never triggers shader recompilation.
+			eastl::vector<ShaderDefine> rawDefines = GetRaytracingDefines(settings, sharc, sharcUpdate);
+			eastl::vector<ShaderDefine> defines;
+			defines.reserve(rawDefines.size() + 12);
+			for (const auto& d : rawDefines) {
+				if (d.name == L"MAX_BOUNCES" || d.name == L"MAX_SAMPLES" || d.name == L"RUSSIAN_ROULETTE")
+					continue;
+				defines.push_back(d);
+			}
 
 			defines.emplace_back(L"PATHTRACING", L"1");
 			defines.emplace_back(L"THREAD_GROUP_SIZE", Constants::PT_DISPATCH_THREADS);
@@ -65,14 +74,9 @@ namespace Util
 				defines.emplace_back(L"SUBSURFACE_SCATTERING");
 
 			if (!sharc || (sharc && !sharcUpdate)) {
-				if (settings.GeneralSettings.Denoiser == Denoiser::NRD_Reblur) {
+				if (settings.GeneralSettings.Denoiser == Denoiser::NRD_Reblur ||
+					settings.GeneralSettings.Denoiser == Denoiser::NRD_Relax) {
 					defines.emplace_back(L"NRD", L"1");
-					defines.emplace_back(L"NRD_REBLUR", L"1");
-					defines.emplace_back(L"NRD_NORMAL_ENCODING", L"4");
-					defines.emplace_back(L"NRD_ROUGHNESS_ENCODING", L"1");
-				} else if (settings.GeneralSettings.Denoiser == Denoiser::NRD_Relax) {
-					defines.emplace_back(L"NRD", L"1");
-					defines.emplace_back(L"NRD_RELAX", L"1");
 					defines.emplace_back(L"NRD_NORMAL_ENCODING", L"4");
 					defines.emplace_back(L"NRD_ROUGHNESS_ENCODING", L"1");
 				} else if (settings.GeneralSettings.Denoiser == Denoiser::DLSS_RR)

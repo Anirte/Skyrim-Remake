@@ -381,6 +381,338 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 	const auto& lightingSettings = Scene::GetSingleton()->m_Settings.LightingSettings;
 
 	uint numLights = 0;
+	m_LightFillFlags.fill(0);
+
+	// Geometric centre of the cell's lights: window portals aim at it (and slightly down) so they
+	// light the hall instead of washing the columns standing right next to them.
+	float3 cellLightCentroid = float3(0.0f, 0.0f, 0.0f);
+	std::uint32_t cellLightCount = 0;
+	{
+		float3 sum = float3(0.0f, 0.0f, 0.0f);
+		std::uint32_t count = 0;
+		for (const auto& [bsLight, light] : m_Lights) {
+			const auto* niLight = bsLight->light.get();
+			if (!niLight) {
+				continue;
+			}
+			const float3 position = Util::Math::Float3(niLight->world.translate);
+			sum.x += position.x;
+			sum.y += position.y;
+			sum.z += position.z;
+			++count;
+		}
+		if (count >= 2) {
+			const float inv = 1.0f / static_cast<float>(count);
+			cellLightCentroid = float3(sum.x * inv, sum.y * inv, sum.z * inv);
+			cellLightCount = count;
+		}
+	}
+
+	// --- Solar window model -------------------------------------------------------------
+	// Sun direction in world space from the game hour, then rotated into the cell's local frame by
+	// NorthRotation. Window portals aim along this direction so the lit side tracks the real sun.
+	const float pi = std::numbers::pi_v<float>;
+
+	float sunHour = 12.0f;
+	RE::Moon* masserMoon = nullptr;
+	RE::Moon* secundaMoon = nullptr;
+	RE::TESWeather* currentWeather = nullptr;
+	if (auto* sky = RE::Sky::GetSingleton()) {
+		sunHour = sky->currentGameHour;
+		masserMoon = sky->masser;
+		secundaMoon = sky->secunda;
+		currentWeather = sky->currentWeather;
+	}
+
+	// --- Season: Skyrim is ~58 deg N, so sunrise/sunset and the noon elevation follow the solar
+	// declination instead of a fixed summer arc (14 deg winter .. 57 deg summer at noon).
+	float month = 7.0f;
+	float day = 17.0f;
+	if (auto* calendar = RE::Calendar::GetSingleton()) {
+		month = static_cast<float>(calendar->GetMonth());
+		day = calendar->GetDay();
+	}
+	const float doy = month * 30.4f + day;
+	const float decl = 0.4091f * std::sin(2.0f * pi * (doy - 80.0f) / 365.0f);
+	const float lat = 1.012f;
+	const float maxElev = std::clamp(pi * 0.5f - std::abs(lat - decl), 0.24f, 1.00f);
+	const float cosH0 = std::clamp(-std::tan(lat) * std::tan(decl), -0.78f, 0.78f);
+	const float halfDay = (std::acos(cosH0) * 180.0f / pi) / 15.0f;
+	const float sunrise = 12.5f - halfDay;
+	const float sunset = 12.5f + halfDay;
+	const float dayLength = std::max(sunset - sunrise, 1.0f);
+	const float dayFrac = (sunHour - sunrise) / dayLength;
+	const bool isDay = dayFrac > 0.0f && dayFrac < 1.0f;
+
+	// Weather: clear skies keep the full solar beam, clouds/rain/snow diffuse and dim it.
+	float clearFactor = 1.0f;
+	if (currentWeather) {
+		const auto& weatherFlags = currentWeather->data.flags;
+		if (weatherFlags.any(RE::TESWeather::WeatherDataFlag::kRainy) ||
+			weatherFlags.any(RE::TESWeather::WeatherDataFlag::kSnow)) {
+			clearFactor = 0.30f;
+		} else if (weatherFlags.any(RE::TESWeather::WeatherDataFlag::kCloudy)) {
+			clearFactor = 0.55f;
+		}
+	}
+
+	float3 worldSunDir = float3(0.0f, 0.0f, 1.0f);
+	if (isDay) {
+		const float sunElevation = std::sin(dayFrac * pi) * maxElev;
+		worldSunDir = float3(
+			std::cos(dayFrac * pi) * std::cos(sunElevation),
+			-std::sin(dayFrac * pi) * std::cos(sunElevation),
+			std::sin(sunElevation));
+	}
+
+	float northRot = currentCell ? currentCell->GetNorthRotation() : 0.0f;
+	// Some cells store the rotation in degrees; normalise to radians.
+	if (std::abs(northRot) > 6.5f) {
+		northRot = northRot * std::numbers::pi_v<float> / 180.0f;
+	}
+	const float northCos = std::cos(northRot);
+	const float northSin = std::sin(northRot);
+	auto toInterior = [northCos, northSin](const float3& a_worldDir) {
+		return float3(
+			a_worldDir.x * northCos - a_worldDir.y * northSin,
+			a_worldDir.x * northSin + a_worldDir.y * northCos,
+			a_worldDir.z);
+	};
+	const float3 sunDirInterior = toInterior(worldSunDir);
+
+	// --- Two moons -----------------------------------------------------------------------
+	// CommonLibSSE-NG exposes Sky::masser / Sky::secunda but no Moon::currentPhase member, so the
+	// phase is derived from the calendar day and the moon's 24 day cycle (0 = full, 4 = new).
+	auto moonPhaseFactor = [](RE::Moon* a_moon, float a_dayOffset) {
+		if (!a_moon) {
+			return 0.75f;
+		}
+		const auto* calendar = RE::Calendar::GetSingleton();
+		if (!calendar) {
+			return 0.75f;
+		}
+		const float days = calendar->GetDaysPassed() + a_dayOffset;
+		int phase = static_cast<int>(std::fmod(std::max(days, 0.0f), 24.0f) / 3.0f) % 8;
+		if (phase < 0) {
+			phase += 8;
+		}
+		static constexpr float kPhaseFactor[8] = { 1.00f, 0.78f, 0.48f, 0.22f, 0.00f, 0.22f, 0.48f, 0.78f };
+		return kPhaseFactor[phase];
+	};
+
+	const float masserPhaseFactor = moonPhaseFactor(masserMoon, 0.0f);
+	const float secundaPhaseFactor = moonPhaseFactor(secundaMoon, 9.0f);
+
+	// Night arc 19:00 -> 06:00. Masser runs east -> south -> west; Secunda is offset by ~105 deg so
+	// at 23:30 the two moons light different walls of the temple and mix in the middle of the hall.
+	const float nightHour = (sunHour >= 19.0f) ? (sunHour - 19.0f) : (sunHour + 5.0f);
+	const float nightFrac = std::clamp(nightHour / 11.0f, 0.0f, 1.0f);
+	const float azM = nightFrac * pi;
+	const float elevM = std::sin(nightFrac * pi) * 0.78f;
+	const float3 worldMasserDir = float3(std::cos(azM) * std::cos(elevM), -std::sin(azM) * std::cos(elevM), std::sin(elevM));
+
+	const float azS = azM - 1.8326f;
+	const float elevS = std::sin(std::clamp(nightFrac * 0.9f + 0.1f, 0.0f, 1.0f) * pi) * 0.62f;
+	const float3 worldSecundaDir = float3(std::cos(azS) * std::cos(elevS), -std::sin(azS) * std::cos(elevS), std::sin(elevS));
+
+	const float3 masserDirInterior = toInterior(worldMasserDir);
+	const float3 secundaDirInterior = toInterior(worldSecundaDir);
+
+	// Hard budget for synthetic candle clusters per cell.
+	constexpr std::size_t kMaxSyntheticCandles = 32;
+
+	int solarWindowCount = 0;
+	int masserOnlyCount = 0;
+	int secundaOnlyCount = 0;
+	int bothMoonCount = 0;
+	int shadowWindowCount = 0;
+
+	// --- Synthetic candle lights -----------------------------------------------------------
+	// Vanilla candles/sconces are often just a mesh plus flame particles, with no TESObjectLIGH, so
+	// the path tracer would never light the altar around them. Scan the cell once and remember the
+	// clusters; they are packed after the real lights so they can be skipped where real ones exist.
+	if (currentCell && (!m_SyntheticCandlesScanned || m_SyntheticCandleCellFormID != cellFormID)) {
+		m_SyntheticCandleLights.clear();
+		m_SyntheticCandleCellFormID = cellFormID;
+		m_SyntheticCandlesScanned = true;
+
+		auto toLower = [](std::string a_text) {
+			for (char& c : a_text) {
+				c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+			}
+			return a_text;
+		};
+
+		std::uint32_t refsScanned = 0;
+		std::uint32_t candleRefs = 0;
+		currentCell->ForEachReference([&](RE::TESObjectREFR* refr) {
+			if (!refr || refr->IsDisabled()) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			const auto* base = refr->GetBaseObject();
+			if (!base) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			const auto formType = base->GetFormType();
+			if (formType == RE::FormType::Light || formType == RE::FormType::ActorCharacter) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			auto* ni3D = refr->Get3D();
+			if (!ni3D) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			++refsScanned;
+
+			const char* editorID = base->GetFormEditorID();
+			std::string identity = toLower(editorID ? editorID : "");
+			if (auto* model = base->As<RE::TESModelTextureSwap>()) {
+				if (const char* path = model->GetModel()) {
+					identity += " ";
+					identity += toLower(path);
+				}
+			} else if (auto* simpleModel = base->As<RE::TESModel>()) {
+				if (const char* path = simpleModel->GetModel()) {
+					identity += " ";
+					identity += toLower(path);
+				}
+			}
+
+			const bool looksCandle = identity.find("candle") != std::string::npos ||
+				identity.find("candelabra") != std::string::npos ||
+				identity.find("chandelier") != std::string::npos ||
+				identity.find("sconce") != std::string::npos;
+			if (!looksCandle) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			const bool looksUnlit = identity.find("off") != std::string::npos ||
+				identity.find("unlit") != std::string::npos ||
+				identity.find("extinguished") != std::string::npos ||
+				identity.find("burnt") != std::string::npos;
+			if (looksUnlit) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+
+			// Flame position: a child node named flame/fire/mps/addon if the mesh has one, otherwise
+			// the top of the bounding sphere (keeps the light above the candle, never inside the altar).
+			// Collect EVERY flame node under this reference (depth 4): a candelabra or an enchanting
+			// table can hold many separate flames, and a candle can be baked into an altar mesh.
+			eastl::vector<RE::NiPoint3> flamePoints;
+			std::function<void(RE::NiAVObject*, int)> collectFlames = [&](RE::NiAVObject* a_object, int a_depth) {
+				if (!a_object || a_depth > 4 || flamePoints.size() >= 64) {
+					return;
+				}
+				const char* name = a_object->name.c_str();
+				if (name) {
+					const std::string nodeName = toLower(name);
+					if (nodeName.find("flame") != std::string::npos || nodeName.find("candle") != std::string::npos ||
+						nodeName.find("fire") != std::string::npos || nodeName.find("mps") != std::string::npos ||
+						nodeName.find("addon") != std::string::npos) {
+						flamePoints.push_back(a_object->world.translate);
+					}
+				}
+				if (auto* node = a_object->AsNode()) {
+					for (auto& child : node->GetChildren()) {
+						collectFlames(child.get(), a_depth + 1);
+					}
+				}
+			};
+			collectFlames(ni3D, 0);
+
+			if (flamePoints.empty()) {
+				const auto& bound = ni3D->worldBound;
+				if (bound.radius > 0.0f) {
+					flamePoints.push_back(RE::NiPoint3(bound.center.x, bound.center.y, bound.center.z + bound.radius * 0.55f));
+				} else {
+					const auto position = refr->GetPosition();
+					flamePoints.push_back(RE::NiPoint3(position.x, position.y, position.z + 18.0f));
+				}
+			}
+
+			++candleRefs;
+
+			// Cluster with a 28 unit radius (~40 cm): single sconces stay separate, a triple candle
+			// becomes one source, a dense row on the enchanting table becomes two.
+			constexpr float kClusterRadius = 28.0f;
+			for (const auto& flame : flamePoints) {
+				bool merged = false;
+				for (auto& cluster : m_SyntheticCandleLights) {
+					const float dx = cluster.x - flame.x;
+					const float dy = cluster.y - flame.y;
+					const float dz = cluster.z - flame.z;
+					if (dx * dx + dy * dy + dz * dz <= kClusterRadius * kClusterRadius) {
+						const float n = static_cast<float>(cluster.candleCount);
+						cluster.x = (cluster.x * n + flame.x) / (n + 1.0f);
+						cluster.y = (cluster.y * n + flame.y) / (n + 1.0f);
+						cluster.minX = std::min(cluster.minX, flame.x);
+						cluster.minY = std::min(cluster.minY, flame.y);
+						cluster.minZ = std::min(cluster.minZ, flame.z);
+						cluster.maxX = std::max(cluster.maxX, flame.x);
+						cluster.maxY = std::max(cluster.maxY, flame.y);
+						cluster.maxZ = std::max(cluster.maxZ, flame.z);
+						++cluster.candleCount;
+						merged = true;
+						break;
+					}
+				}
+				if (merged || m_SyntheticCandleLights.size() >= kMaxSyntheticCandles) {
+					continue;
+				}
+
+				SyntheticCandleCluster cluster{};
+				cluster.x = flame.x;
+				cluster.y = flame.y;
+				cluster.z = flame.z;
+				cluster.minX = cluster.maxX = flame.x;
+				cluster.minY = cluster.maxY = flame.y;
+				cluster.minZ = cluster.maxZ = flame.z;
+				cluster.candleCount = 1;
+				cluster.editorID = editorID ? editorID : "";
+				cluster.model = identity;
+				m_SyntheticCandleLights.push_back(std::move(cluster));
+			}
+			return RE::BSContainer::ForEachResult::kContinue;
+		});
+
+		for (auto& cluster : m_SyntheticCandleLights) {
+			const float dx = cluster.maxX - cluster.minX;
+			const float dy = cluster.maxY - cluster.minY;
+			const float dz = cluster.maxZ - cluster.minZ;
+			cluster.spreadUnits = std::sqrt(dx * dx + dy * dy + dz * dz);
+			// Light sits above the TALLEST wick so the highest candle never shadows the others.
+			cluster.z = cluster.maxZ + 4.0f;
+		}
+
+		logger::info("[CandleLights] cell=0x{:08X} refs={} candleRefs={} clusters={}",
+			cellFormID, refsScanned, candleRefs, m_SyntheticCandleLights.size());
+		for (const auto& cluster : m_SyntheticCandleLights) {
+			const float emitterMeters = std::clamp(0.03f + 0.5f * (cluster.spreadUnits / 70.0f), 0.03f, 0.14f);
+			logger::info("[CandleLights]   cluster ({:.1f}, {:.1f}, z={:.1f}) candles={} spread={:.1f} emitter={:.3f} m id='{}'",
+				cluster.x, cluster.y, cluster.z, cluster.candleCount, cluster.spreadUnits, emitterMeters,
+				cluster.editorID.c_str());
+		}
+	}
+
+	float3 firstPortalInputColor = float3(-1.0f, -1.0f, -1.0f);
+	float3 firstLargeInputColor = float3(-1.0f, -1.0f, -1.0f);
+
+	// Diagnostic: log the sun frame once per cell/hour change so the orientation can be verified.
+	{
+		static std::uint32_t lastSolarCell = 0;
+		static float lastSolarHour = -100.0f;
+		if (lastSolarCell != cellFormID || std::abs(lastSolarHour - sunHour) >= 0.25f) {
+			lastSolarCell = cellFormID;
+			lastSolarHour = sunHour;
+			logger::info(
+				"[SolarWindows] cell=0x{:08X} hour={:.2f} month={:.0f} day={:.0f} maxElev={:.1f} deg "
+				"sunrise={:.2f} sunset={:.2f} clear={:.2f} northRot={:.4f} rad ({:.1f} deg) day={} "
+				"worldSunDir=({:.3f},{:.3f},{:.3f}) sunDirInterior=({:.3f},{:.3f},{:.3f})",
+				cellFormID, sunHour, month, day, maxElev * 180.0f / std::numbers::pi_v<float>,
+				sunrise, sunset, clearFactor,
+				northRot, northRot * 180.0f / std::numbers::pi_v<float>, isDay ? 1 : 0,
+				worldSunDir.x, worldSunDir.y, worldSunDir.z,
+				sunDirInterior.x, sunDirInterior.y, sunDirInterior.z);
+		}
+	}
 
 	for (auto& [bsLight, light] : m_Lights)
 	{
@@ -448,6 +780,27 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 		}
 #endif
 
+		// Classify the light first so physical emitter profiles can be applied consistently.
+		LightClassifyInput classifyInput;
+		LightVerdict verdict;
+		if (ligh) {
+			const char* editorID = LightUtil::GetEditorID(ligh);
+			const char* model = ligh->GetModel();
+
+			classifyInput.editorID = editorID ? editorID : "";
+			classifyInput.model = model ? model : "";
+			classifyInput.lightFlags = ligh->data.flags.underlying();
+			classifyInput.radius = static_cast<std::int32_t>(ligh->data.radius);
+			classifyInput.fade = ligh->fade;
+			classifyInput.rgb[0] = ligh->data.color.red;
+			classifyInput.rgb[1] = ligh->data.color.green;
+			classifyInput.rgb[2] = ligh->data.color.blue;
+			classifyInput.dynamicForm = ligh->IsDynamicForm();
+			classifyInput.hasEnableParent = refr && refr->extraList.GetByType<RE::ExtraEnableStateParent>() != nullptr;
+
+			verdict = ClassifyLight(classifyInput);
+		}
+
 		// Update Light Data
 		{
 			auto& lightData = m_LightData[numLights];
@@ -497,16 +850,194 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 				lightData.Fade *= 4.0f;
 				lightData.FadeZone = 1.f / (lightData.Radius * std::clamp(ISLCommon::FadeZoneBase * lightData.InvRadius, 0.f, 1.f));
 				lightData.SizeBias = ISLCommon::ScaledUnitsSq * extData->size * extData->size * 0.5f;
-			} else if (shadersAbsent && DeveloperSettings::Get().fallbackISL) {
-				// No Community Shaders: nobody provides inverse-square light data, so give local
-				// lights a physical falloff ourselves. Without this interiors are lit only by the
-				// ambient sky fallback and look flat.
-				lightData.Flags |= LightFlags::ISL;
+			} else if (shadersAbsent) {
+				// No Community Shaders: drop known vanilla ambient/bounce fills (e.g. DefaultGreen01NS)
+				// so they cannot tint path-traced interiors, and apply physical ISL profiles to real emitters.
+				if (!verdict.keep) {
+					light.m_Active = false;
+				} else {
+					const PhysicalLightProfile profile = GetPhysicalLightProfile(classifyInput, verdict);
+					if (std::strcmp(profile.name, "portal-window") == 0 || std::strcmp(profile.name, "large-interior") == 0) {
+						m_LightFillFlags[numLights] = 1;
+					}
 
-				constexpr float kDefaultEmitterSize = 1.0f;  // metres
-				lightData.Fade *= 4.0f;
-				lightData.FadeZone = 1.f / (lightData.Radius * std::clamp(ISLCommon::FadeZoneBase * lightData.InvRadius, 0.f, 1.f));
-				lightData.SizeBias = ISLCommon::ScaledUnitsSq * kDefaultEmitterSize * kDefaultEmitterSize * 0.5f;
+					lightData.Flags |= LightFlags::ISL;
+					// For ISL the physical falloff is 1/(d^2 + SizeBias), so Radius is only a soft
+					// culling cutoff and must not choke a big source in mid-air. Native radius x2,
+					// floored by the profile, capped at 1600 game units.
+					const float physicalRadius = std::clamp(
+						std::max(runtimeData.radius * 2.0f, profile.minRadiusUnits),
+						profile.minRadiusUnits, 1600.0f);
+					lightData.Radius = physicalRadius;
+					lightData.InvRadius = 1.0f / physicalRadius;
+					lightData.Fade *= 4.0f * profile.fadeScale;
+					lightData.FadeZone = 4.0f * lightData.InvRadius;
+					lightData.SizeBias = ISLCommon::ScaledUnitsSq * profile.emitterSizeMeters * profile.emitterSizeMeters * 0.5f;
+
+					if (std::strcmp(profile.name, "portal-window") == 0 && !isSpotLight) {
+						// Window portals follow the real sun: the window whose outward normal faces the sun
+						// becomes a warm, tight, strong beam along the sun direction; windows on the shaded
+						// side only receive a dim cool skylight and never blow out the near columns.
+						if (firstPortalInputColor.x < 0.0f) {
+							firstPortalInputColor = float3(lightData.Color.x, lightData.Color.y, lightData.Color.z);
+						}
+						const float ox = lightData.Position.x - cellLightCentroid.x;
+						const float oy = lightData.Position.y - cellLightCentroid.y;
+						const float horizontal = std::sqrt(ox * ox + oy * oy);
+						const float3 outward = (cellLightCount >= 2 && horizontal >= 64.0f)
+							? float3(ox / horizontal, oy / horizontal, 0.0f)
+							: float3(0.0f, 0.0f, 1.0f);
+
+						const float sunAlign = isDay
+							? std::clamp(outward.x * sunDirInterior.x + outward.y * sunDirInterior.y + outward.z * sunDirInterior.z, 0.0f, 1.0f)
+							: 0.0f;
+
+						// Lunar contribution of this window (night only).
+						const float masserAlign = (!isDay && masserDirInterior.z > 0.05f)
+							? std::clamp(outward.x * masserDirInterior.x + outward.y * masserDirInterior.y + outward.z * masserDirInterior.z, 0.0f, 1.0f)
+							: 0.0f;
+						const float secundaAlign = (!isDay && secundaDirInterior.z > 0.05f)
+							? std::clamp(outward.x * secundaDirInterior.x + outward.y * secundaDirInterior.y + outward.z * secundaDirInterior.z, 0.0f, 1.0f)
+							: 0.0f;
+						const float masserContrib = (masserAlign > 0.25f) ? (masserAlign * masserPhaseFactor * 1.54f) : 0.0f;
+						const float secundaContrib = (secundaAlign > 0.25f) ? (secundaAlign * secundaPhaseFactor * 1.00f) : 0.0f;
+						const float totalLunar = masserContrib + secundaContrib;
+
+						float powerMult = 1.0f;
+						float3 tint = float3(1.0f, 1.0f, 1.0f);
+						float windowRadius = 420.0f;
+
+						if (isDay && sunAlign > 0.28f) {
+							++solarWindowCount;
+
+							// Focused sun shaft: tight cone so the floor, columns and water get visible spots.
+							const float3 beam = float3(-sunDirInterior.x, -sunDirInterior.y, std::min(-sunDirInterior.z, -0.45f));
+							lightData.Direction = Util::Math::Normalize(beam);
+
+							lightData.CosOuterAngle = 0.45f + (0.72f - 0.45f) * sunAlign;
+							lightData.CosInnerAngle = 0.75f + (0.92f - 0.75f) * sunAlign;
+
+							powerMult = 1.2f + 3.2f * sunAlign;
+							windowRadius = std::clamp(std::max(runtimeData.radius * 3.0f, 750.0f), 750.0f, 1400.0f);
+
+							// Colour temperature from the solar elevation (air mass) and the weather.
+							const float sinElev = std::clamp(sunDirInterior.z, 0.0f, 1.0f);
+							const float3 lowSunTint(1.22f, 0.96f, 0.70f);    // ~3200 K
+							const float3 highSunTint(1.02f, 1.00f, 0.96f);   // ~5800 K
+							const float3 overcastTint(0.90f, 0.96f, 1.08f);
+							float3 solarTint = float3(
+								lowSunTint.x + (highSunTint.x - lowSunTint.x) * std::clamp((sinElev - 0.12f) / 0.58f, 0.0f, 1.0f),
+								lowSunTint.y + (highSunTint.y - lowSunTint.y) * std::clamp((sinElev - 0.12f) / 0.58f, 0.0f, 1.0f),
+								lowSunTint.z + (highSunTint.z - lowSunTint.z) * std::clamp((sinElev - 0.12f) / 0.58f, 0.0f, 1.0f));
+							tint = float3(
+								overcastTint.x + (solarTint.x - overcastTint.x) * clearFactor,
+								overcastTint.y + (solarTint.y - overcastTint.y) * clearFactor,
+								overcastTint.z + (solarTint.z - overcastTint.z) * clearFactor);
+
+							// Overcast: wider, dimmer beam.
+							lightData.CosOuterAngle = 0.18f + (lightData.CosOuterAngle - 0.18f) * clearFactor;
+							lightData.CosInnerAngle = 0.65f + (lightData.CosInnerAngle - 0.65f) * clearFactor;
+							powerMult *= (0.65f + 0.35f * clearFactor);
+						} else if (!isDay && totalLunar > 0.15f) {
+							// Moon-lit window: beam along the (weighted) moon direction, guaranteed downward.
+							++solarWindowCount;
+							if (masserContrib > 0.0f && secundaContrib > 0.0f) {
+								++bothMoonCount;
+							} else if (masserContrib > 0.0f) {
+								++masserOnlyCount;
+							} else {
+								++secundaOnlyCount;
+							}
+
+							const float wx = -masserDirInterior.x * masserContrib + -secundaDirInterior.x * secundaContrib;
+							const float wy = -masserDirInterior.y * masserContrib + -secundaDirInterior.y * secundaContrib;
+							const float wz = -masserDirInterior.z * masserContrib + -secundaDirInterior.z * secundaContrib;
+							const float3 lunarBeam = float3(wx / totalLunar, wy / totalLunar, std::min(wz / totalLunar, -0.45f));
+							lightData.Direction = Util::Math::Normalize(lunarBeam);
+
+							const float alignNorm = std::clamp(totalLunar / 1.3f, 0.0f, 1.0f);
+							lightData.CosOuterAngle = 0.32f + (0.62f - 0.32f) * alignNorm;
+							lightData.CosInnerAngle = 0.68f + (0.86f - 0.68f) * alignNorm;
+
+							// The engine already hands us a strongly blue night colour, so a tint multiply
+							// can never bring the rusty Masser back: build a luminance-normalised moon
+							// colour and only keep 15% of the original to retain some natural variation.
+							const float baseLuma = std::max(
+								0.2126f * lightData.Color.x + 0.7152f * lightData.Color.y + 0.0722f * lightData.Color.z, 0.32f);
+							// Physically derived disc albedo x solar spectrum x 40 deg atmosphere, then
+							// mesopic (Purkinje) night vision; normalised to luma 1.
+							const float3 masserColor(1.30f, 0.92f, 0.88f);
+							const float3 secundaColor(0.959f, 1.013f, 0.991f);
+							const float3 pureLunar = float3(
+								(masserColor.x * masserContrib + secundaColor.x * secundaContrib) / totalLunar,
+								(masserColor.y * masserContrib + secundaColor.y * secundaContrib) / totalLunar,
+								(masserColor.z * masserContrib + secundaColor.z * secundaContrib) / totalLunar);
+
+							lightData.Color = half3(
+								std::clamp((pureLunar.x * baseLuma) * 0.85f + static_cast<float>(lightData.Color.x) * 0.15f, 0.0f, 1.0f),
+								std::clamp((pureLunar.y * baseLuma) * 0.85f + static_cast<float>(lightData.Color.y) * 0.15f, 0.0f, 1.0f),
+								std::clamp((pureLunar.z * baseLuma) * 0.85f + static_cast<float>(lightData.Color.z) * 0.15f, 0.0f, 1.0f));
+							tint = float3(1.0f, 1.0f, 1.0f);  // already applied above
+
+							powerMult = 0.65f + 1.85f * std::min(totalLunar, 1.5f);
+							windowRadius = std::clamp(std::max(runtimeData.radius * 3.0f, 800.0f), 800.0f, 1200.0f);
+						} else {
+							// Shaded side (day: sky light) or unlit side (night: stars only).
+							if (!isDay) {
+								++shadowWindowCount;
+							}
+							const float3 inward = float3(-outward.x * 0.35f, -outward.y * 0.35f, -0.94f);
+							lightData.Direction = Util::Math::Normalize(inward);
+							lightData.CosOuterAngle = 0.15f;
+							lightData.CosInnerAngle = 0.65f;
+							powerMult = isDay ? 0.50f : 0.18f;
+							windowRadius = isDay ? 420.0f : 380.0f;
+							if (isDay) {
+								tint = float3(0.76f, 0.90f, 1.22f);
+							} else {
+								// Stars only: luminance-normalised cool colour, again keeping 30% of the input.
+								const float baseLuma = std::max(
+									0.2126f * lightData.Color.x + 0.7152f * lightData.Color.y + 0.0722f * lightData.Color.z, 0.25f);
+								const float3 starColor(0.92f, 0.98f, 1.08f);
+								lightData.Color = half3(
+									std::clamp((starColor.x * baseLuma) * 0.70f + static_cast<float>(lightData.Color.x) * 0.30f, 0.0f, 1.0f),
+									std::clamp((starColor.y * baseLuma) * 0.70f + static_cast<float>(lightData.Color.y) * 0.30f, 0.0f, 1.0f),
+									std::clamp((starColor.z * baseLuma) * 0.70f + static_cast<float>(lightData.Color.z) * 0.30f, 0.0f, 1.0f));
+								tint = float3(1.0f, 1.0f, 1.0f);
+							}
+						}
+
+						lightData.Type = LightType::Spot;
+						lightData.Radius = windowRadius;
+						lightData.InvRadius = 1.0f / windowRadius;
+						lightData.FadeZone = 4.0f * lightData.InvRadius;
+						lightData.Fade *= powerMult;
+						lightData.Color = half3(
+							std::clamp(static_cast<float>(lightData.Color.x) * tint.x, 0.0f, 1.0f),
+							std::clamp(static_cast<float>(lightData.Color.y) * tint.y, 0.0f, 1.0f),
+							std::clamp(static_cast<float>(lightData.Color.z) * tint.z, 0.0f, 1.0f));
+					} else {
+						if (firstLargeInputColor.x < 0.0f && std::strcmp(profile.name, "large-interior") == 0) {
+							firstLargeInputColor = float3(lightData.Color.x, lightData.Color.y, lightData.Color.z);
+						}
+						// Physical power scaling: bigger native radius = bigger bulb/flame = more light.
+						const float radiusPowerScale = std::clamp(
+							std::pow(std::max(static_cast<float>(runtimeData.radius), 64.0f) / 256.0f, 1.5f), 0.5f, 3.0f);
+						lightData.Fade *= radiusPowerScale;
+
+						// At night the big interior fill would wash the moon light out and paint the basin
+						// blue, so dim it and pull its colour towards neutral.
+						if (!isDay && std::strcmp(profile.name, "large-interior") == 0) {
+							lightData.Fade *= 0.25f;
+							const float luma = std::max(
+								0.2126f * lightData.Color.x + 0.7152f * lightData.Color.y + 0.0722f * lightData.Color.z, 0.42f);
+							lightData.Color = half3(
+								std::clamp(static_cast<float>(lightData.Color.x) * 0.40f + luma * 0.60f, 0.0f, 1.0f),
+								std::clamp(static_cast<float>(lightData.Color.y) * 0.40f + luma * 0.60f, 0.0f, 1.0f),
+								std::clamp(static_cast<float>(lightData.Color.z) * 0.40f + luma * 0.60f, 0.0f, 1.0f));
+						}
+					}
+				}
 			}
 
 			if (flags & LightLimitFix::LightFlags::Linear)
@@ -528,26 +1059,6 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 				lightData.Flags |= LightFlags::Active;
 		}
 
-		// --- diagnostics: classify the light and, on demand, remember everything about it ------
-		LightVerdict verdict;
-		if (ligh) {
-			const char* editorID = LightUtil::GetEditorID(ligh);
-			const char* model = ligh->GetModel();
-
-			LightClassifyInput input;
-			input.editorID = editorID ? editorID : "";
-			input.model = model ? model : "";
-			input.lightFlags = ligh->data.flags.underlying();
-			input.radius = static_cast<std::int32_t>(ligh->data.radius);
-			input.fade = ligh->fade;
-			input.rgb[0] = ligh->data.color.red;
-			input.rgb[1] = ligh->data.color.green;
-			input.rgb[2] = ligh->data.color.blue;
-			input.dynamicForm = ligh->IsDynamicForm();
-			input.hasEnableParent = refr && refr->extraList.GetByType<RE::ExtraEnableStateParent>() != nullptr;
-
-			verdict = ClassifyLight(input);
-		}
 
 		if (!verdict.keep) {
 			++stats.wouldFilter;
@@ -600,13 +1111,123 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 
 		if (numLights >= Constants::LIGHTS_MAX) {
 			logger::error("SceneGraph::UpdateLights - Number of lights {} exceeds the maximum of {}", numLights, Constants::LIGHTS_MAX);
-			stats.truncated = static_cast<std::uint32_t>(m_Lights.size()) - numLights;
 			break;
 		}
 	}
 
-	stats.written = numLights;
+	{
+		static int lastSolarWindowCount = -1;
+		static int lastMasserOnly = -1;
+		static int lastSecundaOnly = -1;
+		static int lastBothMoons = -1;
+		static int lastShadow = -1;
+		const bool countChanged = lastSolarWindowCount != solarWindowCount || lastMasserOnly != masserOnlyCount ||
+			lastSecundaOnly != secundaOnlyCount || lastBothMoons != bothMoonCount || lastShadow != shadowWindowCount;
+		if (countChanged) {
+			lastSolarWindowCount = solarWindowCount;
+			lastMasserOnly = masserOnlyCount;
+			lastSecundaOnly = secundaOnlyCount;
+			lastBothMoons = bothMoonCount;
+			lastShadow = shadowWindowCount;
+			if (isDay) {
+				logger::info("[SolarWindows] hour={:.2f} solar-side windows: {}", sunHour, solarWindowCount);
+			} else {
+				logger::info(
+					"[SolarWindows] hour={:.2f} night phases masser={:.2f} secunda={:.2f} "
+					"masserDirInterior=({:.3f},{:.3f},{:.3f}) secundaDirInterior=({:.3f},{:.3f},{:.3f}) "
+					"masserOnly={} secundaOnly={} both={} shadow={} "
+					"vanillaPortalRGB=({:.3f},{:.3f},{:.3f}) vanillaLargeRGB=({:.3f},{:.3f},{:.3f})",
+					sunHour, masserPhaseFactor, secundaPhaseFactor,
+					masserDirInterior.x, masserDirInterior.y, masserDirInterior.z,
+					secundaDirInterior.x, secundaDirInterior.y, secundaDirInterior.z,
+					masserOnlyCount, secundaOnlyCount, bothMoonCount, shadowWindowCount,
+					firstPortalInputColor.x, firstPortalInputColor.y, firstPortalInputColor.z,
+					firstLargeInputColor.x, firstLargeInputColor.y, firstLargeInputColor.z);
+			}
+		}
+	}
+
+	stats.truncated = 0;
 	stats.trackedLights = static_cast<std::uint32_t>(m_Lights.size());
+
+	// Synthetic candle clusters: skip any cluster that a real light already covers (Lux or vanilla
+	// lamps), then pack the rest as warm point lights with the ISL falloff.
+	std::uint32_t candlesEmitted = 0;
+	// Only real lights take part in the duplicate check: comparing candles against candles would make
+	// dense clusters (a candelabra with flames at several heights) cancel each other out.
+	const std::uint32_t realLightCount = numLights;
+	for (const auto& cluster : m_SyntheticCandleLights) {
+		if (numLights >= Constants::LIGHTS_MAX) {
+			break;
+		}
+		bool covered = false;
+		for (std::uint32_t i = 0; i < realLightCount; ++i) {
+			// Window / large-interior fills are not candles: a candle cluster next to one must survive,
+			// otherwise the altar candles were dropped just because a window fill happened to be near.
+			if (m_LightFillFlags[i] != 0) {
+				continue;
+			}
+			const auto& position = m_LightData[i].Position;
+			const float dx = position.x - cluster.x;
+			const float dy = position.y - cluster.y;
+			const float dz = position.z - cluster.z;
+			if (dx * dx + dy * dy + dz * dz < 95.0f * 95.0f) {
+				covered = true;
+				break;
+			}
+		}
+		if (covered) {
+			continue;
+		}
+
+		auto& lightData = m_LightData[numLights];
+
+		// Smooth, individual flicker per cluster: two non-harmonic sines plus a tiny positional sway so
+		// the cast shadows breathe. NRD ReBLUR friendly because everything is continuous and slow.
+		static const auto s_flickerStart = std::chrono::steady_clock::now();
+		const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - s_flickerStart).count();
+		const float phase = cluster.x * 0.137f + cluster.y * 0.293f + cluster.z * 0.071f;
+		const float wave = 0.65f * std::sin(t * 5.2f + phase) + 0.35f * std::sin(t * 11.7f + phase * 1.7f);
+		const float flickerMult = 1.0f + 0.09f * wave;
+
+		lightData.Position = float3(
+			cluster.x + 0.35f * std::sin(t * 4.3f + phase),
+			cluster.y + 0.35f * std::cos(t * 5.1f + phase * 1.3f),
+			cluster.z + 0.25f * std::sin(t * 7.4f + phase * 0.8f));
+
+		const float emitterMeters = std::clamp(0.03f + 0.5f * (cluster.spreadUnits / 70.0f), 0.03f, 0.14f);
+		lightData.SizeBias = ISLCommon::ScaledUnitsSq * emitterMeters * emitterMeters * 0.5f;
+
+		const float clusterBoost = std::min(std::sqrt(static_cast<float>(cluster.candleCount)), 1.8f);
+		lightData.Fade = 0.36f * clusterBoost * flickerMult;
+
+		// Dimmer moments read a touch warmer, brighter moments a touch paler (~2300 K).
+		lightData.Color = half3(1.0f, 0.64f + 0.03f * wave, 0.28f + 0.02f * wave);
+
+		lightData.Radius = 175.0f;
+		lightData.InvRadius = 1.0f / 175.0f;
+		lightData.FadeZone = 4.0f / 175.0f;
+		lightData.Type = LightType::Point;
+		lightData.Flags = LightFlags::Active | LightFlags::ISL;
+		lightData.Direction = float3(0.0f, 0.0f, 0.0f);
+		lightData.CosOuterAngle = -1.0f;
+		lightData.CosInnerAngle = -1.0f;
+		++numLights;
+		++candlesEmitted;
+	}
+
+	m_NumWrittenLights = numLights;
+	stats.written = numLights;
+	{
+		static std::uint32_t lastEmitted = 0xFFFFFFFFu;
+		static std::uint32_t lastTotal = 0xFFFFFFFFu;
+		if (lastEmitted != candlesEmitted || lastTotal != numLights) {
+			lastEmitted = candlesEmitted;
+			lastTotal = numLights;
+			logger::info("[CandleLights] emitted={} / totalLights={} (clusters={})",
+				candlesEmitted, numLights, m_SyntheticCandleLights.size());
+		}
+	}
 
 	commandList->writeBuffer(GetLightBuffer(), m_LightData.data(), numLights * sizeof(LightData));
 

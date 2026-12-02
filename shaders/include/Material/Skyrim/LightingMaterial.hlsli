@@ -380,7 +380,38 @@ void LightingMaterial(inout Surface surface, in float2 texCoord0, in float4 vert
             albedo = float3(1.01171875f, 0.99609375f, 1.01171875f) * (albedo * albedo + tintColor);
         }
 
-        surface.Albedo = VanillaDiffuseColor(albedo) * workingVertexColor;
+        // Debug views (Features.DebugView.AlbedoMode): 1 = albedo without vertex colour,
+        // 2 = vertex colour only, 4 = raw texel, 5 = texel linearised without AP1, 0 = shipping path.
+        if (FEATURES_DBG_ALBEDO_MODE == 1) {
+            surface.Albedo = VanillaDiffuseColor(albedo);
+        } else if (FEATURES_DBG_ALBEDO_MODE == 2) {
+            surface.Albedo = workingVertexColor;
+        } else if (FEATURES_DBG_ALBEDO_MODE == 4) {
+            surface.Albedo = albedo;
+        } else if (FEATURES_DBG_ALBEDO_MODE == 5) {
+            surface.Albedo = saturate(TransferFunctions::SRGBToLinear(albedo));
+        } else {
+            surface.Albedo = VanillaDiffuseColor(albedo) * workingVertexColor;
+        }
+
+        // Foliage: two-sided cut-out cards (leaves, vines, hanging plants). Mark them so direct
+        // lighting can add the light that comes through the leaf from behind instead of leaving the
+        // back of a card black. Soft/back-lit shaders get a little more transmission.
+        {
+            const bool twoSided = (props.ShaderFlags & ShaderFlags::kTwoSided) != 0;
+            const bool foliageShader = (props.ShaderFlags &
+                (ShaderFlags::kTreeAnim | ShaderFlags::kSoftLighting | ShaderFlags::kBackLighting)) != 0;
+            float translucency = 0.0f;
+            if (twoSided && (props.AlphaFlags & AlphaFlags::Test))
+                translucency = 0.35f;
+            if (foliageShader)
+                translucency = max(translucency, 0.35f);
+            if (props.ShaderFlags & ShaderFlags::kSoftLighting)
+                translucency += 0.06f;
+            if (props.ShaderFlags & ShaderFlags::kBackLighting)
+                translucency += 0.04f;
+            surface.FoliageTranslucency = saturate(translucency);
+        }
 
         [branch]
         if (material.Feature == Feature::kMultilayerParallax)
@@ -668,16 +699,20 @@ void LightingMaterial(inout Surface surface, in float2 texCoord0, in float4 vert
         {
 
         }
-        else
+        else if ((props.ShaderFlags & ShaderFlags::kSnow) != 0)
         {
+            // Only snow/ash materials own a projected colour layer. Everything else (stone, wood,
+            // clutter) also carries the kProjectedUV flag in vanilla and in mods, and the flat
+            // projectedUVColor used to replace the whole diffuse texture - that is what painted
+            // interiors with a solid mint-green colour. Keep the texture and blend smoothly instead.
             float3 projBaseColor = isTruePBR ? LinearSRGBToWorking(projectedUVParams2.xyz) : SRGBColorToLinear(projectedUVParams2.xyz);
-            
+
             if ((props.ShaderFlags & ShaderFlags::kLODObjects) || (props.ShaderFlags & ShaderFlags::kHDLODObjects))
             {
                 projBaseColor = pow(projBaseColor, Features.LODBlending.LODObjectSnowGamma) * Features.LODBlending.LODObjectSnowBrightness;
             }
-            
-            surface.Albedo = lerp(surface.Albedo, projBaseColor, projWeight > 0 ? 1.0f : 0.0f);
+
+            surface.Albedo = lerp(surface.Albedo, projBaseColor, saturate(projWeight));
         }
     }
     
@@ -741,6 +776,20 @@ void LightingMaterial(inout Surface surface, in float2 texCoord0, in float4 vert
             isSkinned,
             surface.Primary);
         Wetness::ApplyWetness(surface, wetnessParams);
+    }
+
+    // ---- Foliage specular guard ----
+    // Leaf cards are thin, can be back-lit and are sampled at 1 spp: without a roughness floor a
+    // candle or a window behind them lands in a near-mirror lobe and produces a single-pixel white
+    // spark. The denoiser cannot resolve those (they break the demodulation and the history), so the
+    // rim boils instead of shading. Clamping the lobe keeps the diffuse + translucency term intact —
+    // the leaf stays lit — while removing the specular glints. F0 is capped because foliage is
+    // dielectric: a leaf must not behave like a polished surface.
+    [branch]
+    if (surface.FoliageTranslucency > 0.0f)
+    {
+        surface.Roughness = max(surface.Roughness, 0.55f);
+        surface.F0 = min(surface.F0, 0.03f);
     }
 }
 

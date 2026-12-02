@@ -30,6 +30,20 @@
 
 #include "raytracing/include/Transparency.hlsli"
 
+// Indirect-light firefly clamp. A single very bright path (a specular bounce that lands on a window
+// or a flame while the rest of the room is dark) is several times brighter than the mean and survives
+// the denoiser as a sparkling white pixel. Clamping the *indirect* radiance keeps the hue and only
+// bounds the peak; direct light and emissive surfaces are untouched.
+static const float kIndirectFireflyPeak = 15.0f;
+
+void ClampIndirectFireflies(inout float3 a_radiance)
+{
+    const float peak = max(a_radiance.r, max(a_radiance.g, a_radiance.b));
+    if (peak > kIndirectFireflyPeak) {
+        a_radiance *= kIndirectFireflyPeak / peak;
+    }
+}
+
 #include "Raytracing/Include/SHARC/Sharc.hlsli"
 #include "Raytracing/Include/SHARC/SHaRCHelper.hlsli"
 
@@ -43,6 +57,15 @@
 #endif
 
 #include "include/NRD.hlsli"
+
+#if defined(NRD)
+float4 PackNRDRadiance(float3 radiance, float hitDist, bool sanitize)
+{
+    if (Raytracing.UseReblur != 0)
+        return REBLUR_FrontEnd_PackRadianceAndNormHitDist(radiance, hitDist, sanitize);
+    return RELAX_FrontEnd_PackRadianceAndHitDist(radiance, hitDist, sanitize);
+}
+#endif
 
 float3 GetUnderwaterAbsorption()
 {
@@ -179,13 +202,8 @@ void Main()
 #       if defined(NRD) 
         ViewDepth[idx] = ScreenToViewDepth(1.0f, Camera.CameraData);
         
-#           if defined(NRD_REBLUR)
-        DiffuseRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(0.0f, 0.0f, false);
-        SpecularRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(0.0f, 0.0f, false);          
-#           else
-        DiffuseRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(0.0f, 0.0f, false);
-        SpecularRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(0.0f, 0.0f, false);
-#           endif
+        DiffuseRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
+        SpecularRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
 #       else
         SpecularAlbedo[idx] = float3(0.5f, 0.5f, 0.5f);        
         SpecularHitDistance[idx] = 0;
@@ -201,13 +219,8 @@ void Main()
         DiffuseAlbedo[idx] = float3(0.0f, 0.0f, 0.0f); 
         
 #       if defined(NRD)
-#           if defined(NRD_REBLUR)
-        DiffuseRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(0.0f, 0.0f, false);
-        SpecularRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(0.0f, 0.0f, false);          
-#           else
-        DiffuseRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(0.0f, 0.0f, false);
-        SpecularRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(0.0f, 0.0f, false);
-#           endif
+        DiffuseRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
+        SpecularRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
 #       else
         SpecularAlbedo[idx] = float3(0.5f, 0.5f, 0.5f);
         SpecularHitDistance[idx] = 0;                
@@ -335,7 +348,10 @@ void Main()
     const bool useCoat = sourceSurface.CoatStrength > 0;
   
 #   if defined(NRD) | defined(DLSS_RR)    
-    const float3 coatTint = lerp(float3(1, 1, 1), sourceSurface.CoatColor, sourceSurface.CoatStrength);
+    float3 coatTint = lerp(float3(1, 1, 1), sourceSurface.CoatColor, sourceSurface.CoatStrength);
+    if (FEATURES_DBG_ALBEDO_MODE == 3) {
+        coatTint = float3(1, 1, 1);  // debug: write the raw base albedo without the coat tint
+    }
     DiffuseAlbedo[idx] = sourceSurface.DiffuseAlbedo * coatTint;
 #   endif   
     
@@ -636,13 +652,8 @@ void Main()
             // VBuffer indicated a miss — output stable radiance only
 #if defined(NRD)
             Output[idx] = float4(spCtx.GetAllRadiance(idx, true), 1.0f);
-#   if defined(NRD_REBLUR)
-            DiffuseRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(0.0f, 0.0f, false);
-            SpecularRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(0.0f, 0.0f, false);
-#   else
-            DiffuseRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(0.0f, 0.0f, false);
-            SpecularRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(0.0f, 0.0f, false);
-#   endif
+            DiffuseRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
+            SpecularRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
             DiffuseFactor[idx] = float3(1.0f, 1.0f, 1.0f);
             SpecularFactor[idx] = float3(1.0f, 1.0f, 1.0f);
 #else
@@ -664,13 +675,8 @@ void Main()
         {
 #if defined(NRD)
             Output[idx] = float4(spCtx.GetAllRadiance(idx, true), 1.0f);
-#   if defined(NRD_REBLUR)
-            DiffuseRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(0.0f, 0.0f, false);
-            SpecularRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(0.0f, 0.0f, false);
-#   else
-            DiffuseRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(0.0f, 0.0f, false);
-            SpecularRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(0.0f, 0.0f, false);
-#   endif
+            DiffuseRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
+            SpecularRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
             DiffuseFactor[idx] = float3(1.0f, 1.0f, 1.0f);
             SpecularFactor[idx] = float3(1.0f, 1.0f, 1.0f);
 #else
@@ -897,10 +903,13 @@ void Main()
     SharcHitData sharcHitData;
 #endif    
     
+    const uint maxSamples = max(1u, Raytracing.MaxSamples);
+    const uint maxBounces = max(1u, Raytracing.MaxBounces);
+
     [loop]
-    for (uint i = 0; i < MAX_SAMPLES; i++)
+    for (uint i = 0; i < maxSamples; i++)
     {
-        const uint sampleIndex = Camera.FrameIndex * MAX_SAMPLES + i;
+        const uint sampleIndex = Camera.FrameIndex * maxSamples + i;
         randomSeed = InitRandomSeed(idx, size, sampleIndex);
 
 #if defined(SHARC) && SHARC_UPDATE
@@ -973,7 +982,7 @@ void Main()
 #endif
 
         [loop]
-        for (uint j = 0; j < MAX_BOUNCES; j++)
+        for (uint j = 0; j < maxBounces; j++)
         {
             BSDFSample bsdfSample;
             bool isPrimaryReplacement = false;
@@ -1063,36 +1072,38 @@ void Main()
 #if defined(SHARC) && SHARC_UPDATE
             SharcSetThroughput(sharcState, throughput);
 #else
-
-#   if RUSSIAN_ROULETTE != 0          
-#       if defined(RAW_RADIANCE)
-        // Apply russian roulette based on the original throughput
-        const float3 throughputColor = throughput * throughputDelta;
-#       else
-        const float3 throughputColor = throughput;
-#       endif            
+            if (Raytracing.RussianRoulette != 0)
+            {
+#   if defined(RAW_RADIANCE)
+                // Apply russian roulette based on the original throughput
+                const float3 throughputColor = throughput * throughputDelta;
+#   else
+                const float3 throughputColor = throughput;
 #   endif
-            
-#   if RUSSIAN_ROULETTE == 1
-            const float rrVal = 1.0f - min(1.0f, Color::RGBToLuminance(throughputColor));              
-            const float rrProb = min(rrVal, 0.95f);
+                if (Raytracing.RussianRoulette == 1)
+                {
+                    const float rrVal = 1.0f - min(1.0f, Color::RGBToLuminance(throughputColor));
+                    const float rrProb = min(rrVal, 0.95f);
 
-            if (Random(randomSeed) < rrProb)
-                break;
+                    if (Random(randomSeed) < rrProb)
+                        break;
 
-            throughput /= (1.0f - rrProb); 
-#   elif RUSSIAN_ROULETTE == 2
-            const float rrVal = sqrt(Color::RGBToLuminance(throughputColor));            
-            float rrProb = saturate(0.85 - rrVal);
-            rrProb *= rrProb;
+                    throughput /= (1.0f - rrProb);
+                }
+                else if (Raytracing.RussianRoulette == 2)
+                {
+                    const float rrVal = sqrt(Color::RGBToLuminance(throughputColor));
+                    float rrProb = saturate(0.85 - rrVal);
+                    rrProb *= rrProb;
 
-            rrProb = saturate(rrProb + max(0, ((float)j / (float)MAX_BOUNCES - 0.4f)));
+                    rrProb = saturate(rrProb + max(0, ((float)j / (float)maxBounces - 0.4f)));
 
-            if (Random(randomSeed) < rrProb)
-                break;
+                    if (Random(randomSeed) < rrProb)
+                        break;
 
-            throughput /= (1.0f - rrProb);
-#   endif
+                    throughput /= (1.0f - rrProb);
+                }
+            }
 #endif
             
 #if defined(SHARC)
@@ -1336,7 +1347,7 @@ void Main()
 
             faceNormalOriented = dot(brdfContext.ViewDirection, surface.FaceNormal) >= 0.0f ? surface.FaceNormal : -surface.FaceNormal;
 #if LIGHTING_MODE != LIGHTING_MODE_DIFFUSE
-            if (j + 1 < MAX_BOUNCES)
+            if (j + 1 < maxBounces)
             {
                 float4 scatterSamples;
                 float2 scatterExtraSamples;
@@ -1432,11 +1443,9 @@ void Main()
 #endif        
 
 #if defined(NRD)
-#   if defined(NRD_REBLUR)
-        float normHitDist = REBLUR_FrontEnd_GetNormHitDist(accumulatedHitDist, depthVS, Raytracing.HitDistSettings.xyz, isSpecularSample ? sourceSurface.Roughness : 1.0);
-#   else
-        float normHitDist = NRD_FrontEnd_TrimHitDistance(accumulatedHitDist, 0.05f);
-#   endif
+        float normHitDist = (Raytracing.UseReblur != 0)
+            ? REBLUR_FrontEnd_GetNormHitDist(accumulatedHitDist, depthVS, Raytracing.HitDistSettings.xyz, isSpecularSample ? sourceSurface.Roughness : 1.0)
+            : NRD_FrontEnd_TrimHitDistance(accumulatedHitDist, 0.05f);
         
         if (isSpecularSample) {
             NRD_FrontEnd_SpecHitDistAveraging_Add(specHitDist, normHitDist);        
@@ -1463,12 +1472,14 @@ void Main()
 #if defined(NRD)
     NRD_FrontEnd_SpecHitDistAveraging_End(specHitDist);
     diffHitDist *= diffPathNum > 0 ? 1.0f / float(diffPathNum) : 0.0f;
-    diffuseRadiance /= MAX_SAMPLES;
-    specularRadiance /= MAX_SAMPLES;
+    diffuseRadiance /= float(maxSamples);
+    specularRadiance /= float(maxSamples);
+    ClampIndirectFireflies(diffuseRadiance);
+    ClampIndirectFireflies(specularRadiance);
     diffHitDist = max(diffHitDist, 1e-6f);
     specHitDist = max(specHitDist, 1e-6f);
 #else
-    radiance /= MAX_SAMPLES;
+    radiance /= float(maxSamples);
 #endif        
 
 #if PATH_TRACER_MODE == PATH_TRACER_MODE_FILL_STABLE_PLANES
@@ -1481,14 +1492,12 @@ void Main()
     diffuseRadiance /= diffFactor;
     specularRadiance /= specFactor;    
     
+    ClampIndirectFireflies(diffuseRadiance);
+    ClampIndirectFireflies(specularRadiance);
+    
     Output[idx] = float4(baseRadiance, 1.0f);
-#       if defined(NRD_REBLUR)
-    DiffuseRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(diffuseRadiance, diffHitDist, true);
-    SpecularRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(specularRadiance, specHitDist, true);  
-#       else
-    DiffuseRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(diffuseRadiance, diffHitDist, true);
-    SpecularRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(specularRadiance, specHitDist, true);  
-#       endif  
+    DiffuseRadiance[idx] = PackNRDRadiance(diffuseRadiance, diffHitDist, true);
+    SpecularRadiance[idx] = PackNRDRadiance(specularRadiance, specHitDist, true);
     
     DiffuseFactor[idx] = diffFactor;
     SpecularFactor[idx] = specFactor;
@@ -1524,15 +1533,12 @@ void Main()
 
     diffuseRadiance /= diffFactor;
     specularRadiance /= specFactor;    
+    ClampIndirectFireflies(diffuseRadiance);
+    ClampIndirectFireflies(specularRadiance);
     
     Output[idx] = float4(primaryEmissive, 1.0f);
-#   if defined(NRD_REBLUR)
-    DiffuseRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(diffuseRadiance, diffHitDist, true);
-    SpecularRadiance[idx] = REBLUR_FrontEnd_PackRadianceAndNormHitDist(specularRadiance, specHitDist, true);  
-#   else
-    DiffuseRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(diffuseRadiance, diffHitDist, true);
-    SpecularRadiance[idx] = RELAX_FrontEnd_PackRadianceAndHitDist(specularRadiance, specHitDist, true);  
-#   endif  
+    DiffuseRadiance[idx] = PackNRDRadiance(diffuseRadiance, diffHitDist, true);
+    SpecularRadiance[idx] = PackNRDRadiance(specularRadiance, specHitDist, true);
     
     DiffuseFactor[idx] = diffFactor;
     SpecularFactor[idx] = specFactor;    
@@ -1543,6 +1549,8 @@ void Main()
     SpecularHitDistance[idx] = specHitDist;     
 #   endif    
 #endif
+
+
         
 #endif    
 

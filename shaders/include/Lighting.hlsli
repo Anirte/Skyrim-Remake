@@ -83,12 +83,19 @@ float3 EvalDiffuse(in float3 l, in Surface surface, in BRDFContext brdfContext)
 float3 EvalLight(in float3 l, in uint16_t type, in uint16_t feature, in Surface surface, in BRDFContext brdfContext, in StandardBSDF bsdf)
 {
 #if LIGHTEVAL_MODE == LIGHTEVAL_MODE_DIFFUSE
-    return EvalDiffuse(l, surface, brdfContext);
+    float3 result = EvalDiffuse(l, surface, brdfContext);
 #else
     float shadowTerminator = dot(surface.FaceNormal, l) > 0.0f ? ShadowTerminatorTerm(l, surface.Normal, surface.GeomNormal) : 1.0f;
     float4 bsdfEval = bsdf.Eval(brdfContext, feature, surface, l) * shadowTerminator * (type == Type::TruePBR ? 1.0f : PBRLightingScaleCompensation);
-    return bsdfEval.xyz;
+    float3 result = bsdfEval.xyz;
 #endif
+    // Thin-surface foliage translucency: light behind the leaf passes through it.
+    if (surface.FoliageTranslucency > 0.0f) {
+        const float back = saturate(dot(-surface.Normal, l));
+        if (back > 0.0f)
+            result += surface.DiffuseAlbedo * (back * surface.FoliageTranslucency * BRDF::Diffuse_Lambert());
+    }
+    return result;
 }
 
 void EvalLight(in float3 l, in uint16_t type, in uint16_t feature, in Surface surface, in BRDFContext brdfContext, in StandardBSDF bsdf, out float3 outDiffuse, out float3 outSpecular)
@@ -103,6 +110,12 @@ void EvalLight(in float3 l, in uint16_t type, in uint16_t feature, in Surface su
     outDiffuse *= scale;
     outSpecular *= scale;
 #endif
+    // Thin-surface foliage translucency (see above): adds the back-lit transmission to the diffuse lobe.
+    if (surface.FoliageTranslucency > 0.0f) {
+        const float back = saturate(dot(-surface.Normal, l));
+        if (back > 0.0f)
+            outDiffuse += surface.DiffuseAlbedo * (back * surface.FoliageTranslucency * BRDF::Diffuse_Lambert());
+    }
 }
 
 // Light 0 is always valid (sun, or the brighter moon at night). Light 1 is the second moon at night.
@@ -167,7 +180,8 @@ float GetPointAttenuation(Light light, float dist, inout float lightSourceAngle)
     if ((light.Flags & LightFlags::ISL) != 0)
     {
         float size = sqrt((light.SizeBias * 2.0f) * RCP_ISL_SCALED_UNITS_SQ);
-        lightSourceAngle = atan2(size, dist);
+        // Convert distance from Skyrim units to metres to match emitter size units.
+        lightSourceAngle = min(atan2(size, max(dist * GAME_UNIT_TO_M, 1e-3f)), 0.5f);
         
         float invSq = ISL_SCALED_UNITS_SQ * rcp(dist * dist + light.SizeBias);
         float t = saturate((light.Radius - dist) * light.FadeZone);
@@ -223,7 +237,9 @@ float GetLightAngle(Light light, float dist)
 float GetLightSampleWeight(Surface surface, Light light)
 {
     float3 l = (light.Position - surface.Position);
-    float dist = length(l) * GAME_UNIT_TO_M;
+    float dist = length(l);
+    if (dist <= 1e-4f)
+        return 0.0f;
     float3 lr = l / dist;
     float lightSourceAngle = 0.0f;
     float atten = GetAttenuation(light, lr, dist, lightSourceAngle);

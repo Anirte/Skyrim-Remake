@@ -18,7 +18,8 @@ void Main(inout Payload payload, in BuiltInTriangleIntersectionAttributes attrib
                 GeometryIndex(),
                 PrimitiveIndex(),
                 attribs.barycentrics,
-                payload.randomSeed))
+                payload.randomSeed,
+                WorldRayOrigin() + WorldRayDirection() * RayTCurrent()))
         IgnoreHit();
 }
 

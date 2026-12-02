@@ -1,4 +1,4 @@
-﻿#include "Mcp/McpBridge.h"
+#include "Mcp/McpBridge.h"
 
 #include "DeveloperSettings.h"
 #include "Scene.h"
@@ -6,6 +6,7 @@
 #include "Window/WindowActive.h"
 #include "Host/Bootstrap.h"
 #include "Host/D3D11On12.h"
+#include "Host/PerfMenu.h"
 
 #include "Types/RE/RE.h"
 
@@ -490,6 +491,41 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 			return;
 		}
 		scene->UpdateSettings(settings);
+		WriteResponse(a_commandPath, true, { std::format("{}={}", name, enabled ? 1 : 0) });
+		return;
+	}
+
+	if (a_name == "set") {
+		// Remote control of the in-game menu settings: "set <name> <value>".
+		if (a_args.size() < 2) {
+			WriteResponse(a_commandPath, false, { "reason=usage: set <name> <value>" });
+			return;
+		}
+		const double value = std::atof(a_args[1].c_str());
+		if (Host::PerfMenu::SetSettingByName(a_args[0], value)) {
+			WriteResponse(a_commandPath, true, { std::format("set={}", a_args[0]), std::format("value={}", a_args[1]) });
+		} else {
+			WriteResponse(a_commandPath, false, { "reason=unknown setting " + a_args[0] });
+		}
+		return;
+	}
+
+	if (a_name == "settings") {
+		WriteResponse(a_commandPath, true, Host::PerfMenu::DescribeSettings());
+		return;
+	}
+
+	if (a_name == "menu") {
+		const bool visible = a_args.empty() ? true : std::atoi(a_args.front().c_str()) != 0;
+		Host::PerfMenu::SetMenuVisible(visible);
+		WriteResponse(a_commandPath, true, { std::format("menuvisible={}", visible ? 1 : 0) });
+		return;
+	}
+
+	if (a_name == "overlay") {
+		const std::string name = a_args.empty() ? std::string("perf") : a_args[0];
+		const bool enabled = a_args.size() < 2 ? true : std::atoi(a_args[1].c_str()) != 0;
+		Host::PerfMenu::SetOverlayEnabled(name, enabled);
 		WriteResponse(a_commandPath, true, { std::format("{}={}", name, enabled ? 1 : 0) });
 		return;
 	}

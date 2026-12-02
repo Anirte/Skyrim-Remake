@@ -1,4 +1,4 @@
-﻿#include "Light/FakeLightRules.h"
+#include "Light/FakeLightRules.h"
 
 #include <array>
 #include <cctype>
@@ -36,17 +36,19 @@ namespace
 	// Vanilla ambient/bounce fills that the Lux rule engine drops in 90%+ of cases
 	// (lux_patcher.rs:731-744). Exact editor ID match, and only for lights that are not
 	// script-driven / dynamic (checked before this table is consulted).
-	constexpr std::array<std::string_view, 10> kVanillaFillEditorIDs{
+	constexpr std::array<std::string_view, 12> kVanillaFillEditorIDs{
 		"dwarvenomnilight",
 		"dwarvenomnilight_desat",
 		"defaultcandlelight01ns",
 		"defaultcandlelight01nsdesat",
 		"bleakfallscandlelight01ns",
+		"bleakfallscandlelight01nstesttest",
 		"bleakfallsdraugrtorch01ns",
 		"defaulttorch01ns",
 		"falmerbluelightsupersaturate01ns",
 		"defaultgreen01ns",
 		"fxlightwhitebasicshadow",
+		"testgrantcandlelight01ns",
 	};
 
 	bool IsFakeFillLuxID(const std::string& a_editorID)
@@ -112,39 +114,54 @@ LightVerdict ClassifyLight(const LightClassifyInput& a_input)
 		return verdict;
 	}
 
-	// 3. Script-driven / runtime-created sources are never filtered: mods and quests own them.
-	if (a_input.dynamicForm || a_input.isScripted ||
-		(flags & LightFlag::Dynamic) != 0 || a_input.hasEnableParent) {
+	// 3. Explicit fake fills are classified before the "owned by a script / quest" escape hatch
+	//    below: vanilla bounce fills such as WRInteriorLightBounce01 carry an enable parent (XESP),
+	//    and a fake bounce must never reach the path tracer just because something enables it.
+	{
+		const bool bounceFill = Contains(editorID, "bounce") ||
+		                        Contains(editorID, "blackreachsun");
+		if (bounceFill) {
+			verdict.category = LightCategory::BounceFill;
+			verdict.keep = false;
+			verdict.fadeScale = 0.0f;
+			verdict.rule = "bounce-fill";
+			return verdict;
+		}
+		if (IsFakeFillLuxID(editorID)) {
+			verdict.category = LightCategory::FakeAmbient;
+			verdict.keep = false;
+			verdict.fadeScale = 0.0f;
+			verdict.rule = "vanilla-fill";
+			return verdict;
+		}
+	}
+
+	// 4. Script-driven / runtime-created sources are never filtered: mods and quests own them.
+	// Note: LightFlag::Dynamic (0x1) in Skyrim means "affects dynamic objects/actors" and is set
+	// on ~97% of vanilla records, so it must not be used to bypass classification.
+	if (a_input.dynamicForm || a_input.isScripted || a_input.hasEnableParent) {
 		verdict.category = LightCategory::DynamicLight;
 		verdict.keep = true;
 		verdict.rule = a_input.dynamicForm ? "dynamic-form" :
-		                                      (a_input.hasEnableParent ? "xesp" : "dynamic-flag");
+		                                      (a_input.hasEnableParent ? "xesp" : "scripted");
 		return verdict;
 	}
 
-	// 4. Known vanilla ambient/bounce fills (the same list Lux turns off).
-	if (IsFakeFillLuxID(editorID)) {
-		verdict.category = LightCategory::FakeAmbient;
-		verdict.keep = false;
-		verdict.fadeScale = 0.0f;
-		verdict.rule = "vanilla-fill";
-		return verdict;
-	}
-
-	// 5. Fake bounced light: path tracing gets this from GI and SHaRC instead.
-	if (Contains(editorID, "sunbounce") || Contains(editorID, "waterbounce") ||
-		Contains(editorID, "blackreachsun")) {
-		verdict.category = LightCategory::BounceFill;
-		verdict.keep = false;
-		verdict.fadeScale = 0.0f;
-		verdict.rule = "bounce-fill";
-		return verdict;
-	}
+	// 5. Zone / door-bleed fills: path tracing gets this from GI and SHaRC instead.
 	if (StartsWith(editorID, "doorbleed_") || StartsWith(editorID, "zone_")) {
 		verdict.category = LightCategory::BounceFill;
 		verdict.keep = false;
 		verdict.fadeScale = 0.0f;
 		verdict.rule = "zone-fill";
+		return verdict;
+	}
+
+	// 5b. Sunlight "NS" fills: the same fake bounce family.
+	if (Contains(editorID, "sunlight") && EndsWith(editorID, "ns")) {
+		verdict.category = LightCategory::BounceFill;
+		verdict.keep = false;
+		verdict.fadeScale = 0.0f;
+		verdict.rule = "bounce-fill";
 		return verdict;
 	}
 
@@ -181,6 +198,72 @@ LightVerdict ClassifyLight(const LightClassifyInput& a_input)
 	return verdict;
 }
 
+PhysicalLightProfile GetPhysicalLightProfile(const LightClassifyInput& a_input, const LightVerdict& a_verdict)
+{
+	const std::string editorID = ToLower(a_input.editorID ? a_input.editorID : "");
+
+	// Windows / portal beams: wide soft emitter that must reach the middle of a hall
+	if (a_verdict.category == LightCategory::PortalWindow ||
+		Contains(editorID, "window") || Contains(editorID, "sun_") || Contains(editorID, "beam")) {
+		return { "portal-window", 0.40f, 0.45f, 480.0f };
+	}
+
+	// Dwemer fixtures: steady, bright lamp-like emitters
+	if (Contains(editorID, "dwemer") || Contains(editorID, "dwarven") ||
+		Contains(editorID, "aetherium") || Contains(editorID, "centurion")) {
+		return { "dwemer", 1.0f, 0.22f, 640.0f };
+	}
+
+	// Candles and sconces: small flame, gentle local output
+	if (Contains(editorID, "candle") || Contains(editorID, "candelabra") ||
+		Contains(editorID, "chandelier") || Contains(editorID, "sconce")) {
+		return { "candle", 0.35f, 0.06f, 384.0f };
+	}
+
+	// Hearths, campfires, braziers, forges: warm sources with soft shadows
+	if (Contains(editorID, "fire") || Contains(editorID, "flame") ||
+		Contains(editorID, "brazier") || Contains(editorID, "hearth") ||
+		Contains(editorID, "forge") || Contains(editorID, "furnace") ||
+		Contains(editorID, "smelter") || Contains(editorID, "ember") ||
+		Contains(editorID, "bonfire") || Contains(editorID, "pyre") ||
+		Contains(editorID, "oven") || Contains(editorID, "lava")) {
+		return { "fire-hearth", 1.0f, 0.30f, 700.0f };
+	}
+
+	// Torches and lanterns: medium flame and reach
+	if (a_verdict.category == LightCategory::CarryLight ||
+		Contains(editorID, "torch") || Contains(editorID, "lantern") || Contains(editorID, "lamp")) {
+		return { "torch-lantern", 0.70f, 0.14f, 512.0f };
+	}
+
+	// Magic, spells, shrines, soul cairn
+	if (Contains(editorID, "magic") || Contains(editorID, "spell") ||
+		Contains(editorID, "soul") || Contains(editorID, "daedr") ||
+		Contains(editorID, "wordwall") || Contains(editorID, "shrine") ||
+		Contains(editorID, "dragon") || Contains(editorID, "atronach") ||
+		Contains(editorID, "enchant") || Contains(editorID, "portal") ||
+		Contains(editorID, "rift") || Contains(editorID, "apocrypha")) {
+		return { "magic", 0.65f, 0.18f, 448.0f };
+	}
+
+	// Bioluminescence, caves, mushrooms, crystals, small FX glows
+	if (Contains(editorID, "fungus") || Contains(editorID, "mushroom") ||
+		Contains(editorID, "shroom") || Contains(editorID, "falmer") ||
+		Contains(editorID, "chaurus") || Contains(editorID, "crystal") ||
+		Contains(editorID, "glow") || Contains(editorID, "blackreach")) {
+		return { "bio-cave", 0.45f, 0.12f, 384.0f };
+	}
+
+	// Large interior sources (ceiling lamps, shadow-casting fills): wide reach and full strength.
+	// Checked after candles/torches/hearths/windows so it only catches the remaining big emitters.
+	if (Contains(editorID, "shadow") || a_input.radius >= 450) {
+		return { "large-interior", 1.20f, 0.35f, 1024.0f };
+	}
+
+	// Fallback for generic/mod/test lights: conservative neutral scaling
+	return { "default", 0.55f, 0.18f, 448.0f };
+}
+
 namespace
 {
 	struct SelfTestCase
@@ -196,7 +279,7 @@ namespace
 		const char* expectedRule;
 	};
 
-	constexpr std::array<SelfTestCase, 23> kSelfTestCases{ {
+	constexpr std::array<SelfTestCase, 25> kSelfTestCases{ {
 		{ "Lux_RuinsEmberFireOmni", 0, 300, 1.0f, false, false, LightCategory::RealEmitter, true, "lux-source" },
 		{ "Lux_DwemerRuinsSunBounceNS", 0, 500, 1.0f, false, false, LightCategory::BounceFill, false, "lux-bounce" },
 		{ "Lux_DwemerRuinsFakeFlickerNS", 0, 250, 0.7f, false, false, LightCategory::FakeAmbient, false, "lux-fake" },
@@ -210,6 +293,8 @@ namespace
 		{ "BleakFallsCandlelight01NS", 0, 300, 1.0f, false, false, LightCategory::FakeAmbient, false, "vanilla-fill" },
 		{ "FXLightWhiteBasicShadow", 0, 400, 1.0f, false, false, LightCategory::FakeAmbient, false, "vanilla-fill" },
 		{ "SunBounceNS", 0, 400, 1.0f, false, false, LightCategory::BounceFill, false, "bounce-fill" },
+		{ "WRInteriorLightBounce01", 0, 512, 1.0f, false, false, LightCategory::BounceFill, false, "bounce-fill" },
+		{ "WRInteriorLightBounce01", 0, 512, 1.0f, false, true, LightCategory::BounceFill, false, "bounce-fill" },
 		{ "WaterBounceNS", 0, 400, 1.0f, false, false, LightCategory::BounceFill, false, "bounce-fill" },
 		{ "zone_MainHall", 0, 400, 1.0f, false, false, LightCategory::BounceFill, false, "zone-fill" },
 		{ "doorbleed_01", 0, 400, 1.0f, false, false, LightCategory::BounceFill, false, "zone-fill" },
@@ -217,8 +302,8 @@ namespace
 		{ "DefaultCandleLight01", LightFlag::Spotlight, 300, 1.0f, false, false, LightCategory::RealEmitter, true, "spot" },
 		{ "SomeCandleNS", 0, 500, 0.2f, false, false, LightCategory::FakeAmbient, true, "ns-suspect" },
 		{ "RiftenCandle", 0, 250, 1.0f, false, false, LightCategory::RealEmitter, true, "real" },
-		{ "DefaultTorch01NS", LightFlag::Dynamic, 300, 1.0f, false, false, LightCategory::DynamicLight, true, "dynamic-flag" },
-		{ "DefaultTorch01NS", 0, 300, 1.0f, false, true, LightCategory::DynamicLight, true, "xesp" },
+		{ "DefaultTorch01NS", LightFlag::Dynamic, 300, 1.0f, false, false, LightCategory::FakeAmbient, false, "vanilla-fill" },
+		{ "DefaultTorch01NS", 0, 300, 1.0f, false, true, LightCategory::FakeAmbient, false, "vanilla-fill" },
 		{ "MyMod_SpellLight", 0, 300, 1.0f, true, false, LightCategory::DynamicLight, true, "dynamic-form" },
 	} };
 }

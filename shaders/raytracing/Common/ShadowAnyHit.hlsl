@@ -23,6 +23,7 @@ void Main(inout ShadowPayload payload, in BuiltInTriangleIntersectionAttributes 
                 payload.randomSeed,
                 WorldRayDirection(),
                 RayTCurrent(),
+                WorldRayOrigin() + WorldRayDirection() * RayTCurrent(),
                 payload.transmission))
         IgnoreHit();
 }

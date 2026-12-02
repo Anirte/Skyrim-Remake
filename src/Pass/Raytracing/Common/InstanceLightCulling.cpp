@@ -158,7 +158,10 @@ namespace Pass
 
 		const PushConstants pc = {
 			numInstances,
-			std::min(static_cast<uint32_t>(sceneGraph->GetLights().size()), Constants::LIGHTS_MAX),
+			// Must be the number of LightData entries actually written (real lights + synthetic candles).
+			// GetLights().size() counts tracked BSLight records only, so the culling shader never put the
+			// synthetic candles into InstanceLightList and PathTracing could not see them at all.
+			std::min(sceneGraph->GetNumWrittenLights(), Constants::LIGHTS_MAX),
 			Constants::INSTANCE_LIGHT_LIST_MAX,
 			0
 		};

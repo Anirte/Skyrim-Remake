@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <cstdint>
 #include <string>
@@ -21,6 +21,8 @@ public:
 
 	// [Debug]
 	bool runRuleSelfTest = true;
+	bool perfMenu = true;  // in-game ray tracing menu (End toggles it)
+	bool perfMenuStartOpen = false;  // open the ray tracing menu at startup (useful for screenshots)
 
 	// [Mcp] file-based remote control used by the external test tooling
 	bool mcpEnabled = true;

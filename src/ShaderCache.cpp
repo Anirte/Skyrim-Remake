@@ -11,12 +11,35 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <unordered_set>
 
 namespace ShaderCache
 {
 	eastl::unordered_map<ShaderKey, winrt::com_ptr<IDxcBlob>, ShaderKeyHash> m_Shaders;
 	std::mutex m_ShadersMutex;
+
+	// Compiles of the same key are serialised: the disk-cache temp file name is derived from the key,
+	// so two threads compiling the same shader would fight over <key>.tmp. Different keys still run
+	// fully in parallel (the warmup compiles on several threads while the render thread may compile).
+	std::mutex m_InflightMutex;
+	std::condition_variable m_InflightCv;
+	std::unordered_set<std::uint64_t> m_Inflight;
+
+	struct InflightToken
+	{
+		explicit InflightToken(std::uint64_t a_key) : key(a_key) {}
+		~InflightToken()
+		{
+			{
+				std::lock_guard lock(m_InflightMutex);
+				m_Inflight.erase(key);
+			}
+			m_InflightCv.notify_all();
+		}
+		std::uint64_t key;
+	};
 
 	// Session diagnostics (see ShaderCache::Stats). Kept atomic because pipelines can be
 	// created from worker threads.
@@ -118,6 +141,11 @@ namespace ShaderCache
 			return nullptr;
 		}
 
+		if (header.bytecodeSize == 0) {
+			logger::warn("ShaderCache - Ignoring empty cached shader {} (previous compile failed)", cacheFilePath.filename().string());
+			return nullptr;
+		}
+
 		if (header.preprocessedHash != currentPreprocessedHash) {
 			logger::debug("ShaderCache - Disk cache hash mismatch for {}", cacheFilePath.string());
 			return nullptr;
@@ -161,6 +189,12 @@ namespace ShaderCache
 	static void SaveToDiskCache(const std::filesystem::path& cacheFilePath, uint64_t currentPreprocessedHash, uint64_t currentConfigHash, IDxcBlob* blob)
 	{
 		if (!blob) return;
+		// A failed compile can still return a non-null blob with zero bytes. Writing that to disk would
+		// poison the cache: every later launch would "hit" an empty shader and the pass stays black.
+		if (blob->GetBufferSize() == 0) {
+			logger::error("ShaderCache - Refusing to cache an empty shader blob for {}", cacheFilePath.filename().string());
+			return;
+		}
 
 		std::error_code ec;
 		std::filesystem::create_directories(cacheFilePath.parent_path(), ec);
@@ -244,6 +278,21 @@ namespace ShaderCache
 		uint64_t keyHash = ComputeDiskCacheKeyHash(shaderKey);
 		std::filesystem::path cacheFilePath = cacheDir / std::format(L"{}_{:016x}.bin", hlslPath.stem().wstring(), keyHash);
 		uint64_t configHash = ComputeConfigHash();
+
+		// Another thread already compiling this exact key: wait for it instead of duplicating the work.
+		{
+			std::unique_lock lock(m_InflightMutex);
+			if (!m_Inflight.insert(keyHash).second) {
+				m_InflightCv.wait(lock, [&] { return m_Inflight.find(keyHash) == m_Inflight.end(); });
+				std::lock_guard memLock(m_ShadersMutex);
+				if (auto it = m_Shaders.find(shaderKey); it != m_Shaders.end()) {
+					++g_MemoryHits;
+					return it->second;
+				}
+				return nullptr;
+			}
+		}
+		InflightToken inflightToken(keyHash);
 
 		// Preprocess shader with DXC -P to obtain preprocessed text and compute hash.
 		// defines is passed by copy intentionally: PreprocessShader mutates its copy,

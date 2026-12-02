@@ -8,6 +8,8 @@
 
 #define LLSETTINGS Features.LinearLighting
 #define LLON LLSETTINGS.enableLinearLighting
+// Debug tab switches (see DebugViewSettings in interop/SharedData.hlsli); 0 is the shipping path.
+#define FEATURES_DBG_ALBEDO_MODE (Features.DebugView.AlbedoMode)
 
 #if defined (SKYRIM)
 // Attempt to match vanilla materials that are darker than PBR

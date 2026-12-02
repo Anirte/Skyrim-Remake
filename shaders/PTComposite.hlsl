@@ -51,5 +51,18 @@ void Main(uint2 idx : SV_DispatchThreadID)
 #endif
  
     const float4 direct = Output[idx];    
+
+#if defined(PT_DEBUG_VIEW)
+    // Diagnostic views for A/B tests: albedo / direct light / indirect light, written untonemapped.
+#   if PT_DEBUG_VIEW == 1
+    Output[idx] = float4(DiffuseAlbedo[idx], 1.0f);
+#   elif PT_DEBUG_VIEW == 2
+    Output[idx] = float4(max(direct.rgb, 0.0f), 1.0f);
+#   elif PT_DEBUG_VIEW == 3
+    Output[idx] = float4(max(diffuseRadiance.rgb, 0.0f) + max(specularRadiance.rgb, 0.0f), 1.0f);
+#   endif
+    return;
+#endif
+
     Output[idx] = float4(LLTrueLinearToGamma(direct.rgb + diffuseRadiance.rgb + specularRadiance.rgb), direct.a);
 }

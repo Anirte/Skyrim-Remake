@@ -16,6 +16,11 @@ namespace
 			defines.emplace_back(L"NRD_RELAX", L"1");
 		}
 
+		if (settings.DebugSettings.PTDebugView > 0) {
+			const std::wstring view = std::to_wstring(std::clamp(settings.DebugSettings.PTDebugView, 1, 3));
+			defines.emplace_back(L"PT_DEBUG_VIEW", view.c_str());
+		}
+
 		return defines;
 	}
 }

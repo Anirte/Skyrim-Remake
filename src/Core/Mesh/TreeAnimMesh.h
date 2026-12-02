@@ -15,6 +15,9 @@ class TreeAnimMesh : public Mesh
 
 	TreeAnimState m_TreeAnim;
 
+	// Forces one VertexAnimation dispatch after creation so prev positions settle against the live buffer.
+	bool m_PrevSyncPending = true;
+
 public:
 	TreeAnimMesh(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* commandList);
 

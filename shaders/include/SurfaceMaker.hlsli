@@ -45,6 +45,7 @@ struct SurfaceMaker
         surface.DiffTrans = 0.0f;
         surface.SpecTrans = 0.0f;
         surface.IsThinSurface = false;
+        surface.FoliageTranslucency = 0.0f;
 
         Transform meshTransform;
         Mesh mesh = GetMeshAndTransform(payload, instance, meshTransform);
@@ -212,6 +213,27 @@ struct SurfaceMaker
         surface.Normal = normalWS;
         surface.Tangent = tangentWS;
         surface.Bitangent = bitangentWS;
+
+        // Two-sided foliage: a ray can enter through the back of a leaf. Without flipping the normal
+        // every light behind it has dot(N, L) <= 0 and the leaf renders as black cardboard.
+        const bool twoSidedShading = (props.ShaderFlags &
+            (ShaderFlags::kTwoSided | ShaderFlags::kTreeAnim | ShaderFlags::kSoftLighting | ShaderFlags::kBackLighting)) != 0;
+        if (twoSidedShading && dot(surface.Normal, rayDir) > 0.0f) {
+            surface.FlipNormal();
+            surface.Tangent = -surface.Tangent;
+            surface.Bitangent = -surface.Bitangent;
+            surface.GeomTangent = -surface.GeomTangent;
+
+            // The material makers below rebuild surface.Normal from their own normalWS/tangentWS/
+            // bitangentWS arguments through NormalMap(). Leaving those un-flipped silently undid the
+            // flip above: FaceNormal pointed at the ray while Normal still pointed away, so NdotV went
+            // negative and the leaf lit its back side with a full specular lobe (white glints that the
+            // denoiser turns into a boiling fringe). Negate all three so the whole frame flips together;
+            // a fully negated basis keeps handedness, so the normal map is mirrored consistently.
+            normalWS = -normalWS;
+            tangentWS = -tangentWS;
+            bitangentWS = -bitangentWS;
+        }
         
         surface.Albedo = float3(1.0f, 1.0f, 1.0f);
         surface.Emissive = float3(0.0f, 0.0f, 0.0f);
@@ -288,6 +310,7 @@ struct SurfaceMaker
         surface.DiffTrans = 0.0f;
         surface.SpecTrans = 0.0f;
         surface.IsThinSurface = false;
+        surface.FoliageTranslucency = 0.0f;
 
         LightingMaterialData material = Materials[0].Load<LightingMaterialData>(mesh.GetMaterialOffset());
 
@@ -401,6 +424,7 @@ struct SurfaceMaker
         surface.DiffTrans = 0.0f;
         surface.SpecTrans = 0.0f;
         surface.IsThinSurface = false;
+        surface.FoliageTranslucency = 0.0f;
 
         surface.Position = position;
         surface.CameraRelativePosition = position - Camera.Position;

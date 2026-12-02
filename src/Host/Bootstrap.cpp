@@ -1,12 +1,21 @@
-﻿#include "Bootstrap.h"
+#include "Bootstrap.h"
 #include "Preview.h"
 #include "HostContext.h"
 #include "D3D11On12.h"
+#include "PerfMenu.h"
 #include "DeveloperSettings.h"
 #include "Renderer.h"
 #include "Scene.h"
+#include "ShaderCache.h"
+#include "ShaderWarmup.h"
+#include "Utils/Shader.h"
 
+#include <atomic>
+#include <cstdio>
 #include <dxgi1_6.h>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace Host::Bootstrap
 {
@@ -15,9 +24,174 @@ namespace Host::Bootstrap
 		bool g_active = false;
 		bool g_checked = false;
 		bool g_ownedByCS = false;
+		std::atomic<bool> g_ptEnabled = true;
 		uint2 g_renderTargetsResolution{};
 		std::chrono::steady_clock::time_point g_lastFrame{};
 		std::uint64_t g_frames = 0;
+
+		// Two-phase shader precompilation. Phase 1 blocks the main menu (only the active preset),
+		// phase 2 keeps warming the remaining permutations on low-priority threads while the player
+		// is already in game. Read by PerfMenu for the blocking screen and the small status line.
+		std::mutex g_warmupMutex;
+		std::atomic<bool> g_warmupStarted = false;
+		std::atomic<bool> g_warmupActive = false;      // phase 1: blocking overlay + input lock
+		std::atomic<bool> g_warmupFinished = false;    // both phases finished
+		std::atomic<bool> g_bgActive = false;          // phase 2: silent background prewarm
+		std::atomic<int> g_warmupCompleted = 0;
+		std::atomic<int> g_warmupTotal = 0;
+		std::atomic<int> g_bgCompleted = 0;
+		std::atomic<int> g_bgTotal = 0;
+		std::atomic<bool> g_warmupStop = false;
+		std::mutex g_warmupThreadsMutex;
+		std::vector<std::thread> g_warmupThreads;
+		std::chrono::steady_clock::time_point g_warmupStartTime{};
+		std::chrono::steady_clock::time_point g_phase1StartTime{};
+		char g_warmupCurrentLabel[64] = "";
+
+		void SetWarmupLabel(const char* a_label)
+		{
+			std::scoped_lock lock(g_warmupMutex);
+			std::snprintf(g_warmupCurrentLabel, sizeof(g_warmupCurrentLabel), "%s", a_label ? a_label : "");
+		}
+
+		// Pull jobs from a shared cursor until the queue is empty or shutdown was requested.
+		void RunWarmupJobs(const std::vector<ShaderWarmup::Job>& a_jobs, std::atomic<std::size_t>& a_next,
+			std::atomic<int>& a_completed, const char* a_phaseTag)
+		{
+			for (;;) {
+				if (g_warmupStop.load(std::memory_order_acquire)) {
+					return;
+				}
+				const std::size_t index = a_next.fetch_add(1, std::memory_order_acq_rel);
+				if (index >= a_jobs.size()) {
+					return;
+				}
+
+				const auto& job = a_jobs[index];
+				SetWarmupLabel(job.label.c_str());
+				const auto t0 = std::chrono::steady_clock::now();
+
+				// GetDXCDefines only stores pointers into job.defines, so the job must outlive the call.
+				auto dxcDefines = Util::Shader::GetDXCDefines(job.defines);
+				ShaderCache::GetShader(job.path, dxcDefines, job.stage, job.entryPoint);
+
+				const float ms = std::chrono::duration<float, std::milli>(
+					std::chrono::steady_clock::now() - t0).count();
+				const int done = a_completed.fetch_add(1, std::memory_order_acq_rel) + 1;
+				logger::info("[Host] shader warmup {}: [{}/{}] {} ready in {:.1f} ms",
+					a_phaseTag, done, static_cast<int>(a_jobs.size()), job.label.c_str(), ms);
+			}
+		}
+
+		void StartShaderWarmup(const Settings& a_baseSettings, bool a_useRayQuery)
+		{
+			if (!a_useRayQuery || g_warmupStarted.exchange(true)) {
+				return;
+			}
+
+			ShaderWarmup::JobSet jobSet = ShaderWarmup::BuildJobs(a_baseSettings);
+			if (jobSet.critical.empty() && jobSet.background.empty()) {
+				return;
+			}
+
+			g_warmupTotal.store(static_cast<int>(jobSet.critical.size()), std::memory_order_release);
+			g_bgTotal.store(static_cast<int>(jobSet.background.size()), std::memory_order_release);
+			g_warmupCompleted.store(0, std::memory_order_release);
+			g_bgCompleted.store(0, std::memory_order_release);
+			g_warmupFinished.store(false, std::memory_order_release);
+			g_bgActive.store(false, std::memory_order_release);
+			g_warmupStartTime = std::chrono::steady_clock::now();
+			if (!jobSet.critical.empty()) {
+				SetWarmupLabel(jobSet.critical.front().label.c_str());
+			}
+			g_warmupActive.store(!jobSet.critical.empty(), std::memory_order_release);
+
+			const unsigned phase1Threads = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 8u);
+			constexpr unsigned kPhase2Threads = 2;
+
+			logger::info("[Host] shader warmup: phase 1 = {} variants on {} threads, phase 2 = {} variants on {} low-priority threads",
+				jobSet.critical.size(), phase1Threads, jobSet.background.size(), kPhase2Threads);
+
+			std::thread coordinator([critical = std::move(jobSet.critical),
+				                        background = std::move(jobSet.background),
+				                        phase1Threads]() {
+				// ---- Phase 1: blocking, only what the current preset needs -------------------
+				g_phase1StartTime = std::chrono::steady_clock::now();
+				if (!critical.empty()) {
+					std::atomic<std::size_t> next{ 0 };
+					std::vector<std::thread> pool;
+					pool.reserve(phase1Threads);
+					for (unsigned i = 0; i < phase1Threads; ++i) {
+						pool.emplace_back([&critical, &next]() {
+							RunWarmupJobs(critical, next, g_warmupCompleted, "P1");
+						});
+					}
+					for (auto& thread : pool) {
+						thread.join();
+					}
+				}
+
+				const float phase1Seconds = std::chrono::duration<float>(
+					std::chrono::steady_clock::now() - g_phase1StartTime).count();
+				logger::info("[Host] shader warmup: phase 1 finished ({} variants) in {:.2f} s - main menu unblocked",
+					critical.size(), phase1Seconds);
+				SetWarmupLabel("Ready");
+				g_warmupActive.store(false, std::memory_order_release);
+
+				// ---- Phase 2: background, low priority, never blocks the game ----------------
+				if (!background.empty() && !g_warmupStop.load(std::memory_order_acquire)) {
+					g_bgActive.store(true, std::memory_order_release);
+					std::atomic<std::size_t> next{ 0 };
+					std::vector<std::thread> pool;
+					pool.reserve(kPhase2Threads);
+					for (unsigned i = 0; i < kPhase2Threads; ++i) {
+						pool.emplace_back([&background, &next]() {
+							::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+							RunWarmupJobs(background, next, g_bgCompleted, "P2");
+						});
+					}
+					for (auto& thread : pool) {
+						thread.join();
+					}
+					g_bgActive.store(false, std::memory_order_release);
+
+					const float totalSeconds = std::chrono::duration<float>(
+						std::chrono::steady_clock::now() - g_warmupStartTime).count();
+					logger::info("[Host] shader warmup: phase 2 finished ({} variants) in {:.2f} s total",
+						background.size(), totalSeconds);
+				}
+
+				SetWarmupLabel("Done");
+				g_warmupFinished.store(true, std::memory_order_release);
+				g_bgActive.store(false, std::memory_order_release);
+			});
+
+			{
+				std::scoped_lock lock(g_warmupThreadsMutex);
+				g_warmupThreads.emplace_back(std::move(coordinator));
+			}
+		}
+
+		void StopShaderWarmupImpl()
+		{
+			g_warmupStop.store(true, std::memory_order_release);
+
+			std::vector<std::thread> threads;
+			{
+				std::scoped_lock lock(g_warmupThreadsMutex);
+				threads.swap(g_warmupThreads);
+			}
+			for (auto& thread : threads) {
+				if (!thread.joinable()) {
+					continue;
+				}
+				if (thread.get_id() == std::this_thread::get_id()) {
+					thread.detach();
+				} else {
+					thread.join();
+				}
+			}
+		}
 
 		// Temporary diagnostics for the "wrong view / stray tower" investigation: compare the camera
 		// CERT renders with (shadow-state eye camera) against the player and the engine's world camera.
@@ -249,12 +423,25 @@ namespace Host::Bootstrap
 			Settings settings{};
 			settings.Enabled = true;
 			settings.GeneralSettings.Mode = Mode::PathTracing;
+			// Real-time PT baseline (1 SPP, 2 bounces); raise in the menu or combine with ReSTIR GI / SHaRC.
+			settings.RaytracingSettings.Bounces = 2;
+			settings.RaytracingSettings.SamplesPerPixel = 1;
+			// The light performance overlay needs per-pass timer queries; they are off otherwise.
+			if (DeveloperSettings::Get().perfMenu) {
+				settings.DebugSettings.Timings = TimingMode::Extended;
+			}
 			switch (DeveloperSettings::Get().hostDenoiser) {
 			case 0: settings.GeneralSettings.Denoiser = Denoiser::None; break;
 			case 2: settings.GeneralSettings.Denoiser = Denoiser::NRD_Reblur; break;
 			default: settings.GeneralSettings.Denoiser = Denoiser::NRD_Relax; break;
 			}
+			// Override defaults with the user's saved menu settings so the game starts directly in their chosen state.
+			Host::PerfMenu::LoadUserSettings(settings);
+			g_ptEnabled.store(settings.Enabled, std::memory_order_release);
 			Scene::GetSingleton()->UpdateSettings(settings);
+
+			// Precompile main PT shader variants on a background thread while the user is in the main menu.
+			StartShaderWarmup(settings, certRenderer->UseRayQuery(settings));
 
 			// Vanilla screen-space effects are computed from the gbuffer/depth buffers, which the culled
 			// world passes no longer fill: SSAO then multiplies stale shadow patterns over the
@@ -286,6 +473,16 @@ namespace Host::Bootstrap
 		if (!g_active) {
 			return;
 		}
+		if (!g_ptEnabled.load(std::memory_order_acquire) || g_warmupActive.load(std::memory_order_acquire)) {
+			// PT is not rendering, but menu changes must still reach Scene::m_Settings: the menu saves
+			// its edit buffer and re-syncs from the scene, so a frozen m_Settings loses values.
+			if (!g_warmupActive.load(std::memory_order_acquire)) {
+				if (auto* scene = Scene::GetSingleton()) {
+					scene->ApplyPendingSettings();
+				}
+			}
+			return;
+		}
 
 		thread_local bool inTick = false;
 		if (inTick) {
@@ -302,9 +499,9 @@ namespace Host::Bootstrap
 		}
 
 		if (auto* ui = RE::UI::GetSingleton()) {
+			// Allow PT to render during FaderMenu so the save fades straight into path tracing instead of vanilla.
 			if (ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
-				ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
-				ui->IsMenuOpen(RE::FaderMenu::MENU_NAME)) {
+				ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)) {
 				return;
 			}
 		}
@@ -339,7 +536,7 @@ namespace Host::Bootstrap
 
 	void CompositeFrameToEngine()
 	{
-		if (!g_active) {
+		if (!g_active || !g_ptEnabled.load(std::memory_order_acquire) || g_warmupActive.load(std::memory_order_acquire)) {
 			return;
 		}
 		// The engine's pending D3D11 work must reach the queue before CERT's D3D12 frame is submitted
@@ -354,5 +551,50 @@ namespace Host::Bootstrap
 	bool IsActive()
 	{
 		return g_active;
+	}
+
+	bool IsPathTracingEnabled()
+	{
+		return g_active && g_ptEnabled.load(std::memory_order_acquire) && !g_warmupActive.load(std::memory_order_acquire);
+	}
+
+	void SetPathTracingEnabled(bool a_enabled)
+	{
+		g_ptEnabled.store(a_enabled, std::memory_order_release);
+		if (auto* scene = Scene::GetSingleton()) {
+			Settings updated = scene->m_Settings;
+			updated.Enabled = a_enabled;
+			// Turning PT back on must restore the mode too: the turning-off path in
+			// Scene::UpdateSettings resets it to None.
+			if (a_enabled) {
+				updated.GeneralSettings.Mode = Mode::PathTracing;
+			}
+			scene->UpdateSettings(updated);
+		}
+	}
+
+	void StopShaderWarmup()
+	{
+		StopShaderWarmupImpl();
+	}
+
+	WarmupProgress GetWarmupProgress()
+	{		WarmupProgress progress{};
+		progress.active = g_warmupActive.load(std::memory_order_acquire);
+		progress.finished = g_warmupFinished.load(std::memory_order_acquire);
+		progress.completed = g_warmupCompleted.load(std::memory_order_acquire);
+		progress.total = g_warmupTotal.load(std::memory_order_acquire);
+		progress.bgActive = g_bgActive.load(std::memory_order_acquire);
+		progress.bgCompleted = g_bgCompleted.load(std::memory_order_acquire);
+		progress.bgTotal = g_bgTotal.load(std::memory_order_acquire);
+		if (progress.active) {
+			progress.elapsedSeconds = std::chrono::duration<float>(
+				std::chrono::steady_clock::now() - g_warmupStartTime).count();
+		}
+		{
+			std::scoped_lock lock(g_warmupMutex);
+			std::snprintf(progress.currentLabel, sizeof(progress.currentLabel), "%s", g_warmupCurrentLabel);
+		}
+		return progress;
 	}
 }

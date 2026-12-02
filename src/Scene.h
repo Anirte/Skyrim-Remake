@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "SceneGraph.h"
 
@@ -33,6 +33,20 @@ struct Scene
 	bool m_DirtyFeatureData = true;
 	uint64_t m_LightingRevision = 0;
 	nvrhi::BufferHandle m_FeatureBuffer;
+
+	// Last values written into FeatureData.LinearLighting; read by the in-game performance overlay.
+	struct LightingState
+	{
+		bool linearLighting = false;
+		bool acescg = false;
+		bool interior = false;
+		bool openSky = false;
+		float directional[3] = {};
+		float directionalFade = 0.0f;
+		float sky[3] = {};
+	};
+	LightingState m_LightingState;
+	const LightingState& GetLightingState() const { return m_LightingState; }
 
 	void* m_SkyHemisphereResource = nullptr;
 	nvrhi::TextureHandle m_SkyHemisphereTexture;
@@ -156,6 +170,7 @@ struct Scene
 
 	nvrhi::ITexture* GetSkyHemiTexture() const;
 	void EnsureFallbackSkyHemisphere(nvrhi::ICommandList* a_commandList);
+	void UpdateBootstrapLinearLighting(nvrhi::ICommandList* a_commandList);
 	nvrhi::ITexture* GetSkinDetailNormalTexture() const;
 
 	nvrhi::ITexture* GetProjNoiseTexture() const;

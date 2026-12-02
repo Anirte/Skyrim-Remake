@@ -54,6 +54,8 @@ void DeveloperSettings::Load()
 	lightStatsDumpOnCellChange = getInt(L"LightStats", L"DumpOnCellChange", 0) != 0;
 	lightStatsDumpOnLoad = getInt(L"LightStats", L"DumpOnLoad", 0) != 0;
 	runRuleSelfTest = getInt(L"Debug", L"RuleSelfTest", 1) != 0;
+	perfMenu = getInt(L"Debug", L"PerfMenu", 1) != 0;
+	perfMenuStartOpen = getInt(L"Debug", L"PerfMenuOpen", 0) != 0;
 
 	mcpEnabled = getInt(L"Mcp", L"Enabled", 1) != 0;
 	mcpPollIntervalMs = getInt(L"Mcp", L"PollIntervalMs", 100);
@@ -82,7 +84,7 @@ void DeveloperSettings::Load()
 	previewFullscreen = getInt(L"Host", L"PreviewFullscreen", 0) != 0;
 
 	logger::info(
-		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} mcp={} pollMs={} "
+		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} perfMenu={} mcp={} pollMs={} "
 		"filterFake={} fallbackISL={} debugCull={} ambientPermille={} exposurePermille={} gamePresent={} cullParticles={} previewFullscreen={}",
 		stl::utf16_to_utf8(iniPath).value_or("<unicode error>"),
 		lightStatsEnabled,
@@ -90,6 +92,7 @@ void DeveloperSettings::Load()
 		lightStatsDumpOnCellChange,
 		lightStatsDumpOnLoad,
 		runRuleSelfTest,
+		perfMenu,
 		mcpEnabled,
 		mcpPollIntervalMs,
 		filterFakeLights,

@@ -95,7 +95,7 @@ namespace Host::Preview
 				struct TonemapConstants
 		{
 			float exposure;
-			float padding0;
+			float passthrough;   // 1 = hand the linear HDR frame to D3D11On12 unchanged (no ACES here)
 			float markerOrigin[2];
 			float markerSize[2];
 			float markerColor[3];
@@ -499,7 +499,7 @@ namespace Host::Preview
 			nvrhi::TextureDesc targetDesc{};
 			targetDesc.width = g_width;
 			targetDesc.height = g_height;
-			targetDesc.format = nvrhi::Format::RGBA8_UNORM;
+			targetDesc.format = nvrhi::Format::RGBA16_FLOAT;
 			targetDesc.isUAV = true;
 			targetDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
 			targetDesc.keepInitialState = false;
@@ -575,6 +575,11 @@ namespace Host::Preview
 
 		TonemapConstants constants{};
 		constants.exposure = static_cast<float>(DeveloperSettings::Get().hostExposurePermille) / 1000.0f;
+		// D3D11On12 composites this texture into kMAIN and owns the display transform (ACES / AgX /
+		// Raw Bypass, ACEScg -> sRGB and the gamma choice). Tonemapping here as well would apply a
+		// second ACES pass on top, which also misinterprets linear ACEScg as linear sRGB and shifts
+		// neutral colours towards green, so the frame is handed over untouched.
+		constants.passthrough = 1.0f;
 		a_commandList->writeBuffer(g_constantBuffer, &constants, sizeof(constants));
 
 		// nvrhi cannot guess the prior state of a texture it did not create this frame; declare it.

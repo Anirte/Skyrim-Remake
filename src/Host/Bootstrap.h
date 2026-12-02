@@ -16,4 +16,24 @@ namespace Host::Bootstrap
 	// particles and interface blend over it natively.
 	void CompositeFrameToEngine();
 	bool IsActive();
+	bool IsPathTracingEnabled();
+	void SetPathTracingEnabled(bool a_enabled);
+
+	struct WarmupProgress
+	{
+		bool active = false;      // phase 1: blocking overlay is up
+		bool finished = false;    // both phases finished
+		bool bgActive = false;    // phase 2: silent background prewarm running
+		int completed = 0;
+		int total = 0;
+		int bgCompleted = 0;
+		int bgTotal = 0;
+		float elapsedSeconds = 0.0f;
+		char currentLabel[64]{};
+	};
+
+	WarmupProgress GetWarmupProgress();
+
+	// Stops the warmup threads (called from the host shutdown path).
+	void StopShaderWarmup();
 }

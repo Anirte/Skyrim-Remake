@@ -30,5 +30,35 @@ namespace Host::D3D11On12
 	// identified live.
 	void SetDebugEngineTarget(int a_index);
 	int  GetDebugEngineTarget();
+
+	struct ToneMapSettings
+	{
+		int tonemapMode = 0;        // 0 = ACES Filmic, 1 = AgX, 2 = Reinhard, 3 = Raw Bypass
+		bool autoExposure = true;
+		bool convertAP1ToSRGB = true;
+		bool applyGamma = false;    // kMAIN still goes through Skyrim's ImageSpace gamma pass
+		float exposureBiasEV = 0.0f;
+		float keyValue = 0.034f;
+		float minEV = -2.5f;
+		float maxEV = 1.45f;
+		float adaptSpeed = 2.0f;
+	};
+
+	struct ToneMapTelemetry
+	{
+		float avgLuminance = 0.0f;
+		float targetEV = 0.0f;
+		float adaptedEV = 0.0f;
+		float appliedExposure = 1.0f;
+		int tonemapMode = 0;
+		bool autoExposure = true;
+		bool acesCgToSrgb = false;
+		bool gammaEncoded = false;
+	};
+
+	ToneMapSettings GetToneMapSettings();
+	void SetToneMapSettings(const ToneMapSettings& a_settings);
+	ToneMapTelemetry GetToneMapTelemetry();
+
 	void Shutdown();
 }

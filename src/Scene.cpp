@@ -1,4 +1,4 @@
-﻿#include "Scene.h"
+#include "Scene.h"
 #include "Util.h"
 #include "SceneGraph.h"
 
@@ -6,6 +6,7 @@
 #include "Light/FakeLightRules.h"
 #include "Mcp/McpBridge.h"
 #include "Utils/Adapter.h"
+#include "Utils/Celestial.h"
 #include "Utils/DXVKDetection.h"
 #include "Window/WindowActive.h"
 #include "Host/HostContext.h"
@@ -397,6 +398,7 @@ void Scene::Execute()
 
 	auto* commandList = renderer->StartExecution();
 	EnsureFallbackSkyHemisphere(commandList);
+	UpdateBootstrapLinearLighting(commandList);
 	m_CameraData->RenderSize = renderer->GetDynamicResolution();
 
 	if (m_NeedsSobolUpload) {
@@ -676,10 +678,134 @@ void Scene::EnsureFallbackSkyHemisphere(nvrhi::ICommandList* a_commandList)
 		.setDebugName("Fallback Sky Hemisphere (no CS)");
 	m_FallbackSkyTexture = renderer->GetDevice()->createTexture(desc);
 
-	const float ambient = static_cast<float>(DeveloperSettings::Get().hostAmbientPermille) / 1000.0f;
-	const float texel[4] = { ambient, ambient, ambient, 1.0f };
+	const float texel[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 	a_commandList->writeTexture(m_FallbackSkyTexture, 0, 0, texel, sizeof(texel));
-	logger::info("[Host] fallback sky hemisphere: ambient={:.3f} (Community Shaders not installed)", ambient);
+	logger::info("[Host] fallback sky hemisphere initialized (Community Shaders not installed)");
+}
+
+void Scene::UpdateBootstrapLinearLighting(nvrhi::ICommandList* a_commandList)
+{
+	if (::GetModuleHandleW(L"CommunityShaders.dll") || !m_FeatureData) {
+		return;
+	}
+
+	auto& ll = m_FeatureData->LinearLighting;
+	const bool wasEnabled = ll.enableLinearLighting != 0;
+
+	ll.enableLinearLighting = 1;
+	ll.enableACEScg = 1;  // Physically-based ACEScg working space
+	ll.isMainOrLoadingMenu = CanCull() ? 0u : 1u;
+	ll.resetHistory = 0;
+	m_FeatureData->DebugView.AlbedoMode = m_Settings.DebugSettings.AlbedoDebug;
+
+	// Stage 2 physical luminous scale for ACEScg linear lighting (compensates for 1/pi BRDF
+	// normalization and sRGB-to-linear conversion so interiors light naturally with zero ambient).
+	ll.vanillaDiffuseColorMult = 1.0f;
+	ll.directionalLightMult = 3.14159f;
+	ll.pointLightMult = 2.5f;
+	ll.ambientMult = 1.0f;
+	ll.glowmapMult = 1.0f;
+	ll.effectLightingMult = 1.5f;
+	ll.membraneEffectMult = 1.0f;
+	ll.bloodEffectMult = 1.0f;
+	ll.projectedEffectMult = 1.0f;
+	ll.deferredEffectMult = 1.0f;
+	ll.otherEffectMult = 1.0f;
+	ll.emitColorMult = 1.0f;
+
+#if defined(SKYRIM)
+	bool isInterior = true;
+	bool showSky = false;
+	bool useSkyLighting = false;
+	std::uint32_t cellFlags = 0;
+	if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+		if (auto* cell = player->GetParentCell()) {
+			isInterior = cell->IsInteriorCell();
+			showSky = cell->cellFlags.any(RE::TESObjectCELL::Flag::kShowSky);
+			useSkyLighting = cell->cellFlags.any(RE::TESObjectCELL::Flag::kUseSkyLighting);
+			cellFlags = cell->cellFlags.underlying();
+		}
+	}
+
+	// Show Sky only makes the engine draw the sky dome; Use Sky Lighting is what lets that sky light
+	// the cell. Mod cells often carry Show Sky without it (the test cell does), so requiring both
+	// stops a sealed room from getting a fake sky ambient.
+	const bool openSky = !isInterior || (showSky && useSkyLighting);
+
+	// Closed interiors get strictly zero artificial ambient and no sun;
+	// path-traced bounces from scene lights provide realistic indirect ambient.
+	float3 dirColorWorking{ 0.0f, 0.0f, 0.0f };
+	float dirFade = 0.0f;
+	float3 skyWorking{ 0.0f, 0.0f, 0.0f };
+
+	if (openSky) {
+		auto* sky = RE::Sky::GetSingleton();
+		auto* ssn = Util::Adapter::GetShadowSceneNode(0);
+
+		// 1) Sun / Moon directional light from engine sunLight or weather sunlight color
+		if (ssn && ssn->GetRuntimeData().sunLight && ssn->GetRuntimeData().sunLight->light) {
+			auto* sunLight = ssn->GetRuntimeData().sunLight->light.get();
+			const auto& rd = sunLight->GetLightRuntimeData();
+			const float3 srgbColor(std::max(rd.diffuse.red, 0.0f), std::max(rd.diffuse.green, 0.0f), std::max(rd.diffuse.blue, 0.0f));
+			dirColorWorking = Util::Celestial::ToLightInputSpace(srgbColor, ll);
+			dirFade = std::max(rd.fade, 0.0f);
+		} else if (sky) {
+			const auto& sunCol = sky->skyColor[RE::TESWeather::ColorTypes::kSunlight];
+			const float3 srgbColor(std::max(sunCol.red, 0.0f), std::max(sunCol.green, 0.0f), std::max(sunCol.blue, 0.0f));
+			dirColorWorking = Util::Celestial::ToLightInputSpace(srgbColor, ll);
+			dirFade = 1.0f;
+		}
+
+		// 2) Exterior hemisphere sky color from current weather (average of upper and lower sky)
+		if (sky) {
+			const auto& upper = sky->skyColor[RE::TESWeather::ColorTypes::kSkyUpper];
+			const auto& lower = sky->skyColor[RE::TESWeather::ColorTypes::kSkyLower];
+			const float3 srgbSky(
+				std::max((upper.red + lower.red) * 0.5f, 0.0f),
+				std::max((upper.green + lower.green) * 0.5f, 0.0f),
+				std::max((upper.blue + lower.blue) * 0.5f, 0.0f));
+			skyWorking = Util::Celestial::ToLightInputSpace(srgbSky, ll);
+		}
+	}
+
+	ll.directionalLightColor = float4(dirColorWorking.x, dirColorWorking.y, dirColorWorking.z, dirFade);
+
+	m_LightingState.linearLighting = true;
+	m_LightingState.acescg = true;
+#if defined(SKYRIM)
+	m_LightingState.interior = isInterior;
+	m_LightingState.openSky = openSky;
+	m_LightingState.directional[0] = dirColorWorking.x;
+	m_LightingState.directional[1] = dirColorWorking.y;
+	m_LightingState.directional[2] = dirColorWorking.z;
+	m_LightingState.directionalFade = dirFade;
+	m_LightingState.sky[0] = skyWorking.x;
+	m_LightingState.sky[1] = skyWorking.y;
+	m_LightingState.sky[2] = skyWorking.z;
+#endif
+
+	if (!wasEnabled) {
+		++m_LightingRevision;
+	}
+	m_DirtyFeatureData = true;
+
+	// Refresh the 1x1 sky hemisphere texture every frame for interior/exterior and weather transitions.
+	if (m_FallbackSkyTexture && !m_SkyHemisphereTexture && a_commandList) {
+		const float texel[4] = { skyWorking.x, skyWorking.y, skyWorking.z, 1.0f };
+		a_commandList->writeTexture(m_FallbackSkyTexture, 0, 0, texel, sizeof(texel));
+	}
+
+	static uint64_t s_logCounter = 0;
+	if (s_logCounter == 0 || (s_logCounter % 300) == 0) {
+		logger::info(
+			"[LinearLighting] ACEScg=1 interior={} showSky={} pointMult={:.1f} dir=({:.3f},{:.3f},{:.3f} fade={:.2f}) sky=({:.3f},{:.3f},{:.3f}) (cellFlags=0x{:04X} showSkyFlag={} useSkyLighting={})",
+			isInterior ? 1 : 0, openSky ? 1 : 0, ll.pointLightMult,
+			dirColorWorking.x, dirColorWorking.y, dirColorWorking.z, dirFade,
+			skyWorking.x, skyWorking.y, skyWorking.z,
+			cellFlags, showSky ? 1 : 0, useSkyLighting ? 1 : 0);
+	}
+	++s_logCounter;
+#endif
 }
 nvrhi::ITexture* Scene::GetSkinDetailNormalTexture() const
 {
@@ -842,12 +968,20 @@ void Scene::ApplyPendingSettings()
 		renderGraph->SetEnabled<Pass::Common::PTComposite>(nrd);
 	}
 
-	{
+	// Constant-buffer-only settings (lighting, material, water) are uploaded every frame in SceneTLAS
+	// and do not require rebuilding pipelines or notifying every render pass.
+	Settings prevWithoutDynamic = previousSettings;
+	prevWithoutDynamic.LightingSettings = settings.LightingSettings;
+	prevWithoutDynamic.MaterialSettings = settings.MaterialSettings;
+	prevWithoutDynamic.WaterSettings = settings.WaterSettings;
+	const bool pipelineSettingsChanged = modeChanged ||
+		std::memcmp(&prevWithoutDynamic, &settings, sizeof(Settings)) != 0;
+
+	if (pipelineSettingsChanged) {
 		ScopedTimer timer{ "Renderer::SettingsChanged", 50.0f };
 		renderer->SettingsChanged(settings);
+		ShaderCache::LogStats();
 	}
-
-	ShaderCache::LogStats();
 }
 
 float Scene::GetResolutionScale() const

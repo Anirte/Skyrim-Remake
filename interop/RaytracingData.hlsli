@@ -42,6 +42,10 @@ INTEROP_STRUCT(RaytracingData, 16)
     float2 WaterDisplacementPosition;
     float ResolutionScale;
     float Pad2;
+    uint MaxBounces;
+    uint MaxSamples;
+    uint RussianRoulette;
+    uint UseReblur;
 };
 VALIDATE_CBUFFER(RaytracingData, 16);
 

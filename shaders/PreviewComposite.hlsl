@@ -11,7 +11,7 @@
 cbuffer CompositeConstants : register(b0)
 {
     float Exposure;
-    float Padding0;
+    float Passthrough;   // 1 = forward the linear HDR frame unchanged
     float2 MarkerOrigin;
     float2 MarkerSize;
     float3 MarkerColor;
@@ -57,8 +57,12 @@ void main(uint3 a_dispatchThreadID : SV_DispatchThreadID)
         return;
 
     const float3 hdr = Source.Load(int3(a_dispatchThreadID.xy, 0)).rgb * Exposure;
-    float3 ldr = ACESFitted(hdr);
-    ldr = pow(max(ldr, 0.0), 1.0 / 2.2);
+
+    // Passthrough mode (used when D3D11On12 composites the frame and owns the display transform):
+    // forward the linear HDR values untouched. Tonemapping here as well would stack a second ACES
+    // pass on top and, because MainTexture is linear ACEScg, would feed AP1 values into the
+    // sRGB->AP1 input matrix, which tints neutral greys green.
+    float3 ldr = (Passthrough > 0.5) ? hdr : pow(max(ACESFitted(hdr), 0.0), 1.0 / 2.2);
 
         if (MarkerEnabled > 0.5) {
         const float2 p = float2(a_dispatchThreadID.xy);
