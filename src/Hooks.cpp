@@ -532,7 +532,20 @@ namespace Hooks
 					return;
 				}
 				switch (shaderType) {
-				case RE::BSShader::Type::Effect:
+				case RE::BSShader::Type::Effect: {
+					// Vanilla ambient glow-fill billboards (e.g. FXGlowFillRndLitDim / GlowMesh06)
+					// are fake fill lights that intersect floors with a hard Z-cut when
+					// kPOST_ZPREPASS_COPY is cleared. Skip them while keeping real effects/flames.
+					const char* geomName = pass->geometry->name.c_str();
+					const char* parentName = (pass->geometry->parent && pass->geometry->parent->name.c_str())
+						? pass->geometry->parent->name.c_str()
+						: "";
+					if ((geomName && (std::strstr(geomName, "GlowMesh") || std::strstr(geomName, "FXGlowFill"))) ||
+						(parentName && (std::strstr(parentName, "GlowMesh") || std::strstr(parentName, "FXGlowFill")))) {
+						return;
+					}
+					break;
+				}
 				case RE::BSShader::Type::Particle:
 					break;
 				default:
