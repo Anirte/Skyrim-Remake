@@ -31,8 +31,8 @@ namespace Pass
 
 		auto& settings = scene->m_Settings;
 
-		auto& cameraData = Util::Adapter::GetCameraEyeViewData();
-		m_RaytracingData->PixelConeSpreadAngle = std::atan((2.0f / reinterpret_cast<const DirectX::XMFLOAT4X4&>(cameraData.projMat).m[1][1]) / GetRenderer()->GetDynamicResolution().y);
+		const float projY = std::max(std::abs(scene->GetCameraRuntimeData().projMat.m[1][1]), 1e-4f);
+		m_RaytracingData->PixelConeSpreadAngle = std::atan((2.0f / projY) / GetRenderer()->GetDynamicResolution().y);
 		m_RaytracingData->TexLODBias = settings.AdvancedSettings.TexLODBias;
 
 		// Must be the number of LightData entries actually written (real lights + synthetic candles);
@@ -161,7 +161,10 @@ namespace Pass
 
 					if (hasSecondary)
 						m_RaytracingData->NumDirectionalLights = 2;
-				}
+				} else if (settings.LightingSettings.CelestialColors != CelestialColorMode::Default) {
+                    // No visible moon: don't let the game's blue night key stand in for one.
+                    m_RaytracingData->DirectionalLight.Fade = 0.0f;
+                }
 			}
 #endif
 		}

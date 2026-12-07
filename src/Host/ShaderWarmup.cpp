@@ -10,17 +10,17 @@ namespace
 {
 	using Defines = eastl::vector<ShaderDefine>;
 
-	constexpr const wchar_t* kPathTracing = L"data/shaders/raytracing/PathTracing/RayGeneration.hlsl";
-	constexpr const wchar_t* kSharcResolve = L"data/shaders/SharcResolve.hlsl";
-	constexpr const wchar_t* kPostProcess = L"data/shaders/PostProcess.hlsl";
-	constexpr const wchar_t* kPTComposite = L"data/shaders/PTComposite.hlsl";
-	constexpr const wchar_t* kAccumulation = L"data/shaders/Accumulation.hlsl";
+	constexpr const wchar_t* kPathTracing = L"data/shaders/old/raytracing/PathTracing/RayGeneration.hlsl";
+	constexpr const wchar_t* kSharcResolve = L"data/shaders/old/SharcResolve.hlsl";
+	constexpr const wchar_t* kPostProcess = L"data/shaders/old/PostProcess.hlsl";
+	constexpr const wchar_t* kPTComposite = L"data/shaders/old/PTComposite.hlsl";
+	constexpr const wchar_t* kAccumulation = L"data/shaders/old/Accumulation.hlsl";
 
 	constexpr const wchar_t* kReSTIRShaders[] = {
-		L"data/shaders/raytracing/RTXDI/ReSTIRGI/GITemporalResampling.hlsl",
-		L"data/shaders/raytracing/RTXDI/ReSTIRGI/GISpatialResampling.hlsl",
-		L"data/shaders/raytracing/RTXDI/ReSTIRGI/GIFusedResampling.hlsl",
-		L"data/shaders/raytracing/RTXDI/ReSTIRGI/GIFinalShading.hlsl"
+		L"data/shaders/old/raytracing/RTXDI/ReSTIRGI/GITemporalResampling.hlsl",
+		L"data/shaders/old/raytracing/RTXDI/ReSTIRGI/GISpatialResampling.hlsl",
+		L"data/shaders/old/raytracing/RTXDI/ReSTIRGI/GIFusedResampling.hlsl",
+		L"data/shaders/old/raytracing/RTXDI/ReSTIRGI/GIFinalShading.hlsl"
 	};
 
 	// Mirrors PathTracing::CreateComputePipelineForMode / SHaRC::CreateUpdateComputePipeline.

@@ -66,7 +66,9 @@ public:
 
 	virtual ~BaseMesh();
 
-	// Constructs the appropriate mesh type (Mesh, SkinnedMesh, DismemberMesh or DynamicMesh) for the given geometry.
+	// Constructs the appropriate mesh type (Mesh, SkinnedMesh, DynamicMesh, SubIndexMesh, InstancedMesh,
+	// MultiStreamInstanceMesh, TreeAnimMesh or LandLODMesh) for the given geometry.
+	// Dismemberment is not a separate type: it is handled inside SkinnedMesh via Flags::DismemberSkinInstance.
 	static eastl::unique_ptr<BaseMesh> Create(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* commandList);
 
 	// Returns true if the hidden state changed (which flags the mesh structurally dirty).

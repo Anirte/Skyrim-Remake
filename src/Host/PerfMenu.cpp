@@ -186,6 +186,7 @@ namespace Host
 					out << "Enabled=" << (a_settings.Enabled ? 1 : 0) << "\n";
 					out << "Denoiser=" << static_cast<int>(a_settings.GeneralSettings.Denoiser) << "\n";
 					out << "RaytracedShadows=" << (a_settings.GeneralSettings.RaytracedShadows ? 1 : 0) << "\n";
+					out << "RemakePipeline=" << (a_settings.GeneralSettings.RemakePipeline ? 1 : 0) << "\n";
 					out << "Bounces=" << a_settings.RaytracingSettings.Bounces << "\n";
 					out << "SamplesPerPixel=" << a_settings.RaytracingSettings.SamplesPerPixel << "\n";
 					out << "RussianRoulette=" << static_cast<int>(a_settings.RaytracingSettings.RussianRoulette) << "\n";
@@ -303,6 +304,7 @@ namespace Host
 					if (key == "Enabled") { parseInt(val, iv); a_settings->Enabled = (iv != 0); }
 					else if (key == "Denoiser") { parseInt(val, iv); a_settings->GeneralSettings.Denoiser = static_cast<Denoiser>(std::clamp(iv, 0, 4)); }
 					else if (key == "RaytracedShadows") { parseInt(val, iv); a_settings->GeneralSettings.RaytracedShadows = (iv != 0); }
+					else if (key == "RemakePipeline") { parseInt(val, iv); a_settings->GeneralSettings.RemakePipeline = (iv != 0); }
 					else if (key == "Bounces") { parseInt(val, iv); a_settings->RaytracingSettings.Bounces = std::clamp(iv, 1, 8); }
 					else if (key == "SamplesPerPixel") { parseInt(val, iv); a_settings->RaytracingSettings.SamplesPerPixel = std::clamp(iv, 1, 8); }
 					else if (key == "RussianRoulette") { parseInt(val, iv); a_settings->RaytracingSettings.RussianRoulette = static_cast<RussianRoulette>(std::clamp(iv, 0, 2)); }
@@ -350,6 +352,7 @@ namespace Host
 					}
 					updated.GeneralSettings.Denoiser = g_settings.GeneralSettings.Denoiser;
 					updated.GeneralSettings.RaytracedShadows = g_settings.GeneralSettings.RaytracedShadows;
+					updated.GeneralSettings.RemakePipeline = g_settings.GeneralSettings.RemakePipeline;
 					updated.RaytracingSettings = g_settings.RaytracingSettings;
 					updated.ExperimentalSettings = g_settings.ExperimentalSettings;
 					updated.LightingSettings = g_settings.LightingSettings;
@@ -428,6 +431,7 @@ namespace Host
 
 					changed |= SliderFloatDeferred("Resolution scale", &g_settings.RaytracingSettings.ResolutionScale, 0.5f, 1.0f, "%.2f");
 					changed |= ImGui::Checkbox("Raytraced shadows", &g_settings.GeneralSettings.RaytracedShadows);
+					changed |= ImGui::Checkbox("Remake PT (own pipeline)", &g_settings.GeneralSettings.RemakePipeline);
 					changed |= ImGui::Checkbox("Water indirect lighting", &g_settings.RaytracingSettings.WaterIndirectLighting);
 
 					ImGui::PopItemWidth();
@@ -1059,6 +1063,8 @@ namespace Host
 				g_settings.GeneralSettings.Denoiser = static_cast<Denoiser>(std::clamp(i, 0, 4));
 			} else if (key == "raytracedshadows" || key == "shadows") {
 				g_settings.GeneralSettings.RaytracedShadows = b;
+			} else if (key == "remakepipeline" || key == "remake") {
+				g_settings.GeneralSettings.RemakePipeline = b;
 			} else if (key == "bounces") {
 				g_settings.RaytracingSettings.Bounces = std::clamp(i, 1, 8);
 			} else if (key == "spp" || key == "samplesperpixel") {
@@ -1137,6 +1143,7 @@ namespace Host
 			lines.push_back(std::format("enabled={}", s.Enabled ? 1 : 0));
 			lines.push_back(std::format("denoiser={}", static_cast<int>(s.GeneralSettings.Denoiser)));
 			lines.push_back(std::format("raytracedshadows={}", s.GeneralSettings.RaytracedShadows ? 1 : 0));
+			lines.push_back(std::format("remakepipeline={}", s.GeneralSettings.RemakePipeline ? 1 : 0));
 			lines.push_back(std::format("bounces={}", s.RaytracingSettings.Bounces));
 			lines.push_back(std::format("spp={}", s.RaytracingSettings.SamplesPerPixel));
 			lines.push_back(std::format("russianroulette={}", static_cast<int>(s.RaytracingSettings.RussianRoulette)));
@@ -1533,7 +1540,8 @@ namespace Host
 				DrawShaderWarmupOverlay(warmup, a_width, a_height);
 			} else if (!g_visible) {
 				// The overlay needs per-pass CPU/GPU timings even with TimingMode::Disabled.
-				Host::Perf::SetStatsEnabled(g_showPerformance);
+				// Never disable what the MCP bridge keeps on for backend metrics (perf_stats).
+				Host::Perf::SetStatsEnabled(g_showPerformance || Host::Perf::StatsEnabled());
 				if (g_showPerformance) {
 					DrawPerformanceOverlay(snapshot);
 				}

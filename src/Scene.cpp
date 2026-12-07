@@ -34,6 +34,7 @@
 #include "Pass/Raytracing/Common/SHaRCGI.h"
 
 #include "Pass/Utility/FaceNormals.h"
+#include "Pass/Utility/Atmosphere.h"
 #include "Pass/Utility/PostProcess.h"
 #include "Pass/Raytracing/GlobalIllumination.h"
 #include "Pass/Raytracing/GBuffer.h"
@@ -170,6 +171,7 @@ void Scene::UpdateMode(Mode mode)
 
 		auto faceNormals = eastl::make_unique<Pass::Utility::FaceNormals>(renderer);
 
+		auto atmosphere = eastl::make_unique<Pass::Utility::Atmosphere>(renderer);
 		auto sharc = eastl::make_unique<Pass::Raytracing::Common::SHaRCGI>(renderer, tlasPtr);
 
 		auto giPass = eastl::make_unique<Pass::Raytracing::GlobalIllumination>(renderer, tlasPtr, sharc.get());
@@ -187,6 +189,7 @@ void Scene::UpdateMode(Mode mode)
 		renderGraph->AddNode({ true, "Instance Light Culling", eastl::move(instanceLightCulling) });
 		renderGraph->AddNode({ m_Settings.RaytracingSettings.WaterIndirectLighting, "Water Normals", eastl::move(waterNormals) });
 		renderGraph->AddNode({ true, "Face Normals", eastl::move(faceNormals) });
+		renderGraph->AddNode({ true, "Atmosphere", eastl::move(atmosphere) });
 		renderGraph->AddNode({ true, "SHaRC", eastl::move(sharc) });
 		renderGraph->AddNode({ true, "Global Illumination", eastl::move(giPass) });
 		renderGraph->AddNode({ true, "Post Process", eastl::move(postProcess) });
@@ -204,10 +207,11 @@ void Scene::UpdateMode(Mode mode)
 
 		auto instanceLightCulling = eastl::make_unique<Pass::InstanceLightCulling>(renderer);
 
+		auto atmosphere = eastl::make_unique<Pass::Utility::Atmosphere>(renderer);
 		auto sharc = eastl::make_unique<Pass::SHaRC>(renderer, tlasPtr);
 		auto* sharcPtr = sharc.get();
 
-		auto ptPass = eastl::make_unique<Pass::PathTracing>(renderer, tlasPtr, sharcPtr);
+		auto ptPass = eastl::make_unique<Pass::PathTracing>(renderer, tlasPtr, sharcPtr, atmosphere.get());
 		auto restirGI = eastl::make_unique<Pass::Raytracing::ReSTIRGIPass>(renderer, tlasPtr);
 		auto postProcess = eastl::make_unique<Pass::Utility::PostProcess>(renderer, Mode::PathTracing, tlasPtr);
 		auto nrdReblurPass = eastl::make_unique<Pass::NRD::NRDIntegration>(renderer, nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR, Mode::PathTracing);
@@ -221,6 +225,7 @@ void Scene::UpdateMode(Mode mode)
 		renderGraph->AddNode({ true, "Transform Composition", eastl::move(transformComp) });
 		renderGraph->AddNode({ true, "Scene TLAS", eastl::move(sceneTLAS) });
 		renderGraph->AddNode({ true, "Instance Light Culling", eastl::move(instanceLightCulling) });
+		renderGraph->AddNode({ true, "Atmosphere", eastl::move(atmosphere) });
 		renderGraph->AddNode({ true, "SHaRC", eastl::move(sharc) });
 		renderGraph->AddNode({ true, "PathTracing", eastl::move(ptPass) });
 		renderGraph->AddNode({ true, "ReSTIRGI", eastl::move(restirGI) });
@@ -649,6 +654,12 @@ nvrhi::ITexture* Scene::GetSkyHemiTexture() const
 {
 	if (m_SkyHemisphereTexture)
 		return m_SkyHemisphereTexture;
+	if (auto* renderer = Renderer::GetSingleton()) {
+		if (auto* graph = renderer->GetRenderGraph()) {
+			if (auto* atmosphere = graph->GetPass<Pass::Utility::Atmosphere>())
+				return atmosphere->GetSkyHemisphere();
+		}
+	}
 
 	// Bootstrap mode (no Community Shaders): a dim constant sky built in Scene::Execute, otherwise
 	// the path tracer would get a black ambient and every surface stays unlit.

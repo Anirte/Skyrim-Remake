@@ -1,12 +1,13 @@
 #include "PathTracing.h"
+#include "Pass/Utility/Atmosphere.h"
 #include "Renderer.h"
 #include "Scene.h"
 #include "ShaderCache.h"
 
 namespace Pass
 {
-	PathTracing::PathTracing(Renderer* renderer, SceneTLAS* sceneTLAS, SHaRC* sharc)
-		: RenderPass(renderer), m_SceneTLAS(sceneTLAS), m_SHaRC(sharc)
+	PathTracing::PathTracing(Renderer* renderer, SceneTLAS* sceneTLAS, SHaRC* sharc, Utility::Atmosphere* atmosphere)
+		: RenderPass(renderer), m_SceneTLAS(sceneTLAS), m_SHaRC(sharc), m_Atmosphere(atmosphere)
 	{
 		auto device = renderer->GetDevice();
 
@@ -33,6 +34,13 @@ namespace Pass
 		m_UseStablePlanes = settings.AdvancedSettings.StablePlanes;
 		m_UseRestirGI = settings.ReSTIRGI.Enabled;
 
+		// [remake] свой трейсер — только reference-режим, без StablePlanes/ReSTIR (не пишет их UAV)
+		m_RemakePipeline = settings.GeneralSettings.RemakePipeline;
+		if (m_RemakePipeline) {
+			m_UseStablePlanes = false;
+			m_UseRestirGI = false;
+		}
+
 		m_SceneTLAS->GetTopLevelAS().AddListener(this);
 	}
 
@@ -52,9 +60,17 @@ namespace Pass
 		m_UseStablePlanes = settings.AdvancedSettings.StablePlanes;
 		m_UseRestirGI = settings.ReSTIRGI.Enabled;
 
+		// [remake] переключение own/upstream требует пересборки пайплайна
+		const bool remakeChanged = (settings.GeneralSettings.RemakePipeline != m_RemakePipeline);
+		m_RemakePipeline = settings.GeneralSettings.RemakePipeline;
+		if (m_RemakePipeline) {
+			m_UseStablePlanes = false;
+			m_UseRestirGI = false;
+		}
+
 		auto defines = Util::Shader::GetPathTracingDefines(settings, m_SHaRC != nullptr, false);
 
-		if (defines != m_Defines) {
+		if (defines != m_Defines || remakeChanged) {
 			m_Defines = defines;
 			m_UseRayQuery = GetRenderer()->UseRayQuery(settings);
 			m_BindingSets.fill(nullptr);
@@ -67,11 +83,15 @@ namespace Pass
 	void PathTracing::CreateBindingLayout()
 	{
 		nvrhi::BindingLayoutDesc globalBindingLayoutDesc;
-		globalBindingLayoutDesc.visibility = m_UseRayQuery ? nvrhi::ShaderType::Compute : nvrhi::ShaderType::AllRayTracing;
+		globalBindingLayoutDesc.visibility = (m_UseRayQuery || m_RemakePipeline) ? nvrhi::ShaderType::Compute : nvrhi::ShaderType::AllRayTracing;
 		globalBindingLayoutDesc.bindings = {
 			nvrhi::BindingLayoutItem::Sampler(0),
 			nvrhi::BindingLayoutItem::Sampler(1),
 			nvrhi::BindingLayoutItem::Sampler(2),
+			nvrhi::BindingLayoutItem::Sampler(3),
+			nvrhi::BindingLayoutItem::VolatileConstantBuffer(4),
+			nvrhi::BindingLayoutItem::Texture_SRV(14),
+			nvrhi::BindingLayoutItem::Texture_SRV(15),
 			nvrhi::BindingLayoutItem::VolatileConstantBuffer(0),
 			nvrhi::BindingLayoutItem::VolatileConstantBuffer(1),
 			nvrhi::BindingLayoutItem::VolatileConstantBuffer(2),
@@ -155,7 +175,7 @@ namespace Pass
 
 	void PathTracing::CreatePipeline()
 	{
-		if (m_UseRayQuery) {
+		if (m_UseRayQuery || m_RemakePipeline) {
 			CreateComputePipeline();
 		} else {
 			CreateRayTracingPipeline();
@@ -171,12 +191,12 @@ namespace Pass
 
 		auto device = GetRenderer()->GetDevice();
 
-		auto rayGenLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/PathTracing/RayGeneration.hlsl", defines);
-		auto missLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/Miss.hlsl", commonDefines);
-		auto hitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/ClosestHit.hlsl", commonDefines);
-		auto anyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/AnyHit.hlsl", commonDefines);
-		auto shadowMissLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/ShadowMiss.hlsl", commonDefines);
-		auto shadowAnyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/ShadowAnyHit.hlsl", commonDefines);
+		auto rayGenLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/PathTracing/RayGeneration.hlsl", defines);
+		auto missLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/Miss.hlsl", commonDefines);
+		auto hitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ClosestHit.hlsl", commonDefines);
+		auto anyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/AnyHit.hlsl", commonDefines);
+		auto shadowMissLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowMiss.hlsl", commonDefines);
+		auto shadowAnyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowAnyHit.hlsl", commonDefines);
 
 		nvrhi::rt::PipelineDesc pipelineDesc;
 		pipelineDesc.shaders = {
@@ -259,7 +279,15 @@ namespace Pass
 
 		auto device = GetRenderer()->GetDevice();
 
-		auto rayGenBlob = ShaderCache::GetShader(L"data/shaders/raytracing/PathTracing/RayGeneration.hlsl", defines, ShaderStage::Compute);
+		// [remake] свой трейсер: тот же контракт регистров, entry Main, без upstream-дефайнов
+		const wchar_t* shaderPath = L"data/shaders/old/raytracing/PathTracing/RayGeneration.hlsl";
+		if (m_RemakePipeline) {
+			shaderPath = L"data/shaders/pathtracer/RemakePathTracing.hlsl";
+			defines.clear();
+		}
+		auto rayGenBlob = ShaderCache::GetShader(shaderPath, defines, ShaderStage::Compute, L"Main");
+		if (!rayGenBlob)
+			return;
 		outShader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, rayGenBlob->GetBufferPointer(), rayGenBlob->GetBufferSize());
 
 		if (!outShader)
@@ -283,6 +311,11 @@ namespace Pass
 
 	void PathTracing::CreateComputePipeline()
 	{
+		if (m_RemakePipeline) {
+			// [remake] один проход, reference mode
+			CreateComputePipelineForMode(0, m_ComputeShader, m_ComputePipeline);
+			return;
+		}
 		if (m_UseStablePlanes) {
 			// BUILD mode (mode 1)
 			CreateComputePipelineForMode(1, m_BuildComputeShader, m_BuildComputePipeline);
@@ -316,6 +349,10 @@ namespace Pass
 			nvrhi::BindingSetItem::Sampler(0, m_LinearWrapSampler),
 			nvrhi::BindingSetItem::Sampler(1, m_LinearClampSampler),
 			nvrhi::BindingSetItem::Sampler(2, m_PointWrapSampler),
+			nvrhi::BindingSetItem::Sampler(3, m_Atmosphere->GetSkyViewSampler()),
+			nvrhi::BindingSetItem::ConstantBuffer(4, m_Atmosphere->GetAtmosphereBuffer()),
+			nvrhi::BindingSetItem::Texture_SRV(14, m_Atmosphere->GetSkyViewLUT()),
+			nvrhi::BindingSetItem::Texture_SRV(15, m_Atmosphere->GetTransmittanceLUT()),
 			nvrhi::BindingSetItem::ConstantBuffer(0, scene->GetCameraBuffer()),
 			nvrhi::BindingSetItem::ConstantBuffer(1, m_SceneTLAS->GetRaytracingBuffer()),
 			nvrhi::BindingSetItem::ConstantBuffer(2, scene->GetFeatureBuffer()),		

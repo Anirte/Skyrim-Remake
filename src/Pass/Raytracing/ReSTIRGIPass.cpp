@@ -106,10 +106,10 @@ namespace Pass::Raytracing
 			}
 		};
 
-		createPipeline(L"data/shaders/raytracing/RTXDI/ReSTIRGI/GITemporalResampling.hlsl", "temporal resampling", m_TemporalShader, m_TemporalPipeline);
-		createPipeline(L"data/shaders/raytracing/RTXDI/ReSTIRGI/GISpatialResampling.hlsl", "spatial resampling", m_SpatialShader, m_SpatialPipeline);
-		createPipeline(L"data/shaders/raytracing/RTXDI/ReSTIRGI/GIFusedResampling.hlsl", "fused spatiotemporal resampling", m_FusedShader, m_FusedPipeline);
-		createPipeline(L"data/shaders/raytracing/RTXDI/ReSTIRGI/GIFinalShading.hlsl", "final shading", m_FinalShadingShader, m_FinalShadingPipeline);
+		createPipeline(L"data/shaders/old/raytracing/RTXDI/ReSTIRGI/GITemporalResampling.hlsl", "temporal resampling", m_TemporalShader, m_TemporalPipeline);
+		createPipeline(L"data/shaders/old/raytracing/RTXDI/ReSTIRGI/GISpatialResampling.hlsl", "spatial resampling", m_SpatialShader, m_SpatialPipeline);
+		createPipeline(L"data/shaders/old/raytracing/RTXDI/ReSTIRGI/GIFusedResampling.hlsl", "fused spatiotemporal resampling", m_FusedShader, m_FusedPipeline);
+		createPipeline(L"data/shaders/old/raytracing/RTXDI/ReSTIRGI/GIFinalShading.hlsl", "final shading", m_FinalShadingShader, m_FinalShadingPipeline);
 	}
 
 	void ReSTIRGIPass::ResolutionChanged(uint2 resolution)

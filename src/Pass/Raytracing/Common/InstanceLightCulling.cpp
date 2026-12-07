@@ -53,7 +53,7 @@ namespace Pass
 		auto device = GetRenderer()->GetDevice();
 
 		winrt::com_ptr<IDxcBlob> shaderBlob;
-		ShaderUtils::CompileShader(shaderBlob, L"data/shaders/InstanceLightCulling.hlsl", {}, ShaderStage::Compute);
+		ShaderUtils::CompileShader(shaderBlob, L"data/shaders/old/InstanceLightCulling.hlsl", {}, ShaderStage::Compute);
 		if (!shaderBlob)
 			return;
 

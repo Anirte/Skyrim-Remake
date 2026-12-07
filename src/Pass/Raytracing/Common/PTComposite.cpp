@@ -67,7 +67,7 @@ namespace Pass::Common
 		auto defines = Util::Shader::GetDXCDefines(m_Defines);
 
 		winrt::com_ptr<IDxcBlob> shaderBlob;
-		ShaderUtils::CompileShader(shaderBlob, L"data/shaders/PTComposite.hlsl", defines, ShaderStage::Compute);
+		ShaderUtils::CompileShader(shaderBlob, L"data/shaders/old/PTComposite.hlsl", defines, ShaderStage::Compute);
 
 		if (!shaderBlob)
 			return;

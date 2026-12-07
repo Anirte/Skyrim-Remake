@@ -18,6 +18,7 @@ namespace Util
 		struct NightLights
 		{
 			bool SunBelowHorizon = false;
+			float3 SunDirection = { 0.0f, 0.0f, -1.0f };  // Unit vector from the scene towards the true sun
 			MoonLight Masser;
 			MoonLight Secunda;
 		};

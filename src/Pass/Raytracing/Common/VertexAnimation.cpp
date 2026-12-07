@@ -39,7 +39,7 @@ namespace Pass
 
 		auto makePipeline = [&](const wchar_t* entryPointW, const char* entryPoint, nvrhi::ShaderHandle& shader, nvrhi::ComputePipelineHandle& pipeline) {
 			winrt::com_ptr<IDxcBlob> shaderBlob;
-			ShaderUtils::CompileShader(shaderBlob, L"data/shaders/VertexAnimation.hlsl", {}, ShaderStage::Compute, entryPointW);
+			ShaderUtils::CompileShader(shaderBlob, L"data/shaders/old/VertexAnimation.hlsl", {}, ShaderStage::Compute, entryPointW);
 			if (!shaderBlob)
 				return;
 

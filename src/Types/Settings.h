@@ -22,6 +22,7 @@ struct GeneralSettings
 	Denoiser Denoiser = Denoiser::NRD_Reblur;
 	Mode Mode = Mode::None;
 	bool RaytracedShadows = false;
+	bool RemakePipeline = false;  // [remake] свой compute path tracer вместо upstream RayGeneration
 };
 
 enum class RussianRoulette
@@ -178,7 +179,7 @@ struct LightingSettings
 	float Emissive = 1.0f;
 	float Effect = 1.0f;
 	float Sky = 1.0f;
-	CelestialColorMode CelestialColors = CelestialColorMode::Default;
+	CelestialColorMode CelestialColors = CelestialColorMode::Hue;
 };
 
 struct SHaRCSettings

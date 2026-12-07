@@ -169,7 +169,7 @@ namespace Pass::Raytracing::Common
 		auto defines = Util::Shader::GetDXCDefines(m_Defines);
 		defines.emplace_back(L"USE_RAY_QUERY", L"1");
 
-		auto rayGenBlob = ShaderCache::GetShader(L"data/shaders/raytracing/GlobalIllumination/RayGeneration.hlsl", defines, ShaderStage::Compute);
+		auto rayGenBlob = ShaderCache::GetShader(L"data/shaders/old/raytracing/GlobalIllumination/RayGeneration.hlsl", defines, ShaderStage::Compute);
 		if (!rayGenBlob) {
 			logger::error("SHaRCGI::CreateUpdateComputePipeline - Failed to compile update shader.");
 			return;
@@ -206,17 +206,17 @@ namespace Pass::Raytracing::Common
 
 		auto device = GetRenderer()->GetDevice();
 
-		auto rayGenLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/GlobalIllumination/RayGeneration.hlsl", defines);
+		auto rayGenLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/GlobalIllumination/RayGeneration.hlsl", defines);
 		if (!rayGenLib) {
 			logger::error("SHaRCGI::CreateUpdateRayTracingPipeline - Failed to compile ray gen library.");
 			return;
 		}
 
-		auto missLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/Miss.hlsl", commonDefines);
-		auto hitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/ClosestHit.hlsl", commonDefines);
-		auto anyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/AnyHit.hlsl", defines);
-		auto shadowMissLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/ShadowMiss.hlsl", commonDefines);
-		auto shadowAnyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/raytracing/Common/ShadowAnyHit.hlsl", defines);
+		auto missLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/Miss.hlsl", commonDefines);
+		auto hitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ClosestHit.hlsl", commonDefines);
+		auto anyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/AnyHit.hlsl", defines);
+		auto shadowMissLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowMiss.hlsl", commonDefines);
+		auto shadowAnyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowAnyHit.hlsl", defines);
 
 		nvrhi::rt::PipelineDesc pipelineDesc;
 
@@ -314,7 +314,7 @@ namespace Pass::Raytracing::Common
 		};
 
 		winrt::com_ptr<IDxcBlob> rayGenBlob;
-		ShaderUtils::CompileShader(rayGenBlob, L"data/shaders/SharcResolve.hlsl", defines, ShaderStage::Compute);
+		ShaderUtils::CompileShader(rayGenBlob, L"data/shaders/old/SharcResolve.hlsl", defines, ShaderStage::Compute);
 		m_ResolvePass.m_ComputeShader = device->createShader({ nvrhi::ShaderType::Compute, "SHaRC Resolve Shader", "Main" }, rayGenBlob->GetBufferPointer(), rayGenBlob->GetBufferSize());
 
 		auto pipelineDesc = nvrhi::ComputePipelineDesc()

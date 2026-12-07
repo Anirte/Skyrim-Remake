@@ -7,12 +7,15 @@
 #include "Host/Bootstrap.h"
 #include "Host/D3D11On12.h"
 #include "Host/PerfMenu.h"
+#include "Host/PerfStats.h"
+#include "ShaderCache.h"
 
 #include "Types/RE/RE.h"
 
 #if defined(SKYRIM)
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <chrono>
 #include <ctime>
@@ -36,6 +39,145 @@ namespace
 	std::string SafeCString(const char* a_text)
 	{
 		return a_text ? std::string(a_text) : std::string();
+	}
+
+	// MCP-side gameplay pause (bridge "pause" command). Independent of PerfMenu's own pause: the
+	// engine keeps rendering frames, only the simulation freezes, so the idle/vanity camera cannot
+	// kick in while an automated session is not testing anything.
+	bool g_mcpPaused = false;
+
+	// Telemetry for the survival-prompt auto-answer, so an automated run can tell whether the dialog
+	// ever appeared and how it was resolved.
+	std::string g_lastSurvivalAnswer;
+	std::uint32_t g_survivalAnswers = 0;
+
+	bool IsInMenuOrLoading()
+	{
+		if (auto* ui = RE::UI::GetSingleton()) {
+			return ui->IsMenuOpen(RE::MainMenu::MENU_NAME) ||
+				ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) ||
+				ui->IsMenuOpen(RE::FaderMenu::MENU_NAME);
+		}
+		return true;
+	}
+
+	void ReleaseMcpPause()
+	{
+		if (!g_mcpPaused) {
+			return;
+		}
+		if (auto* ui = RE::UI::GetSingleton()) {
+			if (ui->numPausesGame > 0) {
+				--ui->numPausesGame;
+			}
+		}
+		g_mcpPaused = false;
+	}
+
+	// The engine counts PlayerCamera::idleTimer down while the player stands still and then switches
+	// to the orbiting vanity camera. Resetting the countdown every bridge tick keeps the normal view.
+	void ResetIdleCameraTimer()
+	{
+		if (auto* camera = RE::PlayerCamera::GetSingleton()) {
+			camera->GetRuntimeData2().idleTimer = 0.0f;
+			camera->GetRuntimeData2().allowAutoVanityMode = false;
+		}
+	}
+
+	// ---------------------------------------------------------------------------
+	// Message-box auto-answer (the "Survival Mode?" prompt blocks unattended save loads).
+	//
+	// Skyrim consumes the keyboard in DirectInput/raw input, so the WM_KEYDOWN messages posted by the
+	// `key`/`dismiss_popups` commands never reach the game — only the Scaleform menu sees its own
+	// input. So answer the dialog from the inside instead: CommonLibSSE-NG exposes the engine's
+	// message-box queue, and MessageBoxMenu::SelectOption pops the current message, hides the menu
+	// and runs the dialog's own IMessageBoxCallback — exactly what a click on the button does.
+	//
+	// Encoding caveat: the dialog strings come back in the ANSI codepage of the game's UI language
+	// (CP1251 for the Russian localisation), while this source file is UTF-8 and the project compiles
+	// without /utf-8. A literal Cyrillic string here is therefore not guaranteed to be in either
+	// encoding, so every pattern below is spelled out as explicit bytes for both encodings.
+	std::string ToLowerCopy(std::string_view a_text)
+	{
+		std::string result;
+		result.reserve(a_text.size());
+		for (const char ch : a_text) {
+			result.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 32) : ch);
+		}
+		return result;
+	}
+
+	// "survival" in English, plus "выживан" in the two encodings the dialog can arrive in.
+	bool IsSurvivalPrompt(const std::string& a_lowerBody)
+	{
+		static constexpr std::string_view kPatterns[] = {
+			"survival"sv,
+			"\xe2\xfb\xe6\xe8\xe2\xe0\xed"sv,               // CP1251
+			"\xd0\xb2\xd1\x8b\xd0\xb6\xd0\xb8\xd0\xb2\xd0\xb0\xd0\xbd"sv, // UTF-8
+		};
+		for (const auto& pattern : kPatterns) {
+			if (a_lowerBody.find(pattern) != std::string::npos) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// "No" / "Нет" (both encodings). Matched as a whole label, so a button that merely mentions the
+	// word is not clicked.
+	bool IsDeclineLabel(const std::string& a_lowerLabel)
+	{
+		static constexpr std::string_view kLabels[] = {
+			"no"sv,
+			"no, thanks"sv,
+			"no thanks"sv,
+			"\xed\xe5\xf2"sv,                               // CP1251 "нет"
+			"\xd0\xbd\xd0\xb5\xd1\x82"sv,                   // UTF-8 "нет"
+			"\xed\xe5\xf2, \xf1\xef\xe0\xf1\xe8\xe1\xe0"sv, // CP1251 "нет, спасибо"
+			"\xd0\xbd\xd0\xb5\xd1\x82, \xd1\x81\xd0\xbf\xd0\xb0\xd1\x81\xd0\xb8\xd0\xb1\xd0\xb0"sv, // UTF-8
+		};
+		for (const auto& label : kLabels) {
+			if (a_lowerLabel == label) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Answers the survival-mode prompt with "No". Returns what happened, or an empty string when the
+	// dialog on screen is not the survival prompt (never auto-click a foreign message box). The
+	// vanilla prompt is [Yes, No], so if the decline label is not recognised (another UI language)
+	// the last button is taken — for this dialog the right-hand button is always the refusal.
+	std::string AutoAnswerSurvivalPrompt()
+	{
+		auto* data = RE::MessageBoxMenu::GetCurrentMessageBoxData();
+		if (!data) {
+			return {};
+		}
+
+		const std::string lowerBody = ToLowerCopy(SafeCString(data->bodyText.c_str()));
+		if (!IsSurvivalPrompt(lowerBody)) {
+			return {};
+		}
+
+		const auto count = static_cast<std::int32_t>(data->buttonText.size());
+		if (count <= 0) {
+			return std::format("survival prompt has no buttons");
+		}
+
+		std::int32_t chosen = count - 1;  // fallback: right-hand button
+		const char* how = "last button";
+		for (std::int32_t index = 0; index < count; ++index) {
+			const auto& button = data->buttonText[static_cast<std::size_t>(index)];
+			if (IsDeclineLabel(ToLowerCopy(SafeCString(button.c_str())))) {
+				chosen = index;
+				how = "decline label";
+				break;
+			}
+		}
+
+		RE::MessageBoxMenu::SelectOption(chosen);
+		return std::format("answered button {} of {} as {}", chosen, count, how);
 	}
 }
 
@@ -128,6 +270,27 @@ void McpBridge::TickOnMainThread()
 	// Step 3 of dropping CS: when Community Shaders is absent, CERT initializes itself here.
 	Host::Bootstrap::TryStart();
 
+	ResetIdleCameraTimer();
+
+	// Never hold the MCP pause across a loading screen or the main menu (same rule as PerfMenu).
+	if (g_mcpPaused && IsInMenuOrLoading()) {
+		ReleaseMcpPause();
+	}
+
+	// The survival-mode dialog appears while a save is loading and blocks the game for unattended
+	// runs, so refuse it as soon as the bridge sees it.
+	if (DeveloperSettings::Get().mcpAutoAnswerSurvival) {
+		if (const auto answer = AutoAnswerSurvivalPrompt(); !answer.empty()) {
+			logger::info("[MCP] survival prompt: {}", answer);
+			g_lastSurvivalAnswer = answer;
+			g_survivalAnswers++;
+		}
+	}
+
+	// Backend metrics for MCP without an overlay or a screenshot: keep per-pass CPU/GPU timings
+	// flowing while the game renders (Host::Perf::Publish only runs with timings enabled).
+	Host::Perf::SetStatsEnabled(true);
+
 	WriteLines(m_StatusPath, BuildStatusLines());
 
 	std::vector<std::filesystem::path> commands;
@@ -213,6 +376,11 @@ std::vector<std::string> McpBridge::BuildStatusLines() const
 	RE::TESObjectCELL* cell = player ? player->GetParentCell() : nullptr;
 
 	lines.push_back(std::format("inGame={}", (player && cell) ? 1 : 0));
+	lines.push_back(std::format("paused={}", g_mcpPaused ? 1 : 0));
+	lines.push_back(std::format("survivalAnswers={}", g_survivalAnswers));
+	if (!g_lastSurvivalAnswer.empty()) {
+		lines.push_back(std::format("lastSurvivalAnswer={}", g_lastSurvivalAnswer));
+	}
 	lines.push_back(std::format("cellID=0x{:08X}", cell ? cell->GetFormID() : 0u));
 	lines.push_back(std::format("cellEditorID={}", cell ? SafeCString(cell->GetFormEditorID()) : std::string()));
 	lines.push_back(std::format("cellName={}", cell ? SafeCString(cell->GetFullName()) : std::string()));
@@ -285,6 +453,154 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 
 	if (a_name == "ping" || a_name == "status") {
 		WriteResponse(a_commandPath, true, BuildStatusLines());
+		return;
+	}
+
+	if (a_name == "perf_stats") {
+		// Backend performance counters: the same Perf::Snapshot the in-game overlay draws, so
+		// automated measurements never need to read numbers off a screenshot. Optional first
+		// argument enables/disables timing collection (left on by the bridge tick).
+		if (!a_args.empty()) {
+			Host::Perf::SetStatsEnabled(std::atoi(a_args.front().c_str()) != 0);
+		}
+		const auto snapshot = Host::Perf::Get();
+		std::vector<std::string> lines{
+			std::format("valid={}", snapshot.valid ? 1 : 0),
+			std::format("statsEnabled={}", Host::Perf::StatsEnabled() ? 1 : 0),
+			std::format("frameIndex={}", snapshot.frameIndex),
+			std::format("frameGpuMs={:.3f}", snapshot.frameGpuMs),
+			std::format("frameCpuMs={:.3f}", snapshot.frameCpuMs),
+			std::format("gpuFps={:.1f}", snapshot.frameGpuMs > 0.0f ? 1000.0f / snapshot.frameGpuMs : 0.0f),
+			std::format("bounces={}", snapshot.bounces),
+			std::format("spp={}", snapshot.samplesPerPixel),
+			std::format("denoiser={}", snapshot.denoiser),
+			std::format("lightsActive={}", snapshot.lightsActive),
+			std::format("lightsWritten={}", snapshot.lightsWritten),
+			std::format("shadowLights={}", snapshot.shadowLights),
+			std::format("updateLightsMs={:.3f}", snapshot.updateLightsMs),
+		};
+		float totalCpu = 0.0f;
+		float totalGpu = 0.0f;
+		for (const auto& pass : snapshot.passes) {
+			totalCpu += pass.cpuMs;
+			totalGpu += pass.gpuMs;
+			// key=value with the pass name inside the key: "pass.PathTracing=10.213|0.512" (GPU|CPU ms).
+			lines.push_back(std::format("pass.{}={:.3f}|{:.3f}", pass.name, pass.gpuMs, pass.cpuMs));
+		}
+		lines.push_back(std::format("passesTotalGpuMs={:.3f}", totalGpu));
+		lines.push_back(std::format("passesTotalCpuMs={:.3f}", totalCpu));
+
+		const auto tm = Host::D3D11On12::GetToneMapTelemetry();
+		lines.push_back(std::format("tmAvgLuma={:.4f}", tm.avgLuminance));
+		lines.push_back(std::format("tmTargetEV={:.2f}", tm.targetEV));
+		lines.push_back(std::format("tmAdaptedEV={:.2f}", tm.adaptedEV));
+		lines.push_back(std::format("tmGain={:.2f}", tm.appliedExposure));
+		lines.push_back(std::format("tmMode={}", tm.tonemapMode));
+		lines.push_back(std::format("tmAutoExposure={}", tm.autoExposure ? 1 : 0));
+
+		const auto warmup = Host::Bootstrap::GetWarmupProgress();
+		lines.push_back(std::format("warmupActive={}", warmup.active ? 1 : 0));
+		lines.push_back(std::format("warmupFinished={}", warmup.finished ? 1 : 0));
+		lines.push_back(std::format("warmupCompleted={}", warmup.completed));
+		lines.push_back(std::format("warmupTotal={}", warmup.total));
+		lines.push_back(std::format("warmupBgActive={}", warmup.bgActive ? 1 : 0));
+		lines.push_back(std::format("warmupBgCompleted={}", warmup.bgCompleted));
+		lines.push_back(std::format("warmupBgTotal={}", warmup.bgTotal));
+		lines.push_back(std::format("warmupElapsedSeconds={:.1f}", warmup.elapsedSeconds));
+		lines.push_back(std::format("warmupCurrent={}", warmup.currentLabel));
+		WriteResponse(a_commandPath, true, lines);
+		return;
+	}
+
+	if (a_name == "shader_stats") {
+		// Backend shader-cache/warmup counters (session totals), straight from ShaderCache.
+		ShaderCache::Stats stats{};
+		ShaderCache::GetStats(stats);
+		const auto warmup = Host::Bootstrap::GetWarmupProgress();
+		WriteResponse(a_commandPath, true, {
+			std::format("memoryHits={}", stats.memoryHits),
+			std::format("diskHits={}", stats.diskHits),
+			std::format("preprocessRuns={}", stats.preprocessRuns),
+			std::format("compiles={}", stats.compiles),
+			std::format("preprocessMs={:.1f}", stats.preprocessMs),
+			std::format("compileMs={:.1f}", stats.compileMs),
+			std::format("warmupActive={}", warmup.active ? 1 : 0),
+			std::format("warmupFinished={}", warmup.finished ? 1 : 0),
+			std::format("warmupCompleted={}", warmup.completed),
+			std::format("warmupTotal={}", warmup.total),
+			std::format("warmupBgActive={}", warmup.bgActive ? 1 : 0),
+			std::format("warmupBgCompleted={}", warmup.bgCompleted),
+			std::format("warmupBgTotal={}", warmup.bgTotal),
+			std::format("warmupElapsedSeconds={:.1f}", warmup.elapsedSeconds),
+			std::format("warmupCurrent={}", warmup.currentLabel),
+		});
+		return;
+	}
+
+	if (a_name == "pause") {
+		// Freeze the simulation while automated work is not testing the game (frames keep rendering).
+		// "pause 1" only pauses during active gameplay, never MainMenu/LoadingMenu; "pause 0" resumes.
+		const bool want = a_args.empty() ? true : std::atoi(a_args.front().c_str()) != 0;
+		std::string reason;
+		if (want && !g_mcpPaused) {
+			if (Host::PerfMenu::IsVisible()) {
+				reason = "menu open (PerfMenu already pauses the game)";
+			} else if (IsInMenuOrLoading()) {
+				reason = "main menu or loading screen";
+			} else if (auto* ui = RE::UI::GetSingleton()) {
+				++ui->numPausesGame;
+				g_mcpPaused = true;
+			}
+		} else if (!want) {
+			ReleaseMcpPause();
+		}
+		std::vector<std::string> lines{ std::format("paused={}", g_mcpPaused ? 1 : 0) };
+		if (!reason.empty()) {
+			lines.push_back("reason=" + reason);
+		}
+		WriteResponse(a_commandPath, true, lines);
+		return;
+	}
+
+	if (a_name == "nudge_camera") {
+		// Anti-idle nudge for external keep-alives: reset the vanity-camera countdown and rotate the
+		// view by one small step (default 0.02 rad, alternating direction; optional argument = radians,
+		// sign selects the side). Position is untouched, so framing stays the same for screenshots.
+		ResetIdleCameraTimer();
+
+		static bool s_nudgeLeft = true;
+		const float magnitude = a_args.empty() ? 0.02f : std::fabs(static_cast<float>(std::atof(a_args.front().c_str())));
+		const float delta = magnitude * (s_nudgeLeft ? 1.0f : -1.0f);
+		s_nudgeLeft = !s_nudgeLeft;
+
+		bool moved = false;
+		if (auto* camera = RE::Main::WorldRootCamera()) {
+			// Same transform the render adapter reads (world.rotate columns are [-forward, up, right]).
+			// Pre-multiplying a Z rotation yaws the view around the world vertical axis in both first
+			// and third person, whatever pitch/roll the camera currently has.
+			RE::NiMatrix3 yaw;
+			yaw.MakeZRotation(delta);
+			camera->local.rotate = yaw * camera->local.rotate;
+			camera->world.rotate = yaw * camera->world.rotate;
+			moved = true;
+		}
+
+		// Keep the player heading in sync so the engine does not interpolate the view back on the
+		// next camera update (third person derives the camera from the actor angles).
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			if (player->GetParentCell()) {
+				RE::NiPoint3 angle = player->GetAngle();
+				angle.z += delta;
+				player->SetAngle(angle);
+				moved = true;
+			}
+		}
+
+		WriteResponse(a_commandPath, true, {
+			std::format("nudged={}", moved ? 1 : 0),
+			std::format("deltaRad={:.4f}", delta),
+			"idleTimer=0",
+		});
 		return;
 	}
 
@@ -419,7 +735,26 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 			return;
 		}
 
-		// dismiss_popups: Enter is what Skyrim message boxes accept for their default button.
+		// dismiss_popups: Skyrim reads the keyboard in DirectInput, so WM_KEYDOWN never reaches the
+		// Scaleform menus. Answer a message box through its own button callback instead (decline
+		// label first, else the last/right button — Enter would activate the *default* button, which
+		// for the survival prompt is "Yes"). Non-message-box dialogs still get the posted Enter.
+		if (auto* messageData = RE::MessageBoxMenu::GetCurrentMessageBoxData()) {
+			const auto count = static_cast<std::int32_t>(messageData->buttonText.size());
+			std::int32_t chosen = count > 0 ? count - 1 : 0;
+			for (std::int32_t index = 0; index < count; ++index) {
+				const auto& button = messageData->buttonText[static_cast<std::size_t>(index)];
+				if (IsDeclineLabel(ToLowerCopy(SafeCString(button.c_str())))) {
+					chosen = index;
+					break;
+				}
+			}
+			if (count > 0) {
+				RE::MessageBoxMenu::SelectOption(chosen);
+				WriteResponse(a_commandPath, true, { std::format("dismissed=messagebox button {} of {}", chosen, count) });
+				return;
+			}
+		}
 		postKey(VK_RETURN);
 		WriteResponse(a_commandPath, true, { "dismissed=enter" });
 		return;

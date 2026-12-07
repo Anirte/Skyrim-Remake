@@ -1,0 +1,50 @@
+# Remake — собственный шейдерный стек Skyrim PT
+
+Решение от 2026-12-08: проект — **форк-ремейк**, ребейз на upstream CERT больше не приоритет
+(старое правило «не трогать чужие файлы» из UPSTREAM_FILES.md отменено этим решением).
+
+## Раскладка (каноническая)
+
+```
+CreationEngineRaytracing/
+  shaders/
+    old/            ← ВЕСЬ upstream CERT (Gistix/Jiaye/merge): include/, raytracing/, *.hlsl
+    surface/        ← НАШ Э1: RemakeSurface.hlsli (контракт), RemakeSurfaceAdapter.hlsli (мост)
+    pathtracer/     ← НАШ Э2: RemakePathTracing.hlsl + BSDF/Geometry/Material/Sampling
+    atmosphere/     ← НАША атмосфера Hillaire: LUT-пассы + SkyHemisphere
+    include/        ← НАШ RemakeConfig.hlsli
+    Tonemap.hlsl, PreviewComposite.hlsl  ← НАШИ пост-шейдеры (корень)
+  docs/             ← документация ремейка (E0/E1-аудиты, TECH-2026, этот файл)
+  src/Remake/       ← НАШ C++: Extract (слой решений поверх CommonLib)
+  src/Core, src/Pass, src/Host, ... ← C++ CERT: extraction-слой оставляем и наращиваем
+```
+
+## Правила
+
+1. **Не копировать** код из `shaders/old/` и CS — свои шейдеры пишутся с нуля.
+   Из old/ разрешены только *контракты данных* (`interop/*.hlsli`) и форматы буферов.
+2. Каждый наш файл: шапка `// [remake] <этап>`. Правки в C++ CERT — с тегом `// [remake]`.
+3. Include-корни DXC (`ShaderUtils.cpp`): `Data/shaders` + `Data/shaders/old` —
+   внутренние include upstream (`include/...`, `raytracing/...`) работают без правок.
+   Наши шейдеры включают друг друга от корня: `pathtracer/...`, `surface/...`, `include/RemakeConfig.hlsli`.
+4. Загрузка: пути `data/shaders/old/...` (upstream), `data/shaders/<наши>/...`.
+   Кэш шейдеров хэширует путь+контент — после переноса ключи сменились, кэш пересоберётся сам.
+5. Деплой: `deploy_cert.ps1` зеркалит `shaders\*` в мод — раскладка повторяется в `Data/Shaders`.
+
+## Когда отказываемся от CERT (рендер-части)
+
+- **Конец Э2**: наш pathtracer+composite дают паритет (±5% luma/G-R) и FPS ≥ 70 на эталонных
+  ракурсах → `shaders/old/` перестаёт использоваться рантаймом (кроме утилит Skinning/VertexAnimation).
+- **Э3/Э4** (meshlets/воксели): наши источники геометрии; утилиты скининга переписываются.
+- **Э5**: физическое удаление `shaders/old/` и мёртвых пассов из C++.
+- C++ extraction (`src/Core`, `Scene`, `Hooks`, `Host`) **не удаляется** — это мост к движку,
+  аудируется и наращивается (см. docs/E1-layer1-inventory.md).
+
+## Статус
+
+- Э0 ✅ каркас, аудиты, флаг
+- Э1 ✅ контракт поверхности + адаптер + C++ RemakeExtract (собран в DLL)
+- Э2 🟡 RemakePathTracing.hlsl компилируется (DXC cs_6_6, exit 0): compute + inline RayQuery,
+  GGX/Kulla-Conty, небо из SkyView LUT на промахе; осталось: C++-пасс-диспатч + переключение
+  в меню + регрессия против old/
+- Э6–Э9 ⬜ погода/деформация/vertex-paint (план: weather-surfaces)

@@ -59,6 +59,7 @@ void DeveloperSettings::Load()
 
 	mcpEnabled = getInt(L"Mcp", L"Enabled", 1) != 0;
 	mcpPollIntervalMs = getInt(L"Mcp", L"PollIntervalMs", 100);
+	mcpAutoAnswerSurvival = getInt(L"Mcp", L"AutoAnswerSurvival", 1) != 0;
 
 	filterFakeLights = getInt(L"Lights", L"FilterFakeLights", 1) != 0;
 	unlimitedShadowLights = getInt(L"Lights", L"UnlimitedShadowLights", 1) != 0;
@@ -85,7 +86,7 @@ void DeveloperSettings::Load()
 
 	logger::info(
 		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} perfMenu={} mcp={} pollMs={} "
-		"filterFake={} fallbackISL={} debugCull={} ambientPermille={} exposurePermille={} gamePresent={} cullParticles={} previewFullscreen={}",
+		"autoAnswerSurvival={} filterFake={} fallbackISL={} debugCull={} ambientPermille={} exposurePermille={} gamePresent={} cullParticles={} previewFullscreen={}",
 		stl::utf16_to_utf8(iniPath).value_or("<unicode error>"),
 		lightStatsEnabled,
 		lightStatsLogIntervalFrames,
@@ -95,6 +96,7 @@ void DeveloperSettings::Load()
 		perfMenu,
 		mcpEnabled,
 		mcpPollIntervalMs,
+		mcpAutoAnswerSurvival,
 		filterFakeLights,
 		fallbackISL,
 		debugCull,

@@ -118,9 +118,35 @@ namespace Util
 			if (!sky || !sky->root || sky->mode.get() != RE::Sky::Mode::kFull)
 				return false;
 
+			// The engine's sun node is driven by the culled sky pass; at night it can stay frozen at
+			// its last daytime transform, so "sunOffset.z < 0" never becomes true and the moons are
+			// never evaluated. Compute the sun elevation analytically from the climate's sunrise/
+			// sunset hours instead, keeping the engine azimuth (the sun travels a fixed plane).
+			constexpr float kPi = 3.14159265358979f;
+			const float gameHour = std::fmod(sky->currentGameHour, 24.0f);
+			const float sunriseBegin = sky->GetSunriseBegin();
+			const float sunsetEnd = sky->GetSunsetEnd();
+			const float dayLength = std::fmod(sunsetEnd - sunriseBegin + 24.0f, 24.0f);
+
+			// sin(pi*t) across the daylight window: 0 at sunrise/sunset, +1 at solar noon.
+			float sunElevSin = -1.0f;
+			if (dayLength > 1e-3f) {
+				const float t = std::fmod(gameHour - sunriseBegin + 24.0f, 24.0f) / dayLength;
+				if (t >= 0.0f && t <= 1.0f)
+					sunElevSin = std::sin(kPi * t);
+			}
+			out.SunBelowHorizon = sunElevSin <= 0.0f;
+
 			if (sky->sun && sky->sun->root) {
 				const auto sunOffset = sky->sun->root->world.translate - sky->root->world.translate;
-				out.SunBelowHorizon = sunOffset.z < 0.0f;
+				float3 engineSun = Util::Math::Float3(sunOffset);
+				if (engineSun.LengthSquared() > 1e-6f) {
+					engineSun.Normalize();
+					// Keep the engine azimuth, use the analytic elevation.
+					const float horizLen = std::sqrt(std::max(engineSun.x * engineSun.x + engineSun.y * engineSun.y, 1e-6f));
+					const float cosElev = std::sqrt(std::max(1.0f - sunElevSin * sunElevSin, 0.0f));
+					out.SunDirection = { engineSun.x / horizLen * cosElev, engineSun.y / horizLen * cosElev, sunElevSin };
+				}
 			}
 
 			if (!out.SunBelowHorizon)

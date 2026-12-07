@@ -27,6 +27,14 @@ ConstantBuffer<FeatureData>                 Features                    : regist
 ConstantBuffer<SHaRCData>                   SHaRC                       : register(b3);
 #endif
 
+#if !(defined(SHARC) && SHARC_UPDATE)
+#include "interop/AtmosphereData.hlsli"
+ConstantBuffer<AtmosphereData> Atmosphere : register(b4);
+Texture2D<float4> AtmosphereSkyView : register(t14);
+Texture2D<float4> AtmosphereTransmittance : register(t15);
+SamplerState AtmosphereSkyViewSampler : register(s3);
+#endif
+
 #if defined(SHARC) && SHARC_UPDATE
 RWStructuredBuffer<uint64_t>                SharcHashEntriesBuffer      : register(u0);
 RWStructuredBuffer<uint>                    SharcLockBuffer             : register(u1);

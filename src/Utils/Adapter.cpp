@@ -1,4 +1,4 @@
-﻿#include "Adapter.h"
+#include "Adapter.h"
 #include "Constants.h"
 #include "Scene.h"
 
@@ -660,6 +660,40 @@ namespace Util
 				view.m[3][0] = view.m[3][1] = view.m[3][2] = 0.0f;
 				view.m[3][3] = 1.0f;
 
+				// projMat must not come from RendererShadowState: with the engine world pass culled, other
+				// passes (1:1 shadow maps, reflections) periodically overwrite it, so the perspective
+				// flickers and the image squashes when looking up. Rebuild it from the camera frustum.
+				const auto& frustum = worldCamera->GetRuntimeData2().viewFrustum;
+				const float4x4 shadowProj = data.projMat;
+				if (!frustum.bOrtho && frustum.fRight > frustum.fLeft && frustum.fTop > frustum.fBottom && frustum.fFar > frustum.fNear && frustum.fNear > 0.0f) {
+					const float invW = 1.0f / (frustum.fRight - frustum.fLeft);
+					const float invH = 1.0f / (frustum.fTop - frustum.fBottom);
+					const float invDepth = 1.0f / (frustum.fFar - frustum.fNear);
+				
+					float4x4 proj = float4x4::Identity;
+					proj.m[0][0] = 2.0f * invW;
+					proj.m[0][1] = 0.0f;
+					proj.m[0][2] = 0.0f;
+					proj.m[0][3] = 0.0f;
+				
+					proj.m[1][0] = 0.0f;
+					proj.m[1][1] = 2.0f * invH;
+					proj.m[1][2] = 0.0f;
+					proj.m[1][3] = 0.0f;
+				
+					proj.m[2][0] = -(frustum.fRight + frustum.fLeft) * invW;
+					proj.m[2][1] = -(frustum.fTop + frustum.fBottom) * invH;
+					proj.m[2][2] = frustum.fFar * invDepth;
+					proj.m[2][3] = 1.0f;
+				
+					proj.m[3][0] = 0.0f;
+					proj.m[3][1] = 0.0f;
+					proj.m[3][2] = -(frustum.fFar * frustum.fNear) * invDepth;
+					proj.m[3][3] = 0.0f;
+				
+					data.projMat = proj;
+				}
+				
 				const float4x4 viewProj = view * data.projMat;
 				if (!s_hasPreviousCamera) {
 					s_PreviousPosAdjust = cameraPos;
@@ -680,6 +714,12 @@ namespace Util
 					s_loggedCameraSource = true;
 					logger::info("[Adapter] camera source: WorldRootCamera pos=({:.1f},{:.1f},{:.1f}), shadow state pos=({:.1f},{:.1f},{:.1f})",
 						cameraPos.x, cameraPos.y, cameraPos.z, shadowPosAdjust.x, shadowPosAdjust.y, shadowPosAdjust.z);
+					logger::info("[Adapter] viewFrustum: L={:.4f} R={:.4f} T={:.4f} B={:.4f} N={:.4f} F={:.4f} ortho={}",
+						frustum.fLeft, frustum.fRight, frustum.fTop, frustum.fBottom, frustum.fNear, frustum.fFar, frustum.bOrtho);
+					logger::info("[Adapter] proj built: m00={:.4f} m11={:.4f} m22={:.4f} m23={:.4f} m32={:.4f}",
+						data.projMat.m[0][0], data.projMat.m[1][1], data.projMat.m[2][2], data.projMat.m[2][3], data.projMat.m[3][2]);
+					logger::info("[Adapter] shadowProj: m00={:.4f} m11={:.4f} m22={:.4f} m23={:.4f} m32={:.4f}",
+						shadowProj.m[0][0], shadowProj.m[1][1], shadowProj.m[2][2], shadowProj.m[2][3], shadowProj.m[3][2]);
 				}
 			}
 #elif defined(FALLOUT4)

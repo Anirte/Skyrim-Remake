@@ -1,0 +1,56 @@
+#include "atmosphere/AtmosphereCommon.hlsli"
+#include "old/include/Vulkan.hlsli"
+ConstantBuffer<AtmosphereData> Atmosphere : register(b0);
+Texture2D<float4> Transmittance : register(t0);
+Texture2D<float4> MultiScattering : register(t1);
+SamplerState LinearClampSampler : register(s0);
+VK_STORAGE_FORMAT("rgba16f") RWTexture2D<float4> Output : register(u0);
+
+float3 LightSource(float3 p, float r, float3 dir, float2 phase, float3 scatR, float3 scatM)
+{
+    float2 msUV = saturate(float2(0.5+0.5*dot(p,dir)/r, (r-(kPlanetRadiusKm+0.01))/(kAtmosphereRadiusKm-kPlanetRadiusKm-0.02)));
+    float3 ms = MultiScattering.SampleLevel(LinearClampSampler, msUV, 0).rgb;
+    return AtmoDirectTransmission(Transmittance,LinearClampSampler,p,dir)*(scatR*phase.x+scatM*phase.y) + ms*(scatR+scatM);
+}
+
+float2 Phase(float cosTheta) { return float2(RayleighPhase(cosTheta),MiePhaseCornetteShanks(cosTheta)); }
+
+[numthreads(8, 8, 1)]
+void Main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= uint2(192,108))) return;
+    if (Atmosphere.OpenSky == 0) { Output[id.xy] = float4(0,0,0,1); return; }
+    float3 dir = SkyViewUVToDir((id.xy+0.5)/float2(192,108));
+    float3 origin = float3(0,0,kPlanetRadiusKm+Atmosphere.CameraHeightKm);
+    bool ground;
+    float distance = AtmoDistance(origin,dir,ground);
+    float2 solarPhase = Phase(dot(dir,Atmosphere.SunDirection));
+    float2 masserPhase = Phase(dot(dir,Atmosphere.MasserDirection));
+    float2 secundaPhase = Phase(dot(dir,Atmosphere.SecundaDirection));
+    float3 T = 1.0, radiance = 0.0;
+    for (uint i=0; i<32; ++i) {
+        float a = i/32.0, b = (i+1)/32.0;
+        float ds = distance*(b*b-a*a);
+        float3 p = origin+dir*(0.5*distance*(a*a+b*b));
+        float r = length(p);
+        float3 scatR, scatM, ext;
+        SampleMedium(r-kPlanetRadiusKm,Atmosphere.MieScale,scatR,scatM,ext);
+        float3 source = LightSource(p,r,Atmosphere.SunDirection,solarPhase,scatR,scatM);
+        if (Atmosphere.MasserIntensity > 0 && Atmosphere.MasserDirection.z > -0.05)
+            source += Atmosphere.MasserColor*(0.0045*Atmosphere.MasserIntensity)*LightSource(p,r,Atmosphere.MasserDirection,masserPhase,scatR,scatM);
+        if (Atmosphere.SecundaIntensity > 0 && Atmosphere.SecundaDirection.z > -0.05)
+            source += Atmosphere.SecundaColor*(0.0045*Atmosphere.SecundaIntensity)*LightSource(p,r,Atmosphere.SecundaDirection,secundaPhase,scatR,scatM);
+        float3 stepT = exp(-ext*ds);
+        radiance += T*AtmoSegment(ext,ds,stepT)*source;
+        T *= stepT;
+    }
+    // When the ray meets the ground, include its Lambertian solar bounce.
+    if (ground) {
+        float3 up = normalize(origin+dir*distance);
+        radiance += T*kGroundAlbedo/kAtmoPI*saturate(dot(up,Atmosphere.SunDirection))*
+            AtmoDirectTransmission(Transmittance,LinearClampSampler,up*(kPlanetRadiusKm+0.002),Atmosphere.SunDirection);
+    }
+    float3 airglow = float3(0.0005,0.0007,0.0010)*saturate(0.4+0.6*max(dir.z,0.0));
+    airglow *= 1.0-smoothstep(-0.12,0.02,Atmosphere.SunDirection.z);
+    Output[id.xy] = float4(ToWorkingSpace(radiance*Atmosphere.SunIlluminance+airglow,Atmosphere.EnableACEScg),1);
+}

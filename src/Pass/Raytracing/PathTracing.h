@@ -15,6 +15,8 @@
 
 #include "Events/ITLASUpdateListener.h"
 
+namespace Pass::Utility { class Atmosphere; }
+
 namespace Pass
 {
 	class PathTracing : public RenderPass, ITLASUpdateListener
@@ -48,16 +50,18 @@ namespace Pass
 		SceneTLAS* m_SceneTLAS;
 
 		SHaRC* m_SHaRC;
+		Utility::Atmosphere* m_Atmosphere;
 
 		eastl::vector<ShaderDefine> m_Defines;
 
 		eastl::array<bool, Constants::MAX_FRAMES_IN_FLIGHT> m_BindingSetDirty {};
 		bool m_UseStablePlanes = false;  // Toggle for stable planes vs reference mode
 		bool m_UseRestirGI = false;
+	bool m_RemakePipeline = false;  // [remake] Э2: свой трейсер (shaders/pathtracer/RemakePathTracing.hlsl)
 		bool m_UseRayQuery = true;  // Backend snapshot used by the current layout/pipeline (see Renderer::UseRayQuery)
 	public:
 		void SceneTexturesChanged() override { m_BindingSetDirty.fill(true); }
-		PathTracing(Renderer* renderer, SceneTLAS* m_SceneTLAS, SHaRC* sharc);
+		PathTracing(Renderer* renderer, SceneTLAS* m_SceneTLAS, SHaRC* sharc, Utility::Atmosphere* atmosphere);
 
 		virtual void Initialize() override;
 

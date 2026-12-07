@@ -91,8 +91,8 @@ namespace Pass::Raster
 		eastl::vector<DxcDefine> defines = { { L"RASTER", L"" } };
 
 		winrt::com_ptr<IDxcBlob> vertexBlob, pixelBlob;
-		ShaderUtils::CompileShader(vertexBlob, L"data/shaders/WaterNormalsRaster.hlsl", defines, ShaderStage::Vertex, L"MainVS");
-		ShaderUtils::CompileShader(pixelBlob, L"data/shaders/WaterNormalsRaster.hlsl", defines, ShaderStage::Pixel, L"MainPS");
+		ShaderUtils::CompileShader(vertexBlob, L"data/shaders/old/WaterNormalsRaster.hlsl", defines, ShaderStage::Vertex, L"MainVS");
+		ShaderUtils::CompileShader(pixelBlob, L"data/shaders/old/WaterNormalsRaster.hlsl", defines, ShaderStage::Pixel, L"MainPS");
 
 		if (!vertexBlob || !pixelBlob)
 			return;
@@ -101,7 +101,7 @@ namespace Pass::Raster
 		m_PixelShader = device->createShader({ nvrhi::ShaderType::Pixel, "", "MainPS" }, pixelBlob->GetBufferPointer(), pixelBlob->GetBufferSize());
 
 		winrt::com_ptr<IDxcBlob> argsBlob;
-		ShaderUtils::CompileShader(argsBlob, L"data/shaders/WaterNormalsArgs.hlsl", {}, ShaderStage::Compute, L"Main");
+		ShaderUtils::CompileShader(argsBlob, L"data/shaders/old/WaterNormalsArgs.hlsl", {}, ShaderStage::Compute, L"Main");
 		m_ArgsShader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, argsBlob->GetBufferPointer(), argsBlob->GetBufferSize());
 
 		m_ArgsPipeline = device->createComputePipeline(

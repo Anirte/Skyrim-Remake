@@ -27,6 +27,7 @@ public:
 	// [Mcp] file-based remote control used by the external test tooling
 	bool mcpEnabled = true;
 	std::uint32_t mcpPollIntervalMs = 100;
+	bool mcpAutoAnswerSurvival = true;  // refuse the "survival mode?" dialog so unattended runs are not blocked
 
 	// [Lights] iteration 1 light pipeline behaviour
 	bool filterFakeLights = true;       // drop vanilla fake ambient/bounce fills from the renderer

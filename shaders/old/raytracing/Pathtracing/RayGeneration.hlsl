@@ -82,6 +82,23 @@ float3 GetUnderwaterAbsorption()
 #endif
 }
 
+
+#if !(defined(SHARC) && SHARC_UPDATE)
+#include "atmosphere/AtmosphereCommon.hlsli"
+#endif
+
+float3 SamplePrimarySky(float3 dir)
+{
+#if !(defined(SHARC) && SHARC_UPDATE)
+    if (Atmosphere.OpenSky != 0) {
+        float3 sky = AtmosphereSkyView.SampleLevel(AtmosphereSkyViewSampler, DirToSkyViewUV(dir), 0.0f).rgb;
+        sky += EvalCelestialBodies(dir, Atmosphere, AtmosphereTransmittance, ClampSampler);
+        return sky * Raytracing.Sky;
+    }
+#endif
+    return SampleSky(SkyHemisphere, dir) * Raytracing.Sky;
+}
+
 #if USE_RAY_QUERY
 WAVE_SIZE(32)
 [numthreads(THREAD_GROUP_SIZE, THREAD_GROUP_SIZE, 1)]
@@ -91,6 +108,7 @@ void Main(uint2 GTid : SV_GroupThreadID, uint2 Gid : SV_GroupID)
 void Main(uint2 idx : SV_DispatchThreadID)
 #   endif
 #else
+
 [shader("raygeneration")]
 void Main()
 #endif
@@ -178,7 +196,7 @@ void Main()
 #if PATH_TRACER_MODE == PATH_TRACER_MODE_BUILD_STABLE_PLANES
         // BUILD: initialize pixel and store sky miss for plane 0
         spCtx.StartPixel(idx);
-        float3 skyRad = SampleSky(SkyHemisphere, sourceDirection) * Raytracing.Sky;
+        float3 skyRad = SamplePrimarySky(sourceDirection);
         float3x3 identityMat = float3x3(1,0,0, 0,1,0, 0,0,1);
         // Attenuate sky by water absorption when camera is underwater
         float3 buildMissThp = float3(1,1,1);
@@ -190,8 +208,14 @@ void Main()
         spCtx.StoreFirstHitRayLengthAndClearDominantToZero(idx, kEnvironmentMapSceneDistance);
         return;
 #elif PATH_TRACER_MODE == PATH_TRACER_MODE_FILL_STABLE_PLANES
-        // FILL: primary ray missed — output transparent like REFERENCE mode
-        Output[idx] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        // FILL: output stable sky radiance on a primary miss.
+#   if defined(NRD)
+        Output[idx] = float4(spCtx.LoadStableRadiance(idx), 1.0f);
+        DiffuseFactor[idx] = float3(0.0f, 0.0f, 0.0f);
+        SpecularFactor[idx] = float3(0.0f, 0.0f, 0.0f);
+#   else
+        Output[idx] = float4(LLTrueLinearToGamma(spCtx.GetAllRadiance(idx, true)), 1.0f);
+#   endif
         NormalRoughness[idx] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         MotionVectors[idx] = float4(0.0f, 0.0f, 0.0f, 0.0f);
         Depth[idx] = 1;  // sky → far plane (standard Z: 0=near, 1=far)
@@ -211,9 +235,18 @@ void Main()
 #   endif
         return;
 #else
-        // REFERENCE: original behavior
+        // REFERENCE: sample the sky on a primary miss.
 #if !(defined(SHARC) && SHARC_UPDATE)
-        Output[idx] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float3 skyRadiance = SamplePrimarySky(sourceDirection);
+        if (Camera.IsUnderwater != 0 && any(underwaterAbsorption > 0.0f))
+            skyRadiance *= exp(-underwaterAbsorption * kEnvironmentMapSceneDistance);
+#   if defined(NRD)
+        Output[idx] = float4(skyRadiance, 1.0f);
+        DiffuseFactor[idx] = float3(0.0f, 0.0f, 0.0f);
+        SpecularFactor[idx] = float3(0.0f, 0.0f, 0.0f);
+#   else
+        Output[idx] = float4(LLTrueLinearToGamma(skyRadiance), 1.0f);
+#   endif
         
 #   if defined(NRD) | defined(DLSS_RR)
         DiffuseAlbedo[idx] = float3(0.0f, 0.0f, 0.0f); 
@@ -282,7 +315,7 @@ void Main()
     // Effect pass-through ended in sky miss
     if (!sourcePayload.Hit())
     {
-        float3 skyRadiance = SampleSky(SkyHemisphere, sourceDirection) * Raytracing.Sky + primaryEffectEmissive;
+        float3 skyRadiance = SamplePrimarySky(sourceDirection) + primaryEffectEmissive;
 #if PATH_TRACER_MODE == PATH_TRACER_MODE_BUILD_STABLE_PLANES
         spCtx.StartPixel(idx);
         float3x3 identityMat = float3x3(1,0,0, 0,1,0, 0,0,1);
@@ -295,11 +328,34 @@ void Main()
         spCtx.StoreFirstHitRayLengthAndClearDominantToZero(idx, kEnvironmentMapSceneDistance);
         return;
 #elif PATH_TRACER_MODE == PATH_TRACER_MODE_FILL_STABLE_PLANES
+#   if defined(NRD)
+        Output[idx] = float4(spCtx.LoadStableRadiance(idx), 1.0f);
+        DiffuseRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
+        SpecularRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
+        DiffuseFactor[idx] = float3(0.0f, 0.0f, 0.0f);
+        SpecularFactor[idx] = float3(0.0f, 0.0f, 0.0f);
+        DiffuseAlbedo[idx] = float3(0.0f, 0.0f, 0.0f);
+        ViewDepth[idx] = ScreenToViewDepth(1.0f, Camera.CameraData);
+        NormalRoughness[idx] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        MotionVectors[idx] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        Depth[idx] = 1;
+#   else
         Output[idx] = float4(LLTrueLinearToGamma(spCtx.GetAllRadiance(idx, true)), 1.0f);
+#   endif
         return;
 #else
     #if !(defined(SHARC) && SHARC_UPDATE)
+        if (Camera.IsUnderwater != 0 && any(underwaterAbsorption > 0.0f))
+            skyRadiance *= exp(-underwaterAbsorption * kEnvironmentMapSceneDistance);
+#       if defined(NRD)
+        Output[idx] = float4(skyRadiance, 1.0f);
+        DiffuseRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
+        SpecularRadiance[idx] = PackNRDRadiance(0.0f, 0.0f, false);
+        DiffuseFactor[idx] = float3(0.0f, 0.0f, 0.0f);
+        SpecularFactor[idx] = float3(0.0f, 0.0f, 0.0f);
+#       else
         Output[idx] = float4(LLTrueLinearToGamma(skyRadiance), 1.0f);
+#       endif
         NormalRoughness[idx] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         
         float3 skyVirtualPos = sourceDirection * kEnvironmentMapSceneDistance;
