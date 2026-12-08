@@ -1,4 +1,8 @@
 #include "Hooks.h"
+
+#include <string>
+#include <unordered_set>
+
 #include "DeveloperSettings.h"
 #include "Renderer.h"
 #include "Host/Bootstrap.h"
@@ -550,6 +554,29 @@ namespace Hooks
 					break;
 				default:
 					return;
+				}
+
+				// Diagnostic (waterfall bleeding through the Dragonsreach stairs): log every effect/particle
+				// pass that survives the path-tracing cull, once per unique geometry name, with its Z-flags.
+				// If kZBufferTest is off, no depth-buffer fix can occlude it and the pass must be culled here.
+				if (shaderProperty) {
+					static std::unordered_set<std::string> s_loggedPasses;
+					const char* geomName = (pass->geometry && pass->geometry->name.c_str()) ? pass->geometry->name.c_str() : "";
+					const char* parentName = (pass->geometry && pass->geometry->parent && pass->geometry->parent->name.c_str())
+						? pass->geometry->parent->name.c_str()
+						: "";
+					std::string key = std::to_string(static_cast<int>(shaderType)) + "|" + geomName + "|" + parentName;
+					if (s_loggedPasses.insert(key).second) {
+						logger::info(
+							"[Host] surviving shaderType={} pass geom='{}' parent='{}' zTest={} zWrite={} soft={} refract={} flags=0x{:016X}",
+							static_cast<int>(shaderType),
+							geomName, parentName,
+							shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kZBufferTest),
+							shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kZBufferWrite),
+							shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kSoftEffect),
+							shaderProperty->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kRefraction),
+							shaderProperty->flags.underlying());
+					}
 				}
 			} else {
 				switch (shaderType) {

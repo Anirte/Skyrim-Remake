@@ -82,6 +82,20 @@ namespace Remake
         return a2 * NoH / (PI * d * d + 1e-7f);
     }
 
+    // GGX spherical-cap VNDF sampling (Dupuy & Benyoub 2023), local space (+Z up).
+    // Returns the visible normal H; reflect the view around it to get L.
+    // Exact weight = G2/G1 * F, no D or VoH division needed on the caller side.
+    float3 SampleGGX_VNDF(float3 Ve, float2 u, float roughness)
+    {
+        float a = max(roughness * roughness, 1e-4f);
+        float3 Vh = normalize(float3(a * Ve.x, a * Ve.y, max(Ve.z, 1e-4f)));
+        float phi = TAU * u.x;
+        float z = mad(1.0f - u.y, 1.0f + Vh.z, -Vh.z);
+        float sinTheta = sqrt(saturate(1.0f - z * z));
+        float3 Nh = float3(sinTheta * cos(phi), sinTheta * sin(phi), z) + Vh;
+        return normalize(float3(a * Nh.x, a * Nh.y, max(0.0f, Nh.z)));
+    }
+
     // Равновеликая проекция сферы (equal-area, Mollweide-подобная по z):
     // равномерная плотность текселей — наш канон для sky LUT (плотность
     // семплов не зависит от широты, в отличие от equirect).

@@ -41,11 +41,13 @@ INTEROP_STRUCT(RaytracingData, 16)
     uint NumInstances;
     float2 WaterDisplacementPosition;
     float ResolutionScale;
-    float Pad2;
+    uint RemakeProbeActive;  // [remake] center-pixel probe armed (was float Pad2, same size/alignment)
     uint MaxBounces;
     uint MaxSamples;
     uint RussianRoulette;
     uint UseReblur;
+    float4 RemakeDirLight0ColorFade; // [remake] 32-bit sanitized DirectionalLight (rgb=color, w=fade)
+    float4 RemakeDirLight1ColorFade; // [remake] 32-bit sanitized DirectionalLight2 (rgb=color, w=fade)
 };
 VALIDATE_CBUFFER(RaytracingData, 16);
 

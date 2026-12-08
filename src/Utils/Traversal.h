@@ -25,8 +25,18 @@ namespace Util
 				return result;
 
 			const bool isVisibleFP = (a_object == firstPersonRoot);
-			if (!isVisibleFP && Util::Adapter::IsNiAVObjectHidden(a_object))
-				return result;
+			if (!isVisibleFP && Util::Adapter::IsNiAVObjectHidden(a_object)) {
+				// [remake] Skyrim toggles kHidden on water BSTriShapes outside its water pass;
+				// keep water leaves visible as long as their parent node chain is not hidden.
+				bool isWaterLeaf = false;
+				if (auto geom = Util::Adapter::AsTriShape(a_object)) {
+					if (auto* sp = Util::Adapter::GetShaderProperty(geom)) {
+						isWaterLeaf = (static_cast<RE::BSShaderMaterial::Type>(sp->GetMaterialType()) == RE::BSShaderMaterial::Type::kWater);
+					}
+				}
+				if (!isWaterLeaf)
+					return result;
+			}
 
 			// Early return for TriShapes — most common actionable leaf
 			if (auto geom = Util::Adapter::AsTriShape(a_object)) {

@@ -13,6 +13,7 @@
 
 #include "interop/Material/Skyrim/EffectMaterialData.hlsli"
 #include "interop/Material/Skyrim/GlowmapMaterialData.hlsli"
+#include "interop/Material/Skyrim/WaterMaterialData.hlsli"
 #include "include/ColorConversions.hlsli"
 
 namespace Remake
@@ -86,6 +87,73 @@ namespace Remake
             return s;
         }
 
+        [branch]
+        if (base.Type == Type::Water)
+        {
+            // [remake][probe] Вода: диэлектрик с IOR 1.333, почти гладкий. Раньше вода
+            // попадала в Lighting-путь (rough=0.9, albedo=0) и была чёрной.
+            const WaterMaterialData water = Materials[0].Load<WaterMaterialData>(h.mesh.GetMaterialOffset());
+
+            s.Flags |= SurfaceFlag::Water;
+            s.DiffuseAlbedo = float3(0.0f, 0.0f, 0.0f);
+            s.Roughness     = 0.02f;
+            s.Metallic      = 0.0f;
+            s.IOR           = 1.333f;
+            s.F0            = float3(0.0204f, 0.0204f, 0.0204f);  // ((1.333-1)/(1.333+1))^2
+            s.Porosity      = 0.0f;
+            s.Emissive      = 0;
+
+            // ShallowColor is stored as encoded sRGB in the engine material: decode
+            // to linear, then convert to the working space (ACEScg when enabled).
+            s.TransmissionColor = ToWorking(TransferFunctions::SRGBToLinear(saturate((float3)water.ShallowColor)));
+
+            // Calm wave normals: sum the XY tilt of all three animated layers
+            // (world-space scroll from NormalScrollN, tiling from UVScaleN,
+            // per-layer strength from AmplitudeN). No displacement geometry —
+            // the PT water is a flat plane perturbed only by this normal.
+            float2 nXY = 0.0f;
+            const uint waveLayers[3] = { water.NormalsTexture1, water.NormalsTexture2, water.NormalsTexture3 };
+            const float uvScales[3]  = { water.UVScale1, water.UVScale2, water.UVScale3 };
+            const float2 scrolls[3]  = { (float2)water.NormalScroll1, (float2)water.NormalScroll2, (float2)water.NormalScroll3 };
+            const float amps[3]      = { water.Amplitude1, water.Amplitude2, water.Amplitude3 };
+            [loop]
+            for (uint wi = 0u; wi < 3u; ++wi)
+            {
+                if (waveLayers[wi] == 0xFFFFu)
+                    continue;
+                const float2 wuv = h.positionWS.xy * (0.0005f / max(abs(uvScales[wi]), 0.1f))
+                                 + scrolls[wi] * Camera.Time * 0.25f;
+                const float2 texN = SampleTexture(waveLayers[wi], wuv, 0.0f).xy * 2.0f - 1.0f;
+                nXY += texN * (0.10f * clamp(amps[wi], 0.0f, 1.5f));
+            }
+            float3 nTS = float3(nXY, 1.0f);
+            // Degenerate guard (NaN / near-zero -> keep geometric normal).
+            const float l2 = dot(nTS, nTS);
+            if (l2 > 1e-6f && isfinite(l2))
+            {
+                nTS *= rsqrt(l2);
+                float3 N = h.tangentWS * nTS.x + h.bitangentWS * nTS.y + h.normalWS * nTS.z;
+                const float nl2 = dot(N, N);
+                if (nl2 > 1e-6f && isfinite(nl2))
+                {
+                    N *= rsqrt(nl2);
+                    s.Normal = dot(N, h.normalWS) >= 0.0f ? N : -N;
+                    float3 T = h.tangentWS - s.Normal * dot(h.tangentWS, s.Normal);
+                    const float tl2 = dot(T, T);
+                    if (tl2 > 1e-6f)
+                    {
+                        s.Tangent = T * rsqrt(tl2);
+                        s.Bitangent = cross(s.Normal, s.Tangent);
+                    }
+                    else
+                    {
+                        MakeONB(s.Normal, s.Tangent, s.Bitangent);
+                    }
+                }
+            }
+            return s;
+        }
+
         // Основной путь: Lighting (включая glow/face/hair/parallax — пока единый
         // базовый декод; фичи добавляются инкрементально на Э2.x).
         const LightingMaterialData mat = Materials[0].Load<LightingMaterialData>(h.mesh.GetMaterialOffset());
@@ -95,9 +163,10 @@ namespace Remake
             diffuse = SampleTexture4(mat.DiffuseTexture, uv, s.MipLevel);
 
         float3 albedoLinear = TransferFunctions::SRGBToLinear(diffuse.rgb);
-        // vertex color модулирует альбедо (ванильный рендер так делает при kVertexColors)
+        // [remake] vertex color модулирует альбедо (ванильный рендер так делает при
+        // kVertexColors); он хранится в sRGB, поэтому переводим в линейное.
         if (h.props.ShaderFlags & ShaderFlags::kVertexColors)
-            albedoLinear *= h.color.rgb;
+            albedoLinear *= TransferFunctions::SRGBToLinear(h.color.rgb);
 
         s.DiffuseAlbedo = ToWorking(albedoLinear);
 
@@ -105,13 +174,31 @@ namespace Remake
         if (mat.NormalTexture != 0xFFFFu && (h.props.ShaderFlags & ShaderFlags::kModelSpaceNormals) == 0)
         {
             float3 nTS = SampleTexture(mat.NormalTexture, uv, s.MipLevel) * 2.0f - 1.0f;
-            nTS = normalize(nTS);
-            float3 N = normalize(h.tangentWS * nTS.x + h.bitangentWS * nTS.y + h.normalWS * nTS.z);
-            // Ориентация shading-нормали к геометрической (защита от артефактов)
-            if (dot(N, h.normalWS) > 0.0f)
-                s.Normal = N;
-            s.Tangent = normalize(h.tangentWS - s.Normal * dot(h.tangentWS, s.Normal));
-            s.Bitangent = cross(s.Normal, s.Tangent);
+            // [remake] zero/NaN normal -> normalize даёт NaN, дальше чёрные/белые полигоны
+            if (dot(nTS, nTS) > 1e-6f)
+            {
+                nTS = nTS * rsqrt(dot(nTS, nTS));
+                float3 N = h.tangentWS * nTS.x + h.bitangentWS * nTS.y + h.normalWS * nTS.z;
+                if (dot(N, N) > 1e-6f)
+                {
+                    N = N * rsqrt(dot(N, N));
+                    // Ориентация shading-нормали к геометрической (защита от артефактов)
+                    if (dot(N, h.normalWS) > 0.0f)
+                        s.Normal = N;
+
+                    float3 tOrtho = h.tangentWS - s.Normal * dot(h.tangentWS, s.Normal);
+                    if (dot(tOrtho, tOrtho) > 1e-6f)
+                    {
+                        s.Tangent = tOrtho * rsqrt(dot(tOrtho, tOrtho));
+                        s.Bitangent = cross(s.Normal, s.Tangent);
+                    }
+                    else
+                    {
+                        // вырожденный касательный базис — строим новый вокруг нормали
+                        MakeONB(s.Normal, s.Tangent, s.Bitangent);
+                    }
+                }
+            }
         }
 
         // Specular: ваниль хранит цвет+power в материале, маска — в normal.a.
@@ -125,7 +212,8 @@ namespace Remake
         // Диэлектрический F0: ванильный specularColor — это tint блика; физически
         // для не-металлов F0 ~ 0.04 * tint (умеренный, не «выжженный» металл).
         float3 specTint = TransferFunctions::SRGBToLinear(mat.SpecularColor);
-        s.F0 = hasSpec ? 0.08f * specTint * saturate(mat.SpecularColorScale) : float3(0.02f, 0.02f, 0.02f);
+        // [remake] physical dielectric F0 = 0.04 (IOR ~1.5) avoids glassy glare on stone
+        s.F0 = hasSpec ? 0.04f * specTint * saturate(mat.SpecularColorScale) : float3(0.02f, 0.02f, 0.02f);
         s.Metallic = 0.0f; // ваниль почти не имеет настоящих металлов; TruePBR придёт на Э2.x
 
         // Glowmap -> эмиссия
@@ -134,15 +222,19 @@ namespace Remake
             const GlowmapMaterialData glow = Materials[0].Load<GlowmapMaterialData>(h.mesh.GetMaterialOffset());
             if (glow.GlowTexture != 0xFFFFu)
             {
+                // [remake] EmissiveColor — sRGB-цвет с альфой-яркостью: без .a тусклые
+                // лампы светят на 100% и выжигают геометрию.
                 float3 g = TransferFunctions::SRGBToLinear(SampleTexture(glow.GlowTexture, uv, s.MipLevel));
-                s.Emissive = ToWorking(g * h.props.EmissiveColor.rgb) * Features.LinearLighting.glowmapMult;
+                float3 emitColor = TransferFunctions::SRGBToLinear(h.props.EmissiveColor.rgb) * h.props.EmissiveColor.a;
+                s.Emissive = ToWorking(g * emitColor) * Features.LinearLighting.glowmapMult;
                 if (any(s.Emissive > 0.0f))
                     s.Flags |= SurfaceFlag::Emissive;
             }
         }
         else if (h.props.EmissiveColor.a > 0.0f && (h.props.ShaderFlags & ShaderFlags::kOwnEmit))
         {
-            s.Emissive = ToWorking(h.props.EmissiveColor.rgb * albedoLinear);
+            const float3 emitColor = TransferFunctions::SRGBToLinear(h.props.EmissiveColor.rgb) * h.props.EmissiveColor.a;
+            s.Emissive = ToWorking(emitColor * albedoLinear);
             s.Flags |= SurfaceFlag::Emissive;
         }
 

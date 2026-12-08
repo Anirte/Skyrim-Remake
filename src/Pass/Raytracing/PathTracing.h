@@ -15,6 +15,11 @@
 
 #include "Events/ITLASUpdateListener.h"
 
+#include "RemakeProbeData.hlsli"
+
+#include <atomic>
+#include <chrono>
+
 namespace Pass::Utility { class Atmosphere; }
 
 namespace Pass
@@ -48,6 +53,16 @@ namespace Pass
 		nvrhi::SamplerHandle m_PointWrapSampler;
 
 		SceneTLAS* m_SceneTLAS;
+
+		// [remake] center-pixel probe: GPU record + staging readback, armed for N seconds.
+		nvrhi::BufferHandle m_ProbeBuffer;
+		nvrhi::BufferHandle m_ProbeStaging;
+		std::chrono::steady_clock::time_point m_ProbeEndTime{};
+		std::chrono::steady_clock::time_point m_ProbeLastSample{};
+		bool m_ProbeCopyPending = false;
+		std::uint32_t m_ProbeSamples = 0;
+		void CreateProbeBuffers();
+		void ReadProbe(nvrhi::ICommandList* commandList, bool active);
 
 		SHaRC* m_SHaRC;
 		Utility::Atmosphere* m_Atmosphere;
@@ -89,5 +104,16 @@ namespace Pass
 		virtual void Execute(nvrhi::ICommandList* commandList) override;
 
 		void ExecuteDispatch(nvrhi::ICommandList* commandList, nvrhi::rt::PipelineHandle rayPipeline, nvrhi::rt::ShaderTableHandle shaderTable, nvrhi::ComputePipelineHandle computePipeline);
+
+		// [remake] arm the center-pixel probe (only meaningful with RemakePipeline).
+		void TriggerProbe(float seconds = 5.0f);
+		bool IsProbeActive() const;
+
+		// [remake][probe] SceneTLAS folds RemakeProbeActive into its ONE per-frame CB write.
+		// SceneTLAS::Execute runs before PathTracing::Execute, so the flag must be published
+		// when the probe is armed (time-based), not when the PT pass notices it one frame later.
+		static bool ProbeArmed();
+
+		inline static std::atomic<bool> s_ProbeArmed{ false };
 	};
 }

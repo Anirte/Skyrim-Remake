@@ -2,6 +2,7 @@
 #include "Renderer.h"
 #include "Scene.h"
 #include "Utils/Celestial.h"
+#include "Pass/Raytracing/PathTracing.h"
 
 namespace Pass
 {
@@ -18,6 +19,8 @@ namespace Pass
 	{
 		return m_RaytracingBuffer;
 	}
+
+	
 
 	TopLevelAS& SceneTLAS::GetTopLevelAS()
 	{
@@ -126,7 +129,9 @@ namespace Pass
 					const float3 gameColor(llColor.x, llColor.y, llColor.z);
 					const float3 primaryColor = Util::Celestial::ToLightInputSpace(primary->Color, ll);
 					const float3 secondaryColor = Util::Celestial::ToLightInputSpace(secondary->Color, ll);
-					const float intensityRatio = secondary->Intensity / primary->Intensity;
+					// [remake][probe] Guard the division: a near-zero primary intensity used to make
+					// intensityRatio (and later gameColor * secondary/primary) explode to inf.
+					const float intensityRatio = secondary->Intensity / std::max(primary->Intensity, 1e-3f);
 
 					auto& light0 = m_RaytracingData->DirectionalLight;
 					auto& light1 = m_RaytracingData->DirectionalLight2;
@@ -155,18 +160,74 @@ namespace Pass
 						light1.Fade = secondary->Intensity;
 						break;
 					default:
-						light1.Color = gameColor * (secondary->Color / primary->Color) * intensityRatio;
+						// [remake][probe] Default used to (a) leave light0.Color at the frozen daytime
+						// sunLight colour and (b) divide by primary->Color channel-wise (inf on black
+						// base colours). Keep the game luminance but tint each moon by its own base
+						// colour, energy-split by intensity, with zero-division protection.
+						{
+							const float primaryWeight = Util::Celestial::WorkingLuminance(primaryColor, ll);
+							const float secondaryWeight = hasSecondary ? Util::Celestial::WorkingLuminance(secondaryColor, ll) * intensityRatio : 0.0f;
+							const float totalWeight = primaryWeight + secondaryWeight;
+							const float scale = totalWeight > 1e-4f ? Util::Celestial::WorkingLuminance(gameColor, ll) / totalWeight : 0.0f;
+							light0.Color = primaryColor * scale;
+							light1.Color = secondaryColor * (scale * intensityRatio);
+							light0.Fade = light1.Fade = llColor.w;
+						}
 						break;
 					}
 
 					if (hasSecondary)
 						m_RaytracingData->NumDirectionalLights = 2;
-				} else if (settings.LightingSettings.CelestialColors != CelestialColorMode::Default) {
-                    // No visible moon: don't let the game's blue night key stand in for one.
-                    m_RaytracingData->DirectionalLight.Fade = 0.0f;
-                }
+				} else {
+					// No visible moon: don't let the frozen daytime sunLight stand in for one —
+					// kill both directionals in EVERY celestial colour mode (Default included).
+					m_RaytracingData->DirectionalLight.Fade = 0.0f;
+					m_RaytracingData->DirectionalLight2.Fade = 0.0f;
+				}
 			}
 #endif
+		}
+
+		// [remake][probe] Fold the probe flag into THIS single per-frame upload. PathTracing
+		// publishes s_ProbeArmed in its Execute; SceneTLAS runs earlier, so the flag reaches
+		// the GPU one frame later — still before the dispatch that reads it.
+		m_RaytracingData->RemakeProbeActive = PathTracing::ProbeArmed() ? 1u : 0u;
+
+		// [remake][probe] The game can hand us a frozen/garbage sunLight at night transitions;
+		// inf in Light.Color (half3 max 65504) turns every sun-lit pixel into NaN -> black flash.
+		{
+			auto sanitize = [](LightData& l, const char* name) {
+				const bool badColor = !std::isfinite(l.Color.x) || !std::isfinite(l.Color.y) || !std::isfinite(l.Color.z) ||
+					std::abs(l.Color.x) > 100.0f || std::abs(l.Color.y) > 100.0f || std::abs(l.Color.z) > 100.0f;
+				const bool badFade = !std::isfinite(l.Fade) || l.Fade < 0.0f || l.Fade > 100.0f;
+				if (badColor || badFade) {
+					static std::chrono::steady_clock::time_point s_lastWarn{};
+					const auto now = std::chrono::steady_clock::now();
+					if (now - s_lastWarn >= std::chrono::seconds(1)) {
+						s_lastWarn = now;
+						logger::warn("[SceneTLAS] {} out of range: color=({:.4f},{:.4f},{:.4f}) fade={:.4f} - clamping",
+							name, float(l.Color.x), float(l.Color.y), float(l.Color.z), float(l.Fade));
+					}
+				}
+				const auto clamp1 = [](float v) { return std::isfinite(v) ? std::clamp(v, 0.0f, 60.0f) : 0.0f; };
+				l.Color = half3(clamp1(l.Color.x), clamp1(l.Color.y), clamp1(l.Color.z));
+				l.Fade = std::isfinite(l.Fade) ? std::clamp(l.Fade, 0.0f, 4.0f) : 0.0f;
+				const float dirLen2 = l.Direction.x * l.Direction.x + l.Direction.y * l.Direction.y + l.Direction.z * l.Direction.z;
+				if (!std::isfinite(dirLen2) || dirLen2 <= 1e-6f) {
+					l.Direction = float3(0.0f, 0.0f, -1.0f);
+				}
+				else {
+					l.Direction = Util::Math::Normalize(l.Direction);
+				}
+			};
+			sanitize(m_RaytracingData->DirectionalLight, "DirectionalLight");
+			sanitize(m_RaytracingData->DirectionalLight2, "DirectionalLight2");
+
+			// [remake] 32-bit float copies of sanitized directional lights
+			const auto& dl0 = m_RaytracingData->DirectionalLight;
+			const auto& dl1 = m_RaytracingData->DirectionalLight2;
+			m_RaytracingData->RemakeDirLight0ColorFade = float4(float(dl0.Color.x), float(dl0.Color.y), float(dl0.Color.z), dl0.Fade);
+			m_RaytracingData->RemakeDirLight1ColorFade = float4(float(dl1.Color.x), float(dl1.Color.y), float(dl1.Color.z), dl1.Fade);
 		}
 
 		// SSS

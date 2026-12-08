@@ -5,6 +5,9 @@
 #include "DeveloperSettings.h"
 #include "PerfStats.h"
 #include "Scene.h"
+#include "Renderer.h"
+#include "Renderer/RenderGraph.h"
+#include "Pass/Raytracing/PathTracing.h"
 
 #include <algorithm>
 #include <array>
@@ -596,6 +599,24 @@ namespace Host
 						g_settings.DebugSettings.AlbedoDebug = albedoView;
 						ApplySettingsToScene();
 					}
+				}
+
+				ImGui::Spacing();
+				ImGui::TextDisabled("REMAKE PIXEL PROBE");
+				ImGui::Separator();
+				ImGui::Spacing();
+				{
+					auto* graph = Renderer::GetSingleton() ? Renderer::GetSingleton()->GetRenderGraph() : nullptr;
+					auto* pt = graph ? graph->GetPass<Pass::PathTracing>() : nullptr;
+					const bool probeActive = pt && pt->IsProbeActive();
+					if (ImGui::Button(probeActive ? "Probe running..." : "Probe 5s")) {
+						if (pt)
+							pt->TriggerProbe(5.0f);
+					}
+					ImGui::SameLine();
+					ImGui::TextDisabled("center pixel -> CreationEngineRaytracing.log [Probe]");
+					if (!pt)
+						ImGui::TextDisabled("(no PathTracing pass; needs Mode=PathTracing + RemakePipeline=1)");
 				}
 
 				ImGui::PopItemWidth();

@@ -10,6 +10,8 @@
 #include "Util.h"
 #include "Types/TopLevelAS.h"
 
+#include <chrono>
+
 namespace Pass
 {
 	class SceneTLAS : public RenderPass
@@ -18,11 +20,17 @@ namespace Pass
 		nvrhi::BufferHandle m_RaytracingBuffer;
 
 		TopLevelAS m_TopLevelAS;
+
 	public:
 		SceneTLAS(Renderer* renderer);
 
 		nvrhi::IBuffer* GetRaytracingBuffer();
+
 		TopLevelAS& GetTopLevelAS();
+
+		// [remake][probe] Last CPU-side RaytracingData actually uploaded, so PathTracing::ReadProbe
+		// can log the real DirectionalLight instead of FeatureData.LinearLighting.
+		const RaytracingData& GetRaytracingData() const { return *m_RaytracingData; }
 
 		virtual void Execute(nvrhi::ICommandList* commandList) override;
 	};

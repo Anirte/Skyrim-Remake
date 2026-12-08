@@ -115,7 +115,19 @@ namespace Util
 
 #if defined(SKYRIM)
 			auto* sky = RE::Sky::GetSingleton();
-			if (!sky || !sky->root || sky->mode.get() != RE::Sky::Mode::kFull)
+			// [remake][probe] Don't bail out merely because mode != kFull or root isn't built:
+			// that flag flickers during weather/time transitions, letting the frozen daytime
+			// sunLight leak through as sudden "day at night" flashes. Interiors still return false;
+			// EvaluateMoon is null-safe, so missing moon nodes simply mean Intensity = 0.
+			bool openSky = false;
+			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+				if (auto* cell = player->GetParentCell()) {
+					const bool showSky = cell->cellFlags.any(RE::TESObjectCELL::Flag::kShowSky);
+					const bool useSkyLighting = cell->cellFlags.any(RE::TESObjectCELL::Flag::kUseSkyLighting);
+					openSky = !cell->IsInteriorCell() || (showSky && useSkyLighting);
+				}
+			}
+			if (!sky || !openSky)
 				return false;
 
 			// The engine's sun node is driven by the culled sky pass; at night it can stay frozen at

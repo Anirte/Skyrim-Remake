@@ -9,6 +9,9 @@
 #include "Host/PerfMenu.h"
 #include "Host/PerfStats.h"
 #include "ShaderCache.h"
+#include "Renderer.h"
+#include "Renderer/RenderGraph.h"
+#include "Pass/Raytracing/PathTracing.h"
 
 #include "Types/RE/RE.h"
 
@@ -82,6 +85,144 @@ namespace
 			camera->GetRuntimeData2().idleTimer = 0.0f;
 			camera->GetRuntimeData2().allowAutoVanityMode = false;
 		}
+	}
+
+	// ---------------------------------------------------------------------------
+	// Camera aiming helpers (scan_refs / look_at).
+	//
+	// Convention (matches the render adapter, see Utils/Adapter.cpp): the columns of
+	// NiCamera::world.rotate are [forward, up, right], so forward = column0.
+	// yawDeg is the compass heading of the view: 0 = +Y (north), +90 = +X (east);
+	// pitchDeg > 0 looks up.
+	constexpr float kPi = 3.14159265358979f;
+
+	float WrapDeg180(float a_deg)
+	{
+		while (a_deg > 180.0f) a_deg -= 360.0f;
+		while (a_deg < -180.0f) a_deg += 360.0f;
+		return a_deg;
+	}
+
+	RE::NiPoint3 CameraForward()
+	{
+		if (auto* camera = RE::Main::WorldRootCamera()) {
+			const auto& r = camera->world.rotate;
+			return RE::NiPoint3(r.entry[0][0], r.entry[1][0], r.entry[2][0]);
+		}
+		return RE::NiPoint3(0.0f, 1.0f, 0.0f);
+	}
+
+	RE::NiPoint3 CameraPosition()
+	{
+		if (auto* camera = RE::Main::WorldRootCamera()) {
+			return camera->world.translate;
+		}
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			return player->GetPosition();
+		}
+		return RE::NiPoint3();
+	}
+
+	void AimAngles(const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, float& a_yawDeg, float& a_pitchDeg)
+	{
+		const RE::NiPoint3 d = a_to - a_from;
+		const float horiz = std::sqrt(d.x * d.x + d.y * d.y);
+		a_yawDeg = std::atan2(d.x, d.y) * 180.0f / kPi;
+		a_pitchDeg = std::atan2(d.z, horiz) * 180.0f / kPi;
+	}
+
+	// CPU visibility helpers (scan_refs / scan_water): terrain height + Havok LOS pick.
+
+	bool IsUnderground(const RE::NiPoint3& a_point)
+	{
+		auto* tes = RE::TES::GetSingleton();
+		if (!tes) {
+			return false;
+		}
+		float landZ = 0.0f;
+		if (tes->GetLandHeight(a_point, landZ)) {
+			return a_point.z < landZ - 2.0f;
+		}
+		return false;
+	}
+
+	bool HasLineOfSightFromCamera(const RE::NiPoint3& a_camPos, const RE::NiPoint3& a_target)
+	{
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* cell = player ? player->GetParentCell() : nullptr;
+		auto* world = cell ? cell->GetbhkWorld() : nullptr;
+		if (!world) {
+			return true;
+		}
+
+		RE::NiPoint3 dir = a_target - a_camPos;
+		const float len = dir.Length();
+		if (len < 40.0f) {
+			return true;
+		}
+		dir *= 1.0f / len;
+
+		auto* hkp = world->GetWorld2();
+		if (!hkp) {
+			return true;
+		}
+
+		const float scale = RE::bhkWorld::GetWorldScale();
+		const RE::NiPoint3 from = a_camPos + dir * 20.0f;
+		const RE::NiPoint3 fromHk = from * scale;
+		const RE::NiPoint3 toHk = a_target * scale;
+
+		RE::bhkPickData pick;
+		pick.rayInput.from = RE::hkVector4(fromHk);
+		pick.rayInput.to = RE::hkVector4(toHk);
+		pick.ray = RE::hkVector4(toHk - fromHk);
+		pick.rayInput.enableShapeCollectionFilter = false;
+		{
+			RE::BSReadLockGuard lock(world->worldLock);
+			hkp->CastRay(pick.rayInput, pick.rayOutput);
+		}
+
+		return !pick.rayOutput.HasHit() || pick.rayOutput.hitFraction >= 0.94f;
+	}
+
+	// Native camera aiming: set actor heading/looking AND the active camera state.
+	// Do NOT overwrite WorldRootCamera->local.rotate here: the parent camera node already
+	// carries the actor/camera-state rotation, so writing local.rotate doubles the angles.
+	std::vector<std::string> LookAt(float a_yawDeg, float a_pitchDeg)
+	{
+		ResetIdleCameraTimer();
+		a_yawDeg = WrapDeg180(a_yawDeg);
+		a_pitchDeg = std::clamp(a_pitchDeg, -85.0f, 85.0f);
+
+		const float yawRad = a_yawDeg * kPi / 180.0f;
+		const float pitchRad = a_pitchDeg * kPi / 180.0f;
+
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			player->SetHeading(yawRad);
+			player->SetLooking(-pitchRad);
+		}
+		if (auto* cam = RE::PlayerCamera::GetSingleton()) {
+			cam->GetRuntimeData2().yaw = yawRad;
+			if (cam->currentState) {
+				if (cam->currentState->id == RE::CameraState::kFirstPerson) {
+					auto* fps = static_cast<RE::FirstPersonState*>(cam->currentState.get());
+					fps->sittingRotation = 0.0f;
+				} else if (cam->currentState->id == RE::CameraState::kThirdPerson) {
+					auto* tps = static_cast<RE::ThirdPersonState*>(cam->currentState.get());
+					tps->targetYaw = yawRad;
+					tps->currentYaw = yawRad;
+					tps->freeRotation = RE::NiPoint2(0.0f, -pitchRad);
+				}
+			}
+		}
+
+		return {
+			std::format("yawDeg={:.2f}", a_yawDeg),
+			std::format("pitchDeg={:.2f}", a_pitchDeg),
+			std::format("yawRad={:.4f}", yawRad),
+			std::format("pitchRad={:.4f}", pitchRad),
+			"method=native (actor+PlayerCamera)",
+		};
 	}
 
 	// ---------------------------------------------------------------------------
@@ -444,6 +585,10 @@ std::vector<std::string> McpBridge::BuildStatusLines() const
 		lines.push_back(std::format("updateLightsMs={:.3f}", stats.updateLightsMs));
 	}
 
+	auto* graph = Renderer::GetSingleton() ? Renderer::GetSingleton()->GetRenderGraph() : nullptr;
+	auto* pt = graph ? graph->GetPass<Pass::PathTracing>() : nullptr;
+	lines.push_back(std::format("probeActive={}", (pt && pt->IsProbeActive()) ? 1 : 0));
+
 	return lines;
 }
 
@@ -600,6 +745,322 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 			std::format("nudged={}", moved ? 1 : 0),
 			std::format("deltaRad={:.4f}", delta),
 			"idleTimer=0",
+		});
+		return;
+	}
+
+	if (a_name == "scan_refs") {
+		const float radius = a_args.empty() ? 2000.0f : static_cast<float>(std::atof(a_args.front().c_str()));
+		const std::string filter = a_args.size() > 1 ? ToLowerCopy(a_args[1]) : std::string();
+		const bool showAll = a_args.size() > 2 && a_args[2] == "1";
+
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* tes = RE::TES::GetSingleton();
+		if (!player || !tes || !player->GetParentCell()) {
+			WriteResponse(a_commandPath, false, { "reason=not in game" });
+			return;
+		}
+
+		const RE::NiPoint3 camPos = CameraPosition();
+		const RE::NiPoint3 fwd = CameraForward();
+		const float viewYaw = std::atan2(fwd.x, fwd.y) * 180.0f / kPi;
+
+		struct Entry
+		{
+			float dist;
+			bool visible;
+			std::string line;
+			std::string haystack;
+		};
+		std::vector<Entry> entries;
+
+		tes->ForEachReferenceInRange(player, radius, [&](RE::TESObjectREFR* a_ref) {
+			if (!a_ref || a_ref->IsDisabled() || a_ref->IsDeleted() || a_ref == player) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+			auto* base = a_ref->GetBaseObject();
+			if (!base) {
+				return RE::BSContainer::ForEachResult::kContinue;
+			}
+
+			RE::NiPoint3 target = a_ref->GetPosition();
+			std::string rootName;
+			float boundRadius = 0.0f;
+			if (auto* ni = a_ref->Get3D()) {
+				rootName = ni->name.c_str() ? ni->name.c_str() : "";
+				if (ni->worldBound.radius > 0.0f) {
+					target = ni->worldBound.center;
+					boundRadius = ni->worldBound.radius;
+				}
+			}
+
+			std::string nif;
+			if (auto* model = base->As<RE::TESModel>()) {
+				if (const char* m = model->GetModel())
+					nif = m;
+			}
+
+			const char* editorID = a_ref->GetFormEditorID();
+			const char* name = a_ref->GetDisplayFullName();
+			const char* baseEditorID = base->GetFormEditorID();
+			const char* baseName = base->GetName();
+			const auto formType = base->GetFormType();
+			const std::string formTypeName(magic_enum::enum_name(formType));
+
+			float yawDeg = 0.0f, pitchDeg = 0.0f;
+			AimAngles(camPos, target, yawDeg, pitchDeg);
+			float dist = (target - camPos).Length();
+			float relYaw = WrapDeg180(yawDeg - viewYaw);
+
+			const bool underground = IsUnderground(target);
+			bool occluded = !HasLineOfSightFromCamera(camPos, target);
+			if (occluded && boundRadius > 50.0f) {
+				RE::NiPoint3 raised = target;
+				raised.z += boundRadius * 0.4f;
+				if (!IsUnderground(raised) && HasLineOfSightFromCamera(camPos, raised)) {
+					occluded = false;
+					target = raised;
+					AimAngles(camPos, target, yawDeg, pitchDeg);
+					dist = (target - camPos).Length();
+					relYaw = WrapDeg180(yawDeg - viewYaw);
+				}
+			}
+			const char* visTag = underground ? " UNDERGROUND" : (occluded ? " OCCLUDED" : "");
+
+			Entry e;
+			e.dist = dist;
+			e.visible = !underground && !occluded;
+			e.line = std::format("ref 0x{:08X} d={:.0f} yaw={:.1f} pitch={:.1f} relYaw={:.1f} type={} editor={} name={} base={} baseName={} nif={} root3d={}{}",
+				a_ref->GetFormID(), dist, yawDeg, pitchDeg, relYaw, formTypeName,
+				editorID ? editorID : "", name ? name : "",
+				baseEditorID ? baseEditorID : "", baseName ? baseName : "", nif, rootName, visTag);
+			e.haystack = ToLowerCopy(std::string(editorID ? editorID : "") + " " + (name ? name : "") + " " +
+				(baseEditorID ? baseEditorID : "") + " " + (baseName ? baseName : "") + " " + nif + " " + formTypeName);
+			entries.push_back(std::move(e));
+			return RE::BSContainer::ForEachResult::kContinue;
+		});
+
+		std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.dist < b.dist; });
+
+		std::vector<std::string> lines;
+		lines.push_back(std::format("radius={:.0f}", radius));
+		lines.push_back(std::format("camPos={:.1f},{:.1f},{:.1f}", camPos.x, camPos.y, camPos.z));
+		lines.push_back(std::format("viewYawDeg={:.1f}", viewYaw));
+		lines.push_back(std::format("scanned={}", entries.size()));
+		lines.push_back(std::format("mode={}", showAll ? "all" : "visible-only"));
+		std::size_t shown = 0;
+		for (const auto& e : entries) {
+			if (!showAll && !e.visible)
+				continue;
+			if (!filter.empty() && e.haystack.find(filter) == std::string::npos)
+				continue;
+			if (shown >= 60)
+				break;
+			lines.push_back(e.line);
+			logger::info("[ScanRefs] {}", e.line);
+			++shown;
+		}
+		lines.push_back(std::format("shown={}", shown));
+		WriteResponse(a_commandPath, true, lines);
+		return;
+	}
+
+	if (a_name == "look_at") {
+		if (a_args.size() < 2) {
+			WriteResponse(a_commandPath, false, { "reason=usage: look_at <yawDeg> <pitchDeg>" });
+			return;
+		}
+		const float yaw = static_cast<float>(std::atof(a_args[0].c_str()));
+		const float pitch = static_cast<float>(std::atof(a_args[1].c_str()));
+		auto lines = LookAt(yaw, pitch);
+		for (const auto& l : lines)
+			logger::info("[LookAt] {}", l);
+		WriteResponse(a_commandPath, true, lines);
+		return;
+	}
+
+	if (a_name == "look_at_ref") {
+		if (a_args.empty()) {
+			WriteResponse(a_commandPath, false, { "reason=usage: look_at_ref <hexFormID>" });
+			return;
+		}
+		const auto id = static_cast<RE::FormID>(std::strtoul(a_args.front().c_str(), nullptr, 16));
+		auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(id);
+		if (!ref) {
+			WriteResponse(a_commandPath, false, { std::format("reason=ref 0x{:08X} not found", id) });
+			return;
+		}
+		RE::NiPoint3 target = ref->GetPosition();
+		float boundRadius = 0.0f;
+		if (auto* ni = ref->Get3D()) {
+			if (ni->worldBound.radius > 0.0f) {
+				target = ni->worldBound.center;
+				boundRadius = ni->worldBound.radius;
+			}
+		}
+		const RE::NiPoint3 camPos = CameraPosition();
+		bool visible = !IsUnderground(target) && HasLineOfSightFromCamera(camPos, target);
+		if (!visible && boundRadius > 0.0f) {
+			RE::NiPoint3 raised = target;
+			raised.z += boundRadius * 0.4f;
+			if (!IsUnderground(raised) && HasLineOfSightFromCamera(camPos, raised)) {
+				target = raised;
+				visible = true;
+			}
+		}
+		float yawDeg = 0.0f, pitchDeg = 0.0f;
+		AimAngles(camPos, target, yawDeg, pitchDeg);
+		auto lines = LookAt(yawDeg, pitchDeg);
+		lines.push_back(std::format("target=0x{:08X}", id));
+		lines.push_back(std::format("targetPos={:.1f},{:.1f},{:.1f}", target.x, target.y, target.z));
+		lines.push_back(std::format("visible={}", visible ? 1 : 0));
+		WriteResponse(a_commandPath, true, lines);
+		return;
+	}
+
+	if (a_name == "scan_water") {
+		const float radius = a_args.empty() ? 3000.0f : static_cast<float>(std::atof(a_args.front().c_str()));
+
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* tes = RE::TES::GetSingleton();
+		auto* waterScene = Scene::GetSingleton();
+		auto* sg = waterScene ? waterScene->GetSceneGraph() : nullptr;
+		if (!player || !tes || !player->GetParentCell() || !sg) {
+			WriteResponse(a_commandPath, false, { "reason=not in game or no SceneGraph" });
+			return;
+		}
+
+		const RE::NiPoint3 camPos = CameraPosition();
+		const RE::NiPoint3 fwd = CameraForward();
+		const float viewYaw = std::atan2(fwd.x, fwd.y) * 180.0f / kPi;
+
+		struct WaterCandidate
+		{
+			float dist;
+			std::string line;
+		};
+		std::vector<WaterCandidate> found;
+		std::size_t surfaces = 0, rejectedUnder = 0, rejectedOccl = 0;
+
+		auto testSurface = [&](const std::string& label, const RE::NiPoint3& center, float boundRadius) {
+			if (boundRadius <= 0.0f)
+				return;
+			const float horizDist = std::sqrt(
+				(center.x - camPos.x) * (center.x - camPos.x) +
+				(center.y - camPos.y) * (center.y - camPos.y));
+			if (horizDist - boundRadius > radius)
+				return;
+			++surfaces;
+
+			const float surfaceZ = center.z;
+			for (int iy = 0; iy < 5; ++iy) {
+				for (int ix = 0; ix < 5; ++ix) {
+					RE::NiPoint3 pt(
+						center.x + (ix / 4.0f * 2.0f - 1.0f) * boundRadius * 0.8f,
+						center.y + (iy / 4.0f * 2.0f - 1.0f) * boundRadius * 0.8f,
+						surfaceZ);
+					const RE::NiPoint3 d = pt - camPos;
+					const float dist = d.Length();
+					if (dist > radius)
+						continue;
+
+					float landZ = 0.0f;
+					const bool hasLand = tes->GetLandHeight(pt, landZ);
+					if (hasLand && pt.z < landZ + 1.0f) {
+						++rejectedUnder;
+						continue;
+					}
+					RE::NiPoint3 probePt = pt;
+					probePt.z += 2.0f;
+					if (!HasLineOfSightFromCamera(camPos, probePt)) {
+						++rejectedOccl;
+						continue;
+					}
+
+					float yawDeg = 0.0f, pitchDeg = 0.0f;
+					AimAngles(camPos, pt, yawDeg, pitchDeg);
+					WaterCandidate c;
+					c.dist = dist;
+					c.line = std::format("water d={:.0f} yaw={:.1f} pitch={:.1f} relYaw={:.1f} pt={:.0f},{:.0f},{:.0f} waterZ={:.0f} landZ={:.0f} clearance={:.0f} src={}",
+						dist, yawDeg, pitchDeg, WrapDeg180(yawDeg - viewYaw),
+						pt.x, pt.y, pt.z, pt.z, hasLand ? landZ : 0.0f,
+						hasLand ? pt.z - landZ : 9999.0f, label);
+					found.push_back(std::move(c));
+				}
+			}
+		};
+
+		for (const auto& [tri, mesh] : sg->GetDirectMeshes()) {
+			if (!mesh || !mesh->GetMaterial())
+				continue;
+			auto* data = mesh->GetMaterial()->GetData();
+			if (!data || data->Type != MaterialBase::Type::Water)
+				continue;
+			const auto& bound = mesh->GetWorldBound();
+			testSurface(std::string("mesh:") + mesh->GetName().c_str(), bound.center, bound.radius);
+		}
+
+		tes->ForEachReferenceInRange(player, radius, [&](RE::TESObjectREFR* a_ref) {
+			if (!a_ref || a_ref->IsDisabled() || a_ref->IsDeleted())
+				return RE::BSContainer::ForEachResult::kContinue;
+			auto* base = a_ref->GetBaseObject();
+			if (!base)
+				return RE::BSContainer::ForEachResult::kContinue;
+			std::string nif;
+			if (auto* model = base->As<RE::TESModel>()) {
+				if (const char* m = model->GetModel())
+					nif = m;
+			}
+			const bool isWaterType = base->GetFormType() == RE::FormType::Water;
+			std::string rootName;
+			if (auto* ni = a_ref->Get3D())
+				rootName = SafeCString(ni->name.c_str());
+			const std::string haystack = ToLowerCopy(nif + " " + SafeCString(a_ref->GetFormEditorID()) + " " + rootName);
+			if (!isWaterType && haystack.find("water") == std::string::npos)
+				return RE::BSContainer::ForEachResult::kContinue;
+			RE::NiPoint3 center = a_ref->GetPosition();
+			float boundRadius = 64.0f;
+			if (auto* ni = a_ref->Get3D()) {
+				if (ni->worldBound.radius > 0.0f) {
+					center = ni->worldBound.center;
+					boundRadius = ni->worldBound.radius;
+				}
+			}
+			testSurface(std::format("ref:0x{:08X}", a_ref->GetFormID()), center, boundRadius);
+			return RE::BSContainer::ForEachResult::kContinue;
+		});
+
+		std::sort(found.begin(), found.end(), [](const WaterCandidate& a, const WaterCandidate& b) { return a.dist < b.dist; });
+
+		std::vector<std::string> lines;
+		lines.push_back(std::format("radius={:.0f}", radius));
+		lines.push_back(std::format("camPos={:.1f},{:.1f},{:.1f}", camPos.x, camPos.y, camPos.z));
+		lines.push_back(std::format("viewYawDeg={:.1f}", viewYaw));
+		lines.push_back(std::format("surfaces={} rejectedUnderground={} rejectedOccluded={} visiblePoints={}",
+			surfaces, rejectedUnder, rejectedOccl, found.size()));
+		const std::size_t shown = std::min<std::size_t>(found.size(), 15);
+		for (std::size_t i = 0; i < shown; ++i) {
+			lines.push_back(found[i].line);
+			logger::info("[ScanWater] {}", found[i].line);
+		}
+		lines.push_back(std::format("shown={}", shown));
+		WriteResponse(a_commandPath, true, lines);
+		return;
+	}
+
+	if (a_name == "probe") {
+		const float seconds = a_args.empty() ? 5.0f : static_cast<float>(std::atof(a_args.front().c_str()));
+		auto* graph = Renderer::GetSingleton() ? Renderer::GetSingleton()->GetRenderGraph() : nullptr;
+		auto* pt = graph ? graph->GetPass<Pass::PathTracing>() : nullptr;
+		if (!pt) {
+			WriteResponse(a_commandPath, false, { "reason=no PathTracing pass (Mode != PathTracing?)" });
+			return;
+		}
+		pt->TriggerProbe(seconds > 0.0f ? seconds : 5.0f);
+		WriteResponse(a_commandPath, true, {
+			std::format("probeActive={}", pt->IsProbeActive() ? 1 : 0),
+			std::format("seconds={:.1f}", seconds),
+			"log=CreationEngineRaytracing.log [Probe]",
 		});
 		return;
 	}

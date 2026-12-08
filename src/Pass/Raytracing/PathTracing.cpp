@@ -3,6 +3,10 @@
 #include "Renderer.h"
 #include "Scene.h"
 #include "ShaderCache.h"
+#include "Host/D3D11On12.h"
+#include "Host/PerfStats.h"
+#include "Core/Mesh/BaseMesh.h"
+#include "Core/Material/Skyrim/LightingMaterial.h"
 
 namespace Pass
 {
@@ -164,9 +168,14 @@ namespace Pass
 			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(17)); // SurfaceDataBuffer
 		}
 
+		if (m_RemakePipeline) {
+			// [remake] center-pixel probe record (u10 is free: StablePlanes/ReSTIR are off)
+			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(10));
+		}
+
 #if defined(NVAPI)
 		// The NVAPI shader extension slot is D3D12-only; Vulkan uses SPIR-V SER intrinsics.
-		if (!GetRenderer()->IsVulkan() && !m_UseRayQuery)
+		if (!GetRenderer()->IsVulkan() && !(m_UseRayQuery || m_RemakePipeline))
 			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::TypedBuffer_UAV(127));
 #endif
 
@@ -177,8 +186,19 @@ namespace Pass
 	{
 		if (m_UseRayQuery || m_RemakePipeline) {
 			CreateComputePipeline();
+			// [remake] обнуляем RT-пайплайны: ExecuteDispatch предпочитает rayPipeline,
+			// и старый RayGeneration продолжал рисовать кадр поверх нашего compute.
+			m_RayPipeline = nullptr;
+			m_ShaderTable = nullptr;
+			m_BuildRayPipeline = nullptr;
+			m_FillRayPipeline = nullptr;
+			m_BuildShaderTable = nullptr;
+			m_FillShaderTable = nullptr;
 		} else {
 			CreateRayTracingPipeline();
+			m_ComputePipeline = nullptr;
+			m_BuildComputePipeline = nullptr;
+			m_FillComputePipeline = nullptr;
 		}
 	}
 
@@ -284,6 +304,13 @@ namespace Pass
 		if (m_RemakePipeline) {
 			shaderPath = L"data/shaders/pathtracer/RemakePathTracing.hlsl";
 			defines.clear();
+			// [remake] платформу оставляем: ColorConversions.hlsli и interop/*.hlsli ветвятся
+			// по SKYRIM/FALLOUT4, и без макроса шейдер компилируется по чужой ветке.
+#if defined(SKYRIM)
+			defines.emplace_back(L"SKYRIM", L"1");
+#elif defined(FALLOUT4)
+			defines.emplace_back(L"FALLOUT4", L"1");
+#endif
 		}
 		auto rayGenBlob = ShaderCache::GetShader(shaderPath, defines, ShaderStage::Compute, L"Main");
 		if (!rayGenBlob)
@@ -425,8 +452,13 @@ namespace Pass
 			bindingSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(17, rgi->surfaceDataBuffer));
 		}
 
+		if (m_RemakePipeline) {
+			CreateProbeBuffers();
+			bindingSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(10, m_ProbeBuffer));
+		}
+
 #if defined(NVAPI)
-		if (!renderer->IsVulkan() && !m_UseRayQuery)
+		if (!renderer->IsVulkan() && !(m_UseRayQuery || m_RemakePipeline))
 			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::TypedBuffer_UAV(127, nullptr));
 #endif
 
@@ -503,6 +535,16 @@ namespace Pass
 
 		CheckBindings();
 
+		// [remake] arm/disarm the center-pixel probe for this dispatch and consume the
+		// previous frame's staging copy (non-blocking: the copy is one frame behind).
+		const bool probeActive = m_RemakePipeline && IsProbeActive();
+		// [remake][probe] Publish the armed state for SceneTLAS's single per-frame CB write;
+		// do NOT write m_RaytracingBuffer again here (torn volatile CB version -> inf/0 reads).
+		s_ProbeArmed.store(probeActive);
+		if (m_RemakePipeline) {
+			ReadProbe(commandList, probeActive);
+		}
+
 		if (m_UseStablePlanes)
 		{
 			// Two-pass stable planes: BUILD then FILL
@@ -514,5 +556,193 @@ namespace Pass
 			// Reference mode: single pass
 			ExecuteDispatch(commandList, m_RayPipeline, m_ShaderTable, m_ComputePipeline);
 		}
+
+		// [remake] throttle staging copies to ~4 Hz (about 20 samples per 5 s probe).
+		if (probeActive && m_ProbeBuffer && m_ProbeStaging) {
+			const auto now = std::chrono::steady_clock::now();
+			if (now - m_ProbeLastSample >= std::chrono::milliseconds(250)) {
+				commandList->copyBuffer(m_ProbeStaging, 0, m_ProbeBuffer, 0, sizeof(RemakePixelProbe));
+				m_ProbeCopyPending = true;
+				m_ProbeLastSample = now;
+			}
+		}
+	}
+
+	void PathTracing::CreateProbeBuffers()
+	{
+		if (m_ProbeBuffer && m_ProbeStaging)
+			return;
+		auto device = GetRenderer()->GetDevice();
+		if (!m_ProbeBuffer) {
+			m_ProbeBuffer = Util::CreateStructuredBuffer<RemakePixelProbe>(device, 1, "Remake Pixel Probe", true);
+		}
+		if (!m_ProbeStaging) {
+			nvrhi::BufferDesc desc{};
+			desc.byteSize = sizeof(RemakePixelProbe);
+			desc.setCpuAccess(nvrhi::CpuAccessMode::Read);
+			desc.enableAutomaticStateTracking(nvrhi::ResourceStates::CopyDest);
+			desc.debugName = "Remake Pixel Probe Staging";
+			m_ProbeStaging = device->createBuffer(desc);
+		}
+	}
+
+	void PathTracing::TriggerProbe(float seconds)
+	{
+		if (!m_RemakePipeline) {
+			logger::warn("[Probe] RemakePipeline is off; probe only works with RemakePipeline=1");
+			return;
+		}
+		CreateProbeBuffers();
+		s_ProbeArmed.store(true);
+		m_ProbeEndTime = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(seconds * 1000.0f));
+		m_ProbeLastSample = {};
+		m_ProbeSamples = 0;
+		logger::info("[Probe] armed for {:.1f}s (center pixel, Remake pipeline)", seconds);
+	}
+
+	bool PathTracing::IsProbeActive() const
+	{
+		return m_RemakePipeline && std::chrono::steady_clock::now() < m_ProbeEndTime;
+	}
+
+	bool PathTracing::ProbeArmed()
+	{
+		return s_ProbeArmed.load();
+	}
+
+	void PathTracing::ReadProbe(nvrhi::ICommandList* commandList, bool active)
+	{
+		(void)commandList;
+		if (!m_ProbeCopyPending || !m_ProbeStaging)
+			return;
+		void* mapped = GetRenderer()->GetDevice()->mapBuffer(m_ProbeStaging, nvrhi::CpuAccessMode::Read);
+		if (!mapped)
+			return;
+		RemakePixelProbe p{};
+		memcpy(&p, mapped, sizeof(p));
+		GetRenderer()->GetDevice()->unmapBuffer(m_ProbeStaging);
+		m_ProbeCopyPending = false;
+		m_ProbeSamples++;
+
+		auto* scene = Scene::GetSingleton();
+		const auto tm = Host::D3D11On12::GetToneMapTelemetry();
+		const auto perf = Host::Perf::Get();
+		const auto& ll = scene->m_FeatureData->LinearLighting;
+
+		logger::info("[Probe] ===== sample {} (frame {}) =====", m_ProbeSamples, perf.frameIndex);
+		// [remake][probe-diag] Layout of the uploaded struct, logged once per probe run:
+		// lets us tell a half3/float3 mismatch apart from a genuinely bad value.
+		{
+			static bool s_layoutLogged = false;
+			if (!s_layoutLogged) {
+				s_layoutLogged = true;
+				logger::info("[Probe] CPU  layout: sizeof(RaytracingData)={} offsetof(RaytracingData,DirectionalLight)={} "
+					"offsetof(RaytracingData,DirectionalLight2)={} sizeof(LightData)={} offsetof(LightData,Color)={} "
+					"offsetof(LightData,Radius)={} offsetof(LightData,Direction)={} offsetof(LightData,Fade)={} "
+					"offsetof(RaytracingData,RemakeProbeActive)={} sizeof(RemakePixelProbe)={}",
+					sizeof(RaytracingData), offsetof(RaytracingData, DirectionalLight), offsetof(RaytracingData, DirectionalLight2),
+					sizeof(LightData), offsetof(LightData, Color), offsetof(LightData, Radius), offsetof(LightData, Direction),
+					offsetof(LightData, Fade), offsetof(RaytracingData, RemakeProbeActive), sizeof(RemakePixelProbe));
+			}
+		}
+		// [remake][probe] Log the RaytracingData that was ACTUALLY uploaded (real DirectionalLight),
+		// not FeatureData.LinearLighting: the shader reads the former.
+		const RaytracingData* rd = m_SceneTLAS ? &m_SceneTLAS->GetRaytracingData() : nullptr;
+		if (rd) {
+			auto fmt3 = [](const float3& v) { return std::format("({:.4f},{:.4f},{:.4f})", v.x, v.y, v.z); };
+			logger::info("[Probe] CPU  DirectionalLight: dir={} color={} fade={:.4f} numDir={} dl2.color={} dl2.fade={:.4f} RemakeProbeActive={}",
+				fmt3(rd->DirectionalLight.Direction), fmt3(rd->DirectionalLight.Color), rd->DirectionalLight.Fade,
+				rd->NumDirectionalLights, fmt3(rd->DirectionalLight2.Color), rd->DirectionalLight2.Fade,
+				rd->RemakeProbeActive);
+			// [remake][probe-diag] Raw storage bits of the same struct, for byte-level comparison
+			// with what the shader read back (GPU Raw* below).
+			{
+				const auto& dl = rd->DirectionalLight;
+				uint16_t cBits[3] = {};
+				memcpy(cBits, &dl.Color, sizeof(cBits));
+				uint16_t radBits = 0;
+				memcpy(&radBits, &dl.Radius, sizeof(radBits));
+				uint32_t fadeBits = 0;
+				float fadeVal = float(dl.Fade);
+				memcpy(&fadeBits, &fadeVal, sizeof(fadeBits));
+				logger::info("[Probe] CPU  Raw: color.half=0x{:04X},0x{:04X},0x{:04X} radius.half=0x{:04X} fade.f32=0x{:08X} "
+					"fadeVal={:.4f} numDir={} probeActive={}",
+					cBits[0], cBits[1], cBits[2], radBits, fadeBits, fadeVal, rd->NumDirectionalLights, rd->RemakeProbeActive);
+			}
+			logger::info("[Probe] CPU  LinearLighting(drv): directionalLightColor=({:.4f},{:.4f},{:.4f}) fade={:.4f}",
+				ll.directionalLightColor.x, ll.directionalLightColor.y, ll.directionalLightColor.z, ll.directionalLightColor.w);
+		} else {
+			logger::info("[Probe] CPU  DirectionalLight: <SceneTLAS unavailable>; LinearLighting.directionalLightColor=({:.4f},{:.4f},{:.4f}) fade={:.4f}",
+				ll.directionalLightColor.x, ll.directionalLightColor.y, ll.directionalLightColor.z, ll.directionalLightColor.w);
+		}
+		logger::info("[Probe] CPU  LinearLighting: enable={} acescg={} dirMult={:.3f} pointMult={:.3f} glowMult={:.3f} emitMult={:.3f} effectMult={:.3f} ambientMult={:.3f}",
+			ll.enableLinearLighting, ll.enableACEScg, ll.directionalLightMult, ll.pointLightMult, ll.glowmapMult, ll.emitColorMult, ll.effectLightingMult, ll.ambientMult);
+		logger::info("[Probe] CPU  AutoExposure: avgLuma={:.4f} gain={:.4f} adaptedEV={:.3f} targetEV={:.3f} | denoiser={} lightsWritten={}",
+			tm.avgLuminance, tm.appliedExposure, tm.adaptedEV, tm.targetEV, perf.denoiser, perf.lightsWritten);
+
+		logger::info("[Probe] GPU  hit={} hitT={:.2f} pos=({:.1f},{:.1f},{:.1f}) instID={} geomSlot={} meshID={} meshType={} vflags=0x{:X} vcolor=({:.3f},{:.3f},{:.3f},{:.3f})",
+			p.Hit, p.HitT, p.PositionWS.x, p.PositionWS.y, p.PositionWS.z, p.InstanceID, p.GeometrySlot, p.MeshID, p.MeshType, p.VertexFlags,
+			p.VertexColor.x, p.VertexColor.y, p.VertexColor.z, p.VertexColor.w);
+		logger::info("[Probe] GPU  mat: type={} feature={} shaderFlags=0x{:08X} alphaFlags=0x{:X} alphaThreshold={:.4f} diffuseTex={} normalTex={} emissiveColor=({:.3f},{:.3f},{:.3f},{:.3f})",
+			p.MatType, p.MatFeature, p.ShaderFlags, p.AlphaFlags, p.AlphaThreshold, p.DiffuseTexID, p.NormalTexID,
+			p.EmissiveColor.x, p.EmissiveColor.y, p.EmissiveColor.z, p.EmissiveColor.w);
+		logger::info("[Probe] GPU  surface: N=({:.3f},{:.3f},{:.3f}) rough={:.3f} albedo=({:.4f},{:.4f},{:.4f}) metal={:.2f} F0=({:.3f},{:.3f},{:.3f}) specVis={:.2f} emissive=({:.3f},{:.3f},{:.3f})",
+			p.NormalWS.x, p.NormalWS.y, p.NormalWS.z, p.Roughness, p.DiffuseAlbedo.x, p.DiffuseAlbedo.y, p.DiffuseAlbedo.z, p.Metallic,
+			p.F0.x, p.F0.y, p.F0.z, p.SpecVis, p.Emissive.x, p.Emissive.y, p.Emissive.z);
+		logger::info("[Probe] GPU  light: sunNoL={:.4f} sunIrr=({:.4f},{:.4f},{:.4f}) bounceHitDist={:.2f}",
+			p.SunNoL, p.SunIrradiance.x, p.SunIrradiance.y, p.SunIrradiance.z, p.BounceHitDist);
+		logger::info("[Probe] GPU  directDiff=({:.4f},{:.4f},{:.4f}) directSpec=({:.4f},{:.4f},{:.4f})",
+			p.DirectDiff.x, p.DirectDiff.y, p.DirectDiff.z, p.DirectSpec.x, p.DirectSpec.y, p.DirectSpec.z);
+		logger::info("[Probe] GPU  indirect=({:.4f},{:.4f},{:.4f}) diffFactor=({:.4f},{:.4f},{:.4f}) demodIndirect=({:.4f},{:.4f},{:.4f})",
+			p.Indirect.x, p.Indirect.y, p.Indirect.z, p.DiffFactor.x, p.DiffFactor.y, p.DiffFactor.z, p.DemodIndirect.x, p.DemodIndirect.y, p.DemodIndirect.z);
+		logger::info("[Probe] GPU  OutputRGB=({:.4f},{:.4f},{:.4f}) viewZ={:.2f} clipDepth={:.6f}",
+			p.OutputRGB.x, p.OutputRGB.y, p.OutputRGB.z, p.ViewZ, p.ClipDepth);
+		logger::info("[Probe] GPU  Raw: RawColor=(0x{:08X},0x{:08X}) RawFade=0x{:08X} RawNumDirProbe=0x{:08X}",
+			p.RawColorBitsXY, p.RawColorBitsZRad, p.RawFadeBits, p.RawNumDirAndProbe);
+
+		// CPU enrichment: what the engine thinks is under the crosshair.
+		if (auto* pick = RE::CrosshairPickData::GetSingleton()) {
+			if (auto refPtr = pick->target.get()) {
+				auto* ref = refPtr.get();
+				std::string nif;
+				if (auto* base = ref->GetBaseObject()) {
+					if (auto* model = base->As<RE::TESModel>()) {
+						if (const char* m = model->GetModel())
+							nif = m;
+					}
+				}
+				const char* name = ref->GetDisplayFullName();
+				logger::info("[Probe] CPU  crosshair: formID=0x{:08X} editorID={} name={} nif={}",
+					ref->GetFormID(), ref->GetFormEditorID() ? ref->GetFormEditorID() : "", name ? name : "", nif);
+			} else {
+				logger::info("[Probe] CPU  crosshair: <none> (static without collision?)");
+			}
+		}
+
+		// CPU enrichment: map probe.MeshID back to the scene mesh (name, owner ref, diffuse texture file).
+		if (auto* sg = scene->GetSceneGraph()) {
+			for (const auto& [tri, mesh] : sg->GetDirectMeshes()) {
+				if (!mesh || mesh->GetMeshIndex() != p.MeshID)
+					continue;
+				std::string ownerStr = "<orphan>";
+				if (auto* owner = mesh->GetOwner()) {
+					const char* n = owner->GetDisplayFullName();
+					ownerStr = std::format("0x{:08X} {}", owner->GetFormID(), n ? n : "");
+				}
+				std::string texName = "<unknown>";
+				if (auto* mat = dynamic_cast<LightingMaterial*>(mesh->GetMaterial().get())) {
+					if (mat->m_DiffuseTexture.sourceTexture) {
+						if (auto* src = netimmerse_cast<RE::NiSourceTexture*>(mat->m_DiffuseTexture.sourceTexture))
+							texName = src->name.c_str() ? src->name.c_str() : "<unnamed>";
+					}
+				}
+				logger::info("[Probe] CPU  sceneMesh[{}]: name={} owner={} diffuseTexFile={}",
+					p.MeshID, mesh->GetName().c_str(), ownerStr, texName);
+				break;
+			}
+		}
+
+		if (!active)
+			logger::info("[Probe] window closed after {} samples", m_ProbeSamples);
 	}
 }

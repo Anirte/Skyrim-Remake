@@ -587,7 +587,8 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 			const bool looksUnlit = identity.find("off") != std::string::npos ||
 				identity.find("unlit") != std::string::npos ||
 				identity.find("extinguished") != std::string::npos ||
-				identity.find("burnt") != std::string::npos;
+				identity.find("burnt") != std::string::npos ||
+				identity.find("empty") != std::string::npos; // [remake] empty sconces/candlesticks are unlit
 			if (looksUnlit) {
 				return RE::BSContainer::ForEachResult::kContinue;
 			}
@@ -601,10 +602,16 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 				if (!a_object || a_depth > 4 || flamePoints.size() >= 64) {
 					return;
 				}
+				if (Util::Adapter::IsNiAVObjectHidden(a_object)) {
+					return; // [remake] skip hidden/extinguished flame nodes
+				}
 				const char* name = a_object->name.c_str();
 				if (name) {
 					const std::string nodeName = toLower(name);
-					if (nodeName.find("flame") != std::string::npos || nodeName.find("candle") != std::string::npos ||
+					// [remake] real flame/particle nodes only ("candle" still matches empty
+					// candlesticks); vanilla candles attach their flame via AddOnNode, and the
+					// hidden-node guard above filters the extinguished ones.
+					if (nodeName.find("flame") != std::string::npos ||
 						nodeName.find("fire") != std::string::npos || nodeName.find("mps") != std::string::npos ||
 						nodeName.find("addon") != std::string::npos) {
 						flamePoints.push_back(a_object->world.translate);
@@ -618,14 +625,9 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 			};
 			collectFlames(ni3D, 0);
 
+			// [remake] do not fabricate candle lights on empty/unlit sconces without real flame nodes
 			if (flamePoints.empty()) {
-				const auto& bound = ni3D->worldBound;
-				if (bound.radius > 0.0f) {
-					flamePoints.push_back(RE::NiPoint3(bound.center.x, bound.center.y, bound.center.z + bound.radius * 0.55f));
-				} else {
-					const auto position = refr->GetPosition();
-					flamePoints.push_back(RE::NiPoint3(position.x, position.y, position.z + 18.0f));
-				}
+				return RE::BSContainer::ForEachResult::kContinue;
 			}
 
 			++candleRefs;

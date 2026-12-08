@@ -753,8 +753,16 @@ void Scene::UpdateBootstrapLinearLighting(nvrhi::ICommandList* a_commandList)
 		auto* sky = RE::Sky::GetSingleton();
 		auto* ssn = Util::Adapter::GetShadowSceneNode(0);
 
-		// 1) Sun / Moon directional light from engine sunLight or weather sunlight color
-		if (ssn && ssn->GetRuntimeData().sunLight && ssn->GetRuntimeData().sunLight->light) {
+		// 1) Sun / Moon directional light from engine sunLight or weather sunlight color.
+		// [remake][probe] The engine sun node is driven by the culled sky pass: at night it can
+		// stay frozen at its last DAYTIME transform/colour, which shows up as a sudden sun-lit
+		// frame at 23:00. When the analytic sun is below the horizon, take the (per-frame
+		// weather-updated) night sky sunlight colour instead of the possibly stale NiLight.
+		Util::Celestial::NightLights night;
+		const bool haveNight = Util::Celestial::GetNightLights(night);
+		const bool sunBelowHorizon = haveNight && night.SunBelowHorizon;
+
+		if (!sunBelowHorizon && ssn && ssn->GetRuntimeData().sunLight && ssn->GetRuntimeData().sunLight->light) {
 			auto* sunLight = ssn->GetRuntimeData().sunLight->light.get();
 			const auto& rd = sunLight->GetLightRuntimeData();
 			const float3 srgbColor(std::max(rd.diffuse.red, 0.0f), std::max(rd.diffuse.green, 0.0f), std::max(rd.diffuse.blue, 0.0f));
@@ -765,6 +773,14 @@ void Scene::UpdateBootstrapLinearLighting(nvrhi::ICommandList* a_commandList)
 			const float3 srgbColor(std::max(sunCol.red, 0.0f), std::max(sunCol.green, 0.0f), std::max(sunCol.blue, 0.0f));
 			dirColorWorking = Util::Celestial::ToLightInputSpace(srgbColor, ll);
 			dirFade = 1.0f;
+		}
+
+		// [remake][probe] Twilight ramp: soften the sun on/off switch within ~5 deg of the
+		// horizon so crossing it does not pop the whole scene between day and night.
+		if (haveNight && !sunBelowHorizon) {
+			const float sunElevSin = night.SunDirection.z;
+			if (sunElevSin < 0.087f)
+				dirFade *= std::clamp(sunElevSin / 0.087f, 0.0f, 1.0f);
 		}
 
 		// 2) Exterior hemisphere sky color from current weather (average of upper and lower sky)

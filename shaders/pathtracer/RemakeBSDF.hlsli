@@ -99,9 +99,10 @@ namespace Remake
     // ------------------------------------------------------------------
     struct BsdfSample
     {
-        float3 L;      // исходящее направление (от поверхности)
+        float3 L;          // исходящее направление (от поверхности)
         float  pdf;
-        float3 weight; // f(L)*NoL / pdf
+        float3 weight;     // f(L)*NoL / pdf
+        bool   isSpecular; // [remake][probe] какой лепесток выбран — для Diffuse/Specular NRD
     };
 
     BsdfSample SampleSurface(in Surface s, float3 V, inout Rng r)
@@ -117,35 +118,67 @@ namespace Remake
         float3 f0 = s.F0;
         float3 fresnelAvg = f0 + (1.0f - f0) * SchlickFresnel(NoV);
 
-        // Вероятность выбрать спекуляр vs диффуз — по доле энергии Френеля
-        // и металличности (у металла диффуза нет).
-        float specProb = clamp(max(max(fresnelAvg.r, fresnelAvg.g), fresnelAvg.b), 0.0f, 1.0f);
-        specProb = lerp(specProb, 1.0f, s.Metallic);
-        specProb = clamp(specProb, 0.02f, 0.98f);
+        // [remake][probe] Вероятность — по СООТНОШЕНИЮ энергий обоих лепестков.
+        // Старая формула (абсолютный fresnelAvg) на воде (diffuse=0, F0=0.02) давала
+        // specProb=0.05, т.е. 95% лучей уходили в нулевой диффуз -> чёрная вода.
+        float specLuma = max(max(fresnelAvg.r, fresnelAvg.g), fresnelAvg.b);
+        float3 kdFull = s.DiffuseAlbedo * (1.0f - s.Metallic);
+        float diffLuma = max(max(kdFull.r, kdFull.g), kdFull.b);
+        float totalLuma = specLuma + diffLuma;
+        float specProb = (totalLuma > 1e-6f) ? (specLuma / totalLuma) : 1.0f;
+        specProb = (diffLuma > 1e-6f) ? clamp(specProb, 0.02f, 0.98f) : 1.0f;
 
+        // Local basis from the shading tangent: VNDF needs V in the SAME basis the
+        // half-vector is built in. Falls back to an arbitrary ONB if the tangent
+        // degenerated (water without vertex tangents, flipped normals).
         float3 T, B;
-        MakeONB(N, T, B);
+        T = s.Tangent - N * dot(s.Tangent, N);
+        const float tLen2 = dot(T, T);
+        if (tLen2 > 1e-8f && isfinite(tLen2))
+        {
+            T *= rsqrt(tLen2);
+            B = cross(N, T);
+        }
+        else
+        {
+            MakeONB(N, T, B);
+        }
 
         if (NextFloat(r) < specProb)
         {
-            float3 Hl = SampleGGX(NextFloat2(r), s.Roughness);
-            float3 H = LocalToWorld(Hl, T, B, N);
-            float3 L = reflect(-V, H);
-            float NoL = dot(N, L);
+            // GGX spherical-cap VNDF (Dupuy & Benyoub 2023). Sampling the visible
+            // normals makes the estimator exactly G2/G1 * F: no D, no VoH division,
+            // and no fireflies from grazing angles the way SampleGGX produced.
+            const float3 Ve = float3(dot(V, T), dot(V, B), NoV);
+            const float3 Hl = SampleGGX_VNDF(Ve, NextFloat2(r), s.Roughness);
+            const float3 H = LocalToWorld(Hl, T, B, N);
+            const float3 L = reflect(-V, H);
+            const float NoL = dot(N, L);
+            bs.isSpecular = true;
             if (NoL <= 0.0f) { bs.L = V; bs.pdf = 1.0f; bs.weight = 0; return bs; }
-            float NoH = max(dot(N, H), 0.0f);
-            float VoH = max(dot(V, H), 0.0f);
-            float3 f = SpecularGGX(NoV, NoL, NoH, VoH, f0, s.Roughness);
-            float pdfSpec = GGXPdf(NoH, s.Roughness) / max(4.0f * VoH, 1e-4f);
+            const float NoH = max(dot(N, H), 0.0f);
+            const float VoH = max(dot(V, H), 0.0f);
+
+            const float a  = max(s.Roughness * s.Roughness, 1e-4f);
+            const float a2 = a * a;
+            const float sV = sqrt(NoV * NoV * (1.0f - a2) + a2);
+            const float sL = sqrt(NoL * NoL * (1.0f - a2) + a2);
+            // Smith height-correlated: G2/G1 (VNDF exact weight) and G1 for the pdf.
+            const float g2OverG1 = (NoL * (NoV + sV)) / max(NoL * sV + NoV * sL, 1e-7f);
+            const float3 F = FresnelSchlick(f0, VoH);
+            const float G1 = (2.0f * NoV) / max(NoV + sV, 1e-7f);
+            const float pdfSpec = (DistributionGGX(NoH, s.Roughness) * G1) / max(4.0f * NoV, 1e-7f);
+
             bs.L = L;
-            bs.pdf = pdfSpec * specProb;
-            bs.weight = f * NoL / max(bs.pdf, 1e-7f);
+            bs.pdf = max(pdfSpec * specProb, 1e-7f);
+            bs.weight = g2OverG1 * F / max(specProb, 1e-6f);
         }
         else
         {
             float3 Ll = SampleCosineHemisphere(NextFloat2(r));
             float3 L = LocalToWorld(Ll, T, B, N);
             float NoL = dot(N, L);
+            bs.isSpecular = false;
             if (NoL <= 0.0f) { bs.L = V; bs.pdf = 1.0f; bs.weight = 0; return bs; }
             float3 kd = s.DiffuseAlbedo * (1.0f - s.Metallic);
             float3 f = DiffuseLambert(kd);

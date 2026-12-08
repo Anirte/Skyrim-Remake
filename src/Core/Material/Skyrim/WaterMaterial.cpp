@@ -53,6 +53,13 @@ void WaterMaterial::UpdateTextures(RE::BSShaderMaterial* shaderMaterial)
 	auto waterMaterial = reinterpret_cast<RE::BSWaterShaderMaterial*>(shaderMaterial);
 	auto waterData = reinterpret_cast<Data*>(m_Data.get());
 
+	// [remake] Default to "no texture" so a failed update never leaves an
+	// uninitialized bindless index behind (shaders check for 0xFFFF).
+	waterData->NormalsTexture1 = 0xFFFFu;
+	waterData->NormalsTexture2 = 0xFFFFu;
+	waterData->NormalsTexture3 = 0xFFFFu;
+	waterData->NormalsTexture4 = 0xFFFFu;
+
 	if (m_NormalTexture1.Update(waterMaterial->normalTexture1, defaultNormal)) {
 		waterData->NormalsTexture1 = m_NormalTexture1.texture.GetDescriptorIndex();
 		waterData->TexLODBias = m_NormalTexture1.texture.GetLODBias();

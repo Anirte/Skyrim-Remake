@@ -1908,6 +1908,18 @@ float main(float4 position : SV_Position) : SV_Depth
 				depthTexture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)) : nullptr;
 			auto& mainDepth = depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 			auto* mainDsv = reinterpret_cast<ID3D11DepthStencilView*>(mainDepth.views[0]);
+			{
+				// Diagnostic: confirm what the depth injection actually sees each frame (once).
+				static bool s_depthLog = false;
+				if (!s_depthLog) {
+					s_depthLog = true;
+					logger::info(
+						"[Host] PTDepth: depth12={} mainDsv={} savedDsv={} viewport={}x{} wrapped={}",
+						(void*)depth12, (void*)mainDsv, (void*)savedDsv,
+						viewport.Width, viewport.Height,
+						(bool)(g_ptDepthWrapped && g_ptDepthWrappedSrv));
+				}
+			}
 			if (depth12 && mainDsv && EnsureWrappedPathTracedDepth(depth12) && g_ptDepthWrappedSrv) {
 				ID3D11Resource* wrappedDepthResource = g_ptDepthWrapped.get();
 				g_on12Device->AcquireWrappedResources(&wrappedDepthResource, 1);

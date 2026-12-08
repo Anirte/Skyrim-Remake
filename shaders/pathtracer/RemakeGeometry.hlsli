@@ -15,6 +15,7 @@
 #include "interop/VertexDesc.hlsli"
 #include "interop/Properties.hlsli"
 #include "interop/Material/Skyrim/LightingMaterialData.hlsli"
+#include "interop/Material/Skyrim/DistantTreeMaterialData.hlsli"
 
 #include "pathtracer/RemakeSampling.hlsli"
 
@@ -23,7 +24,9 @@ namespace Remake
     // ---- доступ к слотам сцены (формат индирекции CERT: slot | instanceID<<16) ----
     uint RemakeMeshSlot(uint instanceIdx, uint geometryIdx)
     {
-        const Instance inst = Instances[NonUniformResourceIndex(instanceIdx)];
+        // [remake] instanceIdx приходит из RayQuery и может быть больше NumInstances
+        // (BUY-слот BLAS'а) — обязан быть зажат, иначе чтение мусора -> «белая» геометрия.
+        const Instance inst = Instances[NonUniformResourceIndex(min(instanceIdx, Raytracing.NumInstances))];
         uint safeGeom = (inst.NumGeometry > 1u) ? min(geometryIdx, inst.NumGeometry - 1u) : 0u;
         uint slot = min(inst.FirstGeometryID + safeGeom, Raytracing.NumMeshes);
         return MeshSlotRemap.Load(slot * 4) & 0xFFFF;
@@ -127,6 +130,15 @@ namespace Remake
             v.Color.z = (p >> 16) & 0xFF;
             v.Color.w = (p >> 24) & 0xFF;
         }
+        else
+        {
+            // [remake] нет цвета вершин — нейтральный БЕЛЫЙ (255), иначе модуляция
+            // альбедо нулём гасит материал целиком.
+            v.Color.x = 255u;
+            v.Color.y = 255u;
+            v.Color.z = 255u;
+            v.Color.w = 255u;
+        }
 
         if (desc.HasFlag(VertexFlags::LandData))
         {
@@ -172,14 +184,17 @@ namespace Remake
         Transform xform;
         Properties props;
         uint      meshSlot;
+        uint      instanceID;    // [probe] clamped CommittedInstanceID
+        uint      geometrySlot;  // [probe] index into Meshes[] after remap
         Vertex    v0, v1, v2;
         float3    bary;
         float3    positionWS;
+        float3    faceNormalWS;
         float2    uv;
         float3    normalWS;
         float3    tangentWS;
         float3    bitangentWS;
-        float4    color;      // /255, RGBA (vertex paint)
+        float4    color;      // [0..1] RGBA (vertex paint, unpack())
         float4    land0, land1;
         float     hitT;
     };
@@ -191,13 +206,20 @@ namespace Remake
     bool ResolveHit(RayQuery<FLAGS> q, float3 rayOrigin, float3 rayDir, out HitInfo h)
     {
         h = (HitInfo)0;
-        uint instIdx = q.CommittedInstanceIndex();
-        uint geomIdx = q.CommittedGeometryIndex();
+        // [remake] CommittedInstanceID, а не Index: Index — это слот в BLAS-буфере
+        // инстансов TLAS, а наши данные (Instances/MeshSlotRemap) индексуются именно ID.
+        const uint instIdx = min(q.CommittedInstanceID(), Raytracing.NumInstances);
+        const uint geomIdx = q.CommittedGeometryIndex();
         uint primIdx = q.CommittedPrimitiveIndex();
 
         h.instance = Instances[NonUniformResourceIndex(instIdx)];
-        h.meshSlot = RemakeMeshSlot(instIdx, geomIdx);
-        h.mesh = Meshes[NonUniformResourceIndex(h.meshSlot)];
+        // [remake] geometrySlot — индекс в Meshes[], meshSlot (MeshID) — индекс в
+        // PropertiesBuffer/Transforms. Раньше одно использовалось для другого.
+        const uint geometrySlot = RemakeMeshSlot(instIdx, geomIdx);
+        h.mesh = Meshes[NonUniformResourceIndex(geometrySlot)];
+        h.meshSlot = h.mesh.MeshID;
+        h.instanceID = instIdx;
+        h.geometrySlot = geometrySlot;
         h.props = RemakeProperties(h.meshSlot);
 
         if (h.mesh.Type == MeshType::MergedInstance)
@@ -219,45 +241,88 @@ namespace Remake
 
         h.bary = RemakeBary(q.CommittedTriangleBarycentrics());
 
-        const float3 p0 = mul(h.xform.Transform, float4(h.v0.Position, 1.0));
-        const float3 p1 = mul(h.xform.Transform, float4(h.v1.Position, 1.0));
-        const float3 p2 = mul(h.xform.Transform, float4(h.v2.Position, 1.0));
+        // [remake] полная цепочка: mesh-трансформ, поверх — instance-трансформ.
+        const float3x3 objectToWorld3x3 = mul((float3x3)h.instance.Transform, (float3x3)h.xform.Transform);
+
+        const float3 p0 = mul(h.instance.Transform, float4(mul(h.xform.Transform, float4(h.v0.Position, 1.0f)), 1.0f));
+        const float3 p1 = mul(h.instance.Transform, float4(mul(h.xform.Transform, float4(h.v1.Position, 1.0f)), 1.0f));
+        const float3 p2 = mul(h.instance.Transform, float4(mul(h.xform.Transform, float4(h.v2.Position, 1.0f)), 1.0f));
         h.positionWS = Interp3(p0, p1, p2, h.bary);
+
+        const float3 faceN = cross(p1 - p0, p2 - p0);
+        const float faceLenSq = dot(faceN, faceN);
+        h.faceNormalWS = faceLenSq > 1e-12f ? faceN * rsqrt(faceLenSq) : float3(0.0f, 0.0f, 1.0f);
 
         h.uv = Interp2(h.v0.Texcoord0, h.v1.Texcoord0, h.v2.Texcoord0, h.bary);
 
-        const float3 n0 = mul((float3x3)h.xform.Transform, (float3)h.v0.Normal);
-        const float3 n1 = mul((float3x3)h.xform.Transform, (float3)h.v1.Normal);
-        const float3 n2 = mul((float3x3)h.xform.Transform, (float3)h.v2.Normal);
-        h.normalWS = normalize(Interp3(n0, n1, n2, h.bary));
+        // Нормали/тангенги: только если они реально есть в вершинном формате,
+        // с безопасной нормализацией (иначе NaN -> белые/чёрные полигоны).
+        const bool hasNormal = h.mesh.VertexDesc.HasFlag(VertexFlags::Normal);
+        if (hasNormal)
+        {
+            const float3 n0 = mul(objectToWorld3x3, (float3)h.v0.Normal);
+            const float3 n1 = mul(objectToWorld3x3, (float3)h.v1.Normal);
+            const float3 n2 = mul(objectToWorld3x3, (float3)h.v2.Normal);
+            const float3 n = Interp3(n0, n1, n2, h.bary);
+            const float nLenSq = dot(n, n);
+            h.normalWS = nLenSq > 1e-12f ? n * rsqrt(nLenSq) : h.faceNormalWS;
+        }
+        else
+        {
+            h.normalWS = h.faceNormalWS;
+        }
 
-        const float3 t0 = mul((float3x3)h.xform.Transform, (float3)h.v0.Tangent);
-        const float3 t1 = mul((float3x3)h.xform.Transform, (float3)h.v1.Tangent);
-        const float3 t2 = mul((float3x3)h.xform.Transform, (float3)h.v2.Tangent);
-        h.tangentWS = normalize(Interp3(t0, t1, t2, h.bary));
+        const bool hasTangent = hasNormal && h.mesh.VertexDesc.HasFlag(VertexFlags::Tangent);
+        if (hasTangent)
+        {
+            const float3 t = Interp3(mul(objectToWorld3x3, (float3)h.v0.Tangent),
+                                     mul(objectToWorld3x3, (float3)h.v1.Tangent),
+                                     mul(objectToWorld3x3, (float3)h.v2.Tangent), h.bary);
+            const float3 b = Interp3(mul(objectToWorld3x3, (float3)h.v0.Bitangent),
+                                     mul(objectToWorld3x3, (float3)h.v1.Bitangent),
+                                     mul(objectToWorld3x3, (float3)h.v2.Bitangent), h.bary);
 
-        const float3 b0 = mul((float3x3)h.xform.Transform, (float3)h.v0.Bitangent);
-        const float3 b1 = mul((float3x3)h.xform.Transform, (float3)h.v1.Bitangent);
-        const float3 b2 = mul((float3x3)h.xform.Transform, (float3)h.v2.Bitangent);
-        h.bitangentWS = normalize(Interp3(b0, b1, b2, h.bary));
+            float3 T = t - h.normalWS * dot(t, h.normalWS);
+            const float tLenSq = dot(T, T);
+            if (tLenSq > 1e-12f)
+            {
+                T *= rsqrt(tLenSq);
+                float3 B = b - h.normalWS * dot(b, h.normalWS);
+                const float bLenSq = dot(B, B);
+                B = bLenSq > 1e-12f ? B * rsqrt(bLenSq) : cross(h.normalWS, T);
+                h.tangentWS = T;
+                h.bitangentWS = B;
+            }
+            else
+            {
+                MakeONB(h.normalWS, h.tangentWS, h.bitangentWS);
+            }
+        }
+        else
+        {
+            MakeONB(h.normalWS, h.tangentWS, h.bitangentWS);
+        }
 
-        h.color = Interp4((float4)h.v0.Color, (float4)h.v1.Color, (float4)h.v2.Color, h.bary) / 255.0f;
-        h.land0 = Interp4((float4)h.v0.LandBlend0, (float4)h.v1.LandBlend0, (float4)h.v2.LandBlend0, h.bary);
-        h.land1 = Interp4((float4)h.v0.LandBlend1, (float4)h.v1.LandBlend1, (float4)h.v2.LandBlend1, h.bary);
+        // [remake][probe-fix] ubyte4f — это битовые поля (uint x:8); каст (float4) читал
+        // их как ОДИН uint (0xFFFFFFFF/255 = 16843010.0), отсюда albedo ~4e16 и
+        // выжженный Output=65504. unpack() возвращает нормализованный [0..1] float4.
+        if (h.mesh.VertexDesc.HasFlag(VertexFlags::Colors))
+            h.color = Interp4((float4)h.v0.Color.unpack(), (float4)h.v1.Color.unpack(), (float4)h.v2.Color.unpack(), h.bary);
+        else
+            h.color = float4(1.0f, 1.0f, 1.0f, 1.0f);
+
+        h.land0 = Interp4((float4)h.v0.LandBlend0.unpack(), (float4)h.v1.LandBlend0.unpack(), (float4)h.v2.LandBlend0.unpack(), h.bary);
+        h.land1 = Interp4((float4)h.v0.LandBlend1.unpack(), (float4)h.v1.LandBlend1.unpack(), (float4)h.v2.LandBlend1.unpack(), h.bary);
 
         h.hitT = q.CommittedRayT();
-        // Нормаль треугольника из мировых позиций (устойчиво к вырожденным vertex normals)
-        h.normalWS = length(h.normalWS) > 0.5f ? h.normalWS : normalize(cross(p1 - p0, p2 - p0));
         return true;
     }
 
     // Face normal (геометрическая) — для backface и ray offset.
     float3 FaceNormal(in HitInfo h)
     {
-        const float3 p0 = mul(h.xform.Transform, float4(h.v0.Position, 1.0));
-        const float3 p1 = mul(h.xform.Transform, float4(h.v1.Position, 1.0));
-        const float3 p2 = mul(h.xform.Transform, float4(h.v2.Position, 1.0));
-        return normalize(cross(p1 - p0, p2 - p0));
+        // [remake] уже посчитана в ResolveHit с учётом instance.Transform.
+        return h.faceNormalWS;
     }
 
     // Alpha-test: возвращает покрытие [0,1] (1 = непрозрачно).
@@ -279,6 +344,89 @@ namespace Remake
         if ((h.props.ShaderFlags & ShaderFlags::kVertexAlpha) && !(h.props.ShaderFlags & ShaderFlags::kTreeAnim))
             alpha *= h.color.a;
         return alpha;
+    }
+
+    // ---- лёгкие читалки для кандидата RayQuery (без полного декода вершины) ----
+    float2 RemakeVertexUV(in Mesh mesh, uint vertexIdx)
+    {
+        const VertexDesc desc = mesh.VertexDesc;
+        if (!desc.HasFlag(VertexFlags::UV))
+            return float2(0.0f, 0.0f);
+        const uint base = mesh.VertexOffset + min(vertexIdx, (uint)mesh.NumVertices - 1u) * (uint)desc.GetVertexSize();
+        const uint p = Vertices[NonUniformResourceIndex(mesh.VertexID)].Load(base + desc.GetAttributeOffset(VertexAttribute::Texcoord0));
+        return float2(f16tof32(p & 0xFFFF), f16tof32(p >> 16));
+    }
+
+    float RemakeVertexAlpha(in Mesh mesh, uint vertexIdx)
+    {
+        const VertexDesc desc = mesh.VertexDesc;
+        if (!desc.HasFlag(VertexFlags::Colors))
+            return 1.0f;
+        const uint base = mesh.VertexOffset + min(vertexIdx, (uint)mesh.NumVertices - 1u) * (uint)desc.GetVertexSize();
+        const uint p = Vertices[NonUniformResourceIndex(mesh.VertexID)].Load(base + desc.GetAttributeOffset(VertexAttribute::Color));
+        return (float)((p >> 24) & 0xFF) * (1.0f / 255.0f);
+    }
+
+    // [remake] Проверка альфы КАНДИДАТА RayQuery: вызывается ДО коммита хита, чтобы
+    // не требовался ручной перезапуск трея (старый путь терял следующие пересечения).
+    // Возвращает true — поверхность непрозрачна в этой точке (хит принимаем).
+    // skipWater: refracted rays and shadow rays pass THROUGH water surfaces
+    // (otherwise waterfalls block the sun and the refracted ray re-hits water).
+    bool EvaluateCandidateAlpha(uint instID, uint geomIdx, uint primIdx, float2 bary, float mipLevel, bool skipWater)
+    {
+        const uint safeInst = min(instID, Raytracing.NumInstances);
+        const Instance inst = Instances[NonUniformResourceIndex(safeInst)];
+        const Mesh mesh = Meshes[NonUniformResourceIndex(RemakeMeshSlot(safeInst, geomIdx))];
+
+        uint localPrim = primIdx;
+        if (mesh.Type == MeshType::MergedInstance)
+            localPrim = localPrim % max((uint)mesh.NumTriangles, 1u);
+
+        const Properties props = RemakeProperties(mesh.MeshID);
+        const MaterialBaseData baseMat = Materials[0].Load<MaterialBaseData>(mesh.GetMaterialOffset());
+
+        if (baseMat.Type == Type::Water)
+            return !skipWater;
+
+        if ((props.AlphaFlags & AlphaFlags::Test) == 0)
+            return true;
+
+        const Triangle tri = RemakeTriangle(mesh, localPrim);
+        const float3 w = RemakeBary(bary);
+        const float2 uv = baseMat.TexCoord(Interp2(
+            RemakeVertexUV(mesh, tri.x),
+            RemakeVertexUV(mesh, tri.y),
+            RemakeVertexUV(mesh, tri.z), w));
+
+        float alpha = 1.0f;
+        uint16_t alphaTex = 0xFFFFu;
+        if (baseMat.Type == Type::DistantTree)
+        {
+            const DistantTreeMaterialData tree = Materials[0].Load<DistantTreeMaterialData>(mesh.GetMaterialOffset());
+            alphaTex = tree.TreeLODAtlas;
+        }
+        else
+        {
+            const LightingMaterialData mat = Materials[0].Load<LightingMaterialData>(mesh.GetMaterialOffset());
+            alphaTex = mat.DiffuseTexture;
+            alpha *= mat.MaterialAlpha;
+        }
+
+        if (alphaTex != 0xFFFFu)
+            alpha *= Textures[NonUniformResourceIndex(alphaTex)].SampleLevel(DefaultSampler, uv, mipLevel).a;
+
+        alpha *= props.Alpha * inst.Alpha;
+
+        if ((props.ShaderFlags & ShaderFlags::kVertexAlpha) && !(props.ShaderFlags & ShaderFlags::kTreeAnim))
+        {
+            const float a0 = RemakeVertexAlpha(mesh, tri.x);
+            const float a1 = RemakeVertexAlpha(mesh, tri.y);
+            const float a2 = RemakeVertexAlpha(mesh, tri.z);
+            const float vertexAlpha = a0 * w.x + a1 * w.y + a2 * w.z;
+            alpha *= vertexAlpha;
+        }
+
+        return alpha >= (float)props.AlphaThreshold;
     }
 }
 

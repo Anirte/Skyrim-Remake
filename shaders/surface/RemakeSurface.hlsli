@@ -99,6 +99,7 @@ namespace Remake
         float3 Emissive;
         float  AO;                // ambient occlusion [0,1]
         float  FoliageTranslucency;
+        float3 TransmissionColor; // tint of light passing through (water, glass)
 
         // --- расширение Remake ---
         float  Porosity;          // [0,1] пористость активного материала (Э6)
@@ -130,6 +131,7 @@ namespace Remake
         s.Roughness   = 0.5;
         s.AO          = 1.0;
         s.IOR         = 1.5;
+        s.TransmissionColor = float3(1.0f, 1.0f, 1.0f);
         s.LayerCount  = 0;
         s.State       = MakeEmptyState();
         return s;

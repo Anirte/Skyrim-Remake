@@ -145,6 +145,8 @@ PackedSurfaceData PSD_Pack(
     d.roughMetallic    = f32tof16(roughness) | (f32tof16(metallic) << 16);
     d.materialData     = PSD_PackMaterialData(materialFeature, hasSpecularTransmission);
     d.viewDepth        = viewDepth;
+    // DXIL validation rejects undefined values even in unused UAV padding.
+    d.pad0 = d.pad1 = d.pad2 = 0u;
     return d;
 }
 
