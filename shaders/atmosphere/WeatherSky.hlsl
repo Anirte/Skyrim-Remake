@@ -16,6 +16,7 @@ SamplerState FieldSampler : register(s1);
 #endif
 #if CLOUD_VIEW
 #include "interop/CameraData.hlsli"
+#include "atmosphere/CloudBayer.hlsli"
 ConstantBuffer<CameraData> CloudCamera : register(b1);
 RWTexture2D<float4> DepthKm : register(u1);
 RWTexture2D<float4> FrontVolume : register(u2); // [remake]
@@ -101,22 +102,55 @@ float3 RealmRadiance(float3 dir)
 // [remake] Air fields use km and SI velocities. The nonlinear Z lattice resolves
 // the boundary layer more finely than the tropopause.
 #include "atmosphere/DensityAtlas.hlsli"
+// [remake] Full-resolution procedural silhouettes inside the cloud view.
 #if CLOUD_VIEW
 #include "atmosphere/CloudMedium.hlsli"
 #endif
+// [remake] Conservative empty-space distances over the density clipmaps.
+Texture3D<float> CloudSdf : register(t8);
+
+float SampleCloudSdfKm(float3 p,out float4 localWind)
+{
+    float3 uvw = float3(0.5+(p.xy-Atmosphere.FieldCenterKm)/max(Atmosphere.FieldSpanKm,1.0),
+                       (4.0*sqrt(max(p.z,0.0))+0.5)/17.0);
+    localWind = WindField.SampleLevel(FieldSampler,saturate(uvw),0);
+    [unroll] for (uint level=0;level<4;level++)
+    {
+        float4 grid = Atmosphere.DensityGrid[level];
+        // [remake] Same clipmap selection as ExtinctionKm().
+        float3 r = abs(p-grid.xyz)/(grid.w*float3(128,128,64));
+        float edge = max(r.x,max(r.y,r.z));
+        if (edge >= 1.0) continue;
+        // [remake] The SDF is four times coarser than the atlas: 64x64x32 per level.
+        float3 cell = (p-grid.xyz)/(4.0*grid.w)+float3(32,32,16);
+        uint slab=min(15u,(uint)max(0.0,cell.z*0.5));
+        float stamp=Atmosphere.SliceTimes[slab/4][slab%4];
+        // [remake] Identical wind advection, expressed in coarse cells.
+        cell -= localWind.xyz*(0.001*CloudDriftRate*clamp(Atmosphere.Time-stamp,0.0,0.5)/(4.0*grid.w));
+        // [remake] Near a clipmap border the padded distance is not trustworthy:
+        // report no empty space instead of skipping into the neighbouring level.
+        float margin=max(0.0,1.0-edge)*32.0*grid.w;
+        float2 xy = clamp(cell.xy,0.5,63.5);
+        float z = clamp(cell.z,0.5,31.5)+32.0*level;
+        return min(margin,max(CloudSdf.SampleLevel(FieldSampler,float3(xy,z)/float3(64,64,128),0),0.0));
+    }
+    // [remake] Outside every clipmap there is no distance field: never skip.
+    return 0.0f;
+}
 
 // [remake] Intersection with an altitude shell, using the stable quadratic root.
 // [remake] Blend the two light volumes before the near grid ends. Never
 // extrapolate a border texel beyond the cache into an unbounded sky.
-Texture3D<float> CloudSun : register(t6);
-float SunLevel(float3 relative,uint level)
+Texture3D<float4> CloudLightVolume : register(t6);
+float4 SunLevel(float3 relative,uint level)
 {
     float3 cell=clamp(relative+float3(64,64,32),0.5,float3(127.5,127.5,63.5));
     cell.z+=64.0*level;
-    return CloudSun.SampleLevel(FieldSampler,cell/128.0,0);
+    return CloudLightVolume.SampleLevel(FieldSampler,cell/128.0,0);
 }
 
-float DistantTau(float3 p)
+// [remake] Distant light volume: solar depth, ambient, ground bounce and multiple scattering.
+float4 DistantLight(float3 p)
 {
     float4 g=Atmosphere.DensityGrid[2];
     float3 local=(p-g.xyz)/(2*g.w);
@@ -125,19 +159,43 @@ float DistantTau(float3 p)
     if (edge<0.76) return SunLevel(local,0);
     g=Atmosphere.DensityGrid[3];
     float3 outer=(p-g.xyz)/(2*g.w);
-    float tau=SunLevel(outer,1)*(1.0-smoothstep(58.0,64.0,max(abs(outer.x),abs(outer.y))));
-    if (edge>=1.0) return tau;
-    return lerp(SunLevel(local,0),tau,smoothstep(0.76,1.0,edge));
+    float3 border=abs(outer)/float3(64,64,32);
+    float4 clearLight=Atmosphere.SunDirection.z<=-0.085 ? float4(0,1,0,0) :
+        float4(0,1,0.28*exp(-0.18*max(p.z,0)),0.9164);
+    float4 vol=lerp(SunLevel(outer,1),clearLight,smoothstep(0.85,1,max(max(border.x,border.y),border.z)));
+    if (edge>=1.0) return vol;
+    return lerp(SunLevel(local,0),vol,smoothstep(0.76,1.0,edge));
 }
 
-float ShellDistance(float cameraKm,float mu,float heightKm)
+// Beyond the detailed volume, integrate horizontal decks at fixed world
+// heights. Their perspective is determined by the camera ray, not a dome.
+void ExtendCloudDeck(float3 dir,float height,float opticalDepth,
+    float3 sky,float3 source,inout float3 light,inout float T,inout float moment)
 {
-    const float d = heightKm-cameraKm;
-    const float b = (kPlanetRadiusKm+cameraKm)*mu;
-    const float c = d*(2.0*kPlanetRadiusKm+heightKm+cameraKm);
-    const float root = sqrt(max(0.0,b*b+c));
-    if (mu < 0.0 && d < 0.0) return -b-root;
-    return c/max(b+root,1e-5);
+    float distanceKm=(height-Atmosphere.CameraHeightKm)/max(dir.z,1e-5);
+    float fade=smoothstep(9,16,distanceKm)*(1-smoothstep(48,96,distanceKm));
+    if (fade<=0 || opticalDepth<=0 || T<0.012) return;
+    float2 xy=Atmosphere.WeatherOriginKm+dir.xy*distanceKm;
+    float3 uvw=float3(saturate(0.5+(xy-Atmosphere.FieldCenterKm)/max(Atmosphere.FieldSpanKm,1)),
+                      (4*sqrt(height)+0.5)/17);
+    float2 drift=FlowField.SampleLevel(FieldSampler,uvw,0).xy+
+        WindField.SampleLevel(FieldSampler,uvw,0).xy*(0.001*Atmosphere.FieldAge);
+    float fair=FairDeckWeight(Atmosphere.Storm,Atmosphere.Thunder,Atmosphere.CloudCover);
+    float2 q=CloudDeckCoordinates(WeatherRotate(xy-CloudDriftRate*drift,0.61),height,fair);
+    float broad=saturate(0.5+1.6*(WeatherVolume.SampleLevel(VolumeWrap,float3(q*0.105,0.95),0).r-0.5));
+    float3 noise=WeatherVolume.SampleLevel(VolumeWrap,float3(q*0.24,height*0.31),0).rgb;
+    float cover=Atmosphere.CloudCover;
+    float threshold=0.93-0.68*cover;
+    float patch=smoothstep(threshold-0.055,threshold+0.125,broad);
+    float shape=smoothstep(0.65-0.35*cover,0.89-0.35*cover,dot(noise,float3(0.48,0.34,0.18)));
+    float density=lerp(patch,1,smoothstep(0.54,0.87,cover))*(0.12+0.88*shape);
+    // Complement the near volume and fade with distance through the air.
+    float air=exp(-distanceKm*(0.037+0.055*Atmosphere.Storm));
+    float opacity=fade*(1-exp(-density*opticalDepth/max(dir.z,0.08)));
+    float contribution=T*opacity;
+    light+=contribution*lerp(sky,source*(1-0.25*density),air);
+    moment+=contribution*distanceKm;
+    T-=contribution;
 }
 
 float CloudHG(float mu,float g)
@@ -146,7 +204,29 @@ float CloudHG(float mu,float g)
     return (1.0-g*g)/(4.0*kAtmoPI*d*sqrt(d));
 }
 
-float4 WeatherRadiance(float3 dir,float3 sky,out float4 depths,out float4 foreground) // [remake]
+
+
+float3 AuroraIncident(float3 dir)
+{
+    if (Atmosphere.AuroraIntensity<=0 || dir.y < -0.61) return 0;
+    float u=atan2(dir.y,dir.x)/(2*kAtmoPI)+0.5;
+    float row=clamp(asin(saturate(dir.z))*(36/kAtmoPI),0.5,17.5);
+    float3 glow=float3(
+        ClearSky.SampleLevel(SkySampler,float2(u,row/108),0).a,
+        ClearSky.SampleLevel(SkySampler,float2(u,(row+18)/108),0).a,
+        ClearSky.SampleLevel(SkySampler,float2(u,(row+36)/108),0).a);
+    return glow*smoothstep(-0.6,0.25,dir.y)*0.32;
+}
+
+float3 MoonScatter(float3 dir,float3 moon,float3 color,float intensity)
+{
+    float mu=clamp(dot(dir,moon),-1,1);
+    float phase=0.70*CloudHG(mu,0.65)+0.30*CloudHG(mu,-0.23);
+    return ToWorkingSpace(color,Atmosphere.EnableACEScg)*
+        (0.12*intensity*smoothstep(0,0.12,moon.z)*(phase+0.035));
+}
+
+float4 WeatherRadiance(float3 dir,float3 sky,uint2 pixelCoord,out float4 depths,out float4 foreground) // [remake]
 {
     depths = float4(36.0,0.0,0.0,0.0);
     foreground = float4(0,0,0,1); // [remake]
@@ -156,104 +236,118 @@ float4 WeatherRadiance(float3 dir,float3 sky,out float4 depths,out float4 foregr
     const float3 sun = Atmosphere.SunDirection;
     const float mu = clamp(dot(dir,sun),-1.0,1.0);
     const float daylight = smoothstep(-0.085,0.12,sun.z);
-    const float phase = lerp(CloudHG(mu,0.75),CloudHG(mu,-0.23),0.24);
+    const float phase=lerp(max(CloudHG(mu,0.78),0.35*CloudHG(mu,0.94)),CloudHG(mu,-0.22),0.24);
+    const float diffusePhase=lerp(CloudHG(mu,0.39),CloudHG(mu,-0.11),0.24);
     const float3 solar = ToWorkingSpace(lerp(float3(1.0,0.39,0.14),float3(1.0,0.97,0.92),
         smoothstep(0.0,0.45,sun.z)),Atmosphere.EnableACEScg)*Atmosphere.SunIlluminance*daylight;
     const float3 zenith = ClearSky.SampleLevel(SkySampler,float2(0.5,0.995),0).rgb;
-    const float3 ambient = 0.72*zenith+float3(0.0012,0.0016,0.0024) // [remake] keep shaded cloud away from dirty black
-                        + 0.004*(Atmosphere.MasserIntensity+Atmosphere.SecundaIntensity);
-    // [remake] Ground bounce responds to estimated snow cover.
-    const float3 ground = Atmosphere.GroundReflectance*solar*saturate(sun.z)/kAtmoPI;
+    // [remake] Balanced zenith plus mid-sky ambient keeps shaded cloud bases silver-grey.
+    const float3 midSky = ClearSky.SampleLevel(SkySampler,float2(0.5,0.72),0).rgb;
+    const bool lunarVolume=sun.z<=-0.085;
+    const float night=smoothstep(0.085,0.17,-sun.z);
+    const float3 stellar=ToWorkingSpace(float3(0.00028,0.00042,0.00078),
+        Atmosphere.EnableACEScg)*Atmosphere.StarIntensity;
+    const float3 ambient=0.48*zenith+0.34*midSky+
+        lerp(float3(0.0020,0.0024,0.0032),stellar,night);
+    float3 masser=0,secunda=0,aurora=0;
+    if (lunarVolume)
+    {
+        masser=night*MoonScatter(dir,Atmosphere.MasserDirection,Atmosphere.MasserColor,Atmosphere.MasserIntensity);
+        // The host gives Secunda a minimum disc brightness, even at new moon.
+        float phaseLimit=0.4*sqrt(saturate(0.5+0.5*cos(Atmosphere.SecundaPhase)));
+        secunda=night*MoonScatter(dir,Atmosphere.SecundaDirection,Atmosphere.SecundaColor,
+            min(phaseLimit,Atmosphere.SecundaIntensity));
+        aurora=night*Atmosphere.StarIntensity*AuroraIncident(dir);
+    }
+    // [remake] Neutral ground bounce: green grass must not tint cloud undersides olive.
+    const float gLuma = dot(Atmosphere.GroundReflectance,float3(0.333f,0.333f,0.333f));
+    const float3 ground = lerp(gLuma.xxx,Atmosphere.GroundReflectance,0.35f)*solar*saturate(sun.z)/kAtmoPI;
     float3 light = 0.0;
     float T = 1.0;
     float iceTau = 0.0;
     float2 localDepth = float2(36,0); // [remake] Exclude remote layers from the surface integral.
     // [remake] Non-overlapping ray intervals resolve nearby terrain and
     // progressively coarsen at distance. All consumers use the same density.
-    float limit = down ? min(21.0,max(0.0,(eye-0.01)/max(0.0001,-dir.z))) :
-                        min(21.0,ShellDistance(eye,dir.z,13.5));
-    [loop] for (int band=0;band<4;band++)
+    const float rangeKm=Atmosphere.CloudType==0 ? 16.0 : 21.0;
+    const float limit = down ? min(rangeKm,max(0.0,(eye-0.01)/max(0.0001,-dir.z))) :
+                        min(rangeKm,max(0.0,(13.5-eye)/max(dir.z,0.0001)));
+    // [remake] Adaptive raymarch with empty-space skipping over the SDF clipmaps.
+    // Anchor every sample to the same logarithmic distance lattice. A skip
+    // removes whole intervals without shifting the remaining samples.
+    const float step0=CLOUD_VIEW ? 0.009 : 0.045;
+    const float growth=CLOUD_VIEW ? 0.0075 : 0.025;
+    const float invLog=1.0/log2(1.0+growth);
+    const int maxSteps=CLOUD_VIEW ? 144 : 56;
+    float startKm=0;
+    [loop] for (int i=0;i<maxSteps;++i)
     {
-        float start = band==0?0.0:(band==1?0.25:(band==2?1.15:4.0));
-        float end = min(limit,band==0?0.25:(band==1?1.15:(band==2?4.0:21.0)));
-        if (end<=start || T<0.008) break;
-        int count = band==0?20:(band==1?38:(band==2?64:112));
-        if (!CLOUD_VIEW) count=band==2?21:(band==3?39:(count+1)/2); // [remake] Preserve sky capture cost.
-        float ds = (end-start)/count;
-        [loop] for (int i=0;i<count;++i)
+        if (startKm>=limit || T<0.012) break;
+        float ds=min(limit-startKm,step0+growth*startKm);
+        float distanceKm=startKm+0.5*ds;
+        const float2 xy = dir.xy*distanceKm;
+        const float height = eye+dir.z*distanceKm;
+        const float3 p = float3(Atmosphere.WeatherOriginKm+xy,height);
+        float4 localWind;
+        float sdf=SampleCloudSdfKm(p,localWind);
+        if (sdf>2.8*ds)
         {
-            float distanceKm = start+(i+0.5)*ds;
-            const float2 xy = dir.xy*distanceKm;
-            const float height = eye+dir.z*distanceKm+dot(xy,xy)/(2.0*kPlanetRadiusKm);
-#if CLOUD_VIEW
-            // [remake] Advance over analytic gaps on the original quadrature lattice.
-            // Bound dz/ds including planet curvature. Towers can cross every gap.
-            if (height>=5.9 && Atmosphere.CloudType==0u &&
-                max(Atmosphere.Thunder,Atmosphere.Storm)<=0.0)
-            {
-                if (height>=10.8 && dir.z>=0.0) break;
-                float gap=min(height-5.9,6.35-height);
-                if (Atmosphere.CloudCover<=0.33) gap=max(gap,min(height-7.65,8.0-height));
-                gap=max(gap,height-10.8);
-                if (gap>0.0)
-                {
-                    i+=min(count-i-1,(int)floor(gap/(ds*(abs(dir.z)+0.004))));
-                    continue;
-                }
-            }
-#endif
-            const float3 p = float3(Atmosphere.WeatherOriginKm+xy,height);
-            // [remake] Evaluate the visible silhouette before voxel filtering.
-            // Retain fog, precipitation and terrain caps in the boundary layer.
-            float sigma;
-#if CLOUD_VIEW
-            float blend = smoothstep(0.79,1.08+0.52*Atmosphere.Storm,height);
-            if (blend>0.0)
-            {
-                float fine = 1.0-smoothstep(3.2,9.0,distanceKm);
-                sigma = CloudMedium(p,0.003*distanceKm,fine).x;
-                if (blend<1.0) sigma=lerp(ExtinctionKm(p),sigma,blend);
-            }
-            else
-#endif
-                sigma = ExtinctionKm(p);
-            if (sigma < 0.001) continue;
-            const float dT = exp(-sigma*ds);
-            if (T*dT < 0.985) depths.x = min(depths.x,distanceKm-0.5*ds);
-            depths.y += T*(1.0-dT)*distanceKm;
-            float sunTau = 0.0;
-            if (daylight > 0.0)
-            {
-                // [remake] Reuse the resolved local density for the first 40 m.
-                // Preserve fine shadow transitions where the atlas becomes coarse.
-                float sigmaLocal=sigma;
-                float middle=ExtinctionKm(p+sun*0.12);
-#if CLOUD_VIEW
-                if (height>0.82 && distanceKm<8.0)
-                {
-                    float weight=smoothstep(0.82,1.6,height)*(1.0-smoothstep(5.0,8.0,distanceKm));
-                    float micro=CloudMedium(p+sun*0.02,0.003*distanceKm,1.0-smoothstep(3.2,9.0,distanceKm)).x;
-                    sigmaLocal=lerp(sigmaLocal,micro,weight);
-                }
-#endif
-                sunTau=0.04*sigmaLocal+0.16*middle+DistantTau(p);
-            }
-            // [remake] Two approximate multiple-scattering orders progressively
-            // broaden the forward lobe and shorten the effective optical path.
-            float direct = phase*exp(-sunTau);
-            float indirect = 0.61*CloudHG(mu,0.36)*exp(-0.45*sunTau)
-                           + 0.37*CloudHG(mu,0.14)*exp(-0.18*sunTau);
-            float skyAccess = 0.44+0.36*exp(-0.2*sigma)+0.2*smoothstep(0.4,3.8,height);
-            float3 source = solar*(direct+indirect)+ambient*skyAccess
-                          + ground*0.24*exp(-0.23*height-0.12*sunTau);
-            const float airT = exp(-distanceKm*(0.037+0.055*Atmosphere.Storm));
-            light += T*(1.0-dT)*lerp(sky,source,airT);
-            if ((Atmosphere.CloudType==0 || Atmosphere.CloudType==3) && height>7.12 && height<9.1)
-                iceTau += T*min(0.17,sigma)*ds;
-            T *= dT;
-            if (distanceKm<=2.1) { foreground=float4(light,T); localDepth=depths.xy; }
-            if (T < 0.008) break;
+            float count=floor(log2(1+growth*(0.68*sdf/ds))*invLog);
+            startKm+=ds*(exp2(max(1,count)/invLog)-1)/growth;
+            continue;
         }
+        startKm+=ds;
+        float sigma = 0;
+#if CLOUD_VIEW
+        if (p.z<1.05) sigma=ExtinctionWithWind(p,localWind.xyz);
+#else
+        sigma=ExtinctionWithWind(p,localWind.xyz);
+#endif
+#if CLOUD_VIEW
+        // [remake] Full-resolution procedural silhouette above the boundary layer.
+        // [remake] Blend 0.70..1.05 km so ground fog and precipitation stay seamless.
+        if (p.z > 0.70f)
+        {
+            const float procedural = CloudMedium(p,localWind,0.00125f*distanceKm,
+                1.0f-smoothstep(0.022,0.058,ds)).x;
+            sigma = lerp(sigma,procedural,smoothstep(0.70f,1.05f,p.z));
+        }
+#endif
+        // Avoid a hard cut if a long, optically thin path exhausts its budget.
+        sigma*=1-smoothstep(0.82,1,float(i)/maxSteps);
+        if (Atmosphere.CloudType==0) sigma*=1-smoothstep(9,16,distanceKm);
+        if (sigma<0.001) continue;
+        const float dT = exp(-sigma*ds);
+        if (T*dT < 0.985) depths.x = min(depths.x,distanceKm-0.5*ds);
+        depths.y += T*(1.0-dT)*distanceKm;
+        float4 lighting=DistantLight(p);
+        float localTau=0.035*sigma;
+        float powder=lerp(1.0,1.0-exp(-sigma*0.45),saturate(1.0-mu)*0.55);
+        float3 source;
+        if (lunarVolume)
+        {
+            float3 visibility=exp(-float3(0.78,0.78,0.48)*(lighting.xzw+localTau));
+            source=ambient*lighting.y+masser*visibility.x+secunda*visibility.y+aurora*visibility.z;
+        }
+        else
+        {
+            float scatter=phase*exp(-lighting.x-localTau)+lighting.w*diffusePhase*exp(-0.3*localTau);
+            source=solar*scatter*powder+ambient*lighting.y+ground*lighting.z;
+        }
+        const float airT = exp(-distanceKm*(0.037+0.055*Atmosphere.Storm));
+        light += T*(1.0-dT)*lerp(sky,source,airT);
+        if ((Atmosphere.CloudType==0 || Atmosphere.CloudType==3) && height>7.12 && height<9.1)
+            iceTau += T*min(0.17,sigma)*ds;
+        T *= dT;
+        if (distanceKm<=2.1) { foreground=float4(light,T); localDepth=depths.xy; }
+
+    }
+    if (Atmosphere.CloudType==0 && dir.z>0 && T>=0.012)
+    {
+        float3 deckLight=ambient+ground*0.20+solar*(phase*0.28+diffusePhase*0.55)
+            +0.65*(masser+secunda+aurora);
+        ExtendCloudDeck(dir,1.65,0.78,sky,deckLight,light,T,depths.y);
+        ExtendCloudDeck(dir,3.8,0.34,sky,deckLight,light,T,depths.y);
+        ExtendCloudDeck(dir,7.8,0.11,sky,deckLight,light,T,depths.y);
     }
     // [remake] Approximate the narrow 22 degree ice-crystal scattering lobe.
     const float halo = (mu-0.92718)/0.0065;
@@ -271,10 +365,10 @@ void Main(uint3 id : SV_DispatchThreadID)
     uint width,height;
     Output.GetDimensions(width,height);
     if (any(id.xy>=uint2(width,height))) return;
-    const float2 uv = (id.xy+0.5)/float2(width,height);
 #if CLOUD_VIEW
-    // [remake] Alternate checkerboard phases only with valid history.
-    if (Atmosphere.HistoryValid>0 && ((id.x+id.y+Atmosphere.WeatherFrame)&1u)!=0u) return;
+    uint2 pixel = Atmosphere.HistoryValid ? id.xy*2u+CloudPhase(Atmosphere.WeatherFrame) : id.xy;
+    if (any(pixel>=uint2(width,height))) return;
+    const float2 uv = (pixel+0.5f)/float2(width,height);
     // [remake] Trace the camera frustum rather than stretching an angular panorama.
     const float2 ndc = uv*float2(2,-2)+float2(-1,1);
     const float4 view = mul(CloudCamera.ProjInverse,float4(ndc,1,1));
@@ -282,10 +376,12 @@ void Main(uint3 id : SV_DispatchThreadID)
     const float3 sky = ClearSky.SampleLevel(SkySampler,DirToSkyViewUV(dir),0).rgb;
     float4 depths;
     float4 foreground;
-    Output[id.xy] = WeatherRadiance(dir,sky,depths,foreground);
-    FrontVolume[id.xy] = foreground; // [remake]
-    DepthKm[id.xy] = depths;
+    const float4 color = WeatherRadiance(dir,sky,pixel,depths,foreground); // [remake]
+    Output[pixel] = color;
+    FrontVolume[pixel] = foreground;
+    DepthKm[pixel] = depths;
 #else
+    const float2 uv = (id.xy+0.5)/float2(width,height);
     const float3 dir = SkyViewUVToDir(uv);
     if (Atmosphere.Realm != 0u)
     {
@@ -295,6 +391,6 @@ void Main(uint3 id : SV_DispatchThreadID)
     const float3 sky = ClearSky.SampleLevel(SkySampler,uv,0).rgb;
     float4 unusedDepth;
     float4 unusedFront;
-    Output[id.xy] = WeatherRadiance(dir,sky,unusedDepth,unusedFront);
+    Output[id.xy] = WeatherRadiance(dir,sky,id.xy,unusedDepth,unusedFront); // [remake]
 #endif
 }

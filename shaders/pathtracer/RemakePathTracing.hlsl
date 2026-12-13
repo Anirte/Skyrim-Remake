@@ -385,7 +385,9 @@ float CloudSunVisibility(float3 position)
         float inner=SolarOpticalDepth.SampleLevel(ClampSampler,fine,0);
         tau=lerp(inner,tau,smoothstep(0.96,1.17,radius));
     }
-    return exp(-tau*smoothstep(0.01,0.08,sun.z)*(1.0-smoothstep(5.3,5.95,radius)));
+    // [remake] Soft transmittance floor keeps dappled cloud shadows readable on terrain.
+    float shadow = lerp(0.18f,1.0f,exp(-tau*0.72f));
+    return lerp(1.0f,shadow,smoothstep(0.01f,0.08f,sun.z)*(1.0f-smoothstep(5.3f,5.95f,radius)));
 }
 
 float3 EvalDirectionalIrradianceIdx(uint li,float3 position)
@@ -460,7 +462,17 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
         float3 sky;
         if (Atmosphere.OpenSky && !gRemoteSide && Atmosphere.Realm == 0u)
         {
-            const float4 cloud = CameraClouds.SampleLevel(ClampSampler,uv,0);
+            // Cancel alternating Bayer rows and columns with a one-texel tent.
+            // Filter radiance and transmission together, before adding sky bodies.
+            uint cw,ch;
+            CameraClouds.GetDimensions(cw,ch);
+            float2 halfTexel=0.5/float2(cw,ch);
+            float2 diagonal=halfTexel*float2(1,-1);
+            const float4 cloud=0.25*(
+                CameraClouds.SampleLevel(ClampSampler,uv+halfTexel,0)+
+                CameraClouds.SampleLevel(ClampSampler,uv-halfTexel,0)+
+                CameraClouds.SampleLevel(ClampSampler,uv+diagonal,0)+
+                CameraClouds.SampleLevel(ClampSampler,uv-diagonal,0));
             const float3 background = ClearBackground.SampleLevel(AtmosphereSkyViewSampler,DirToSkyViewUV(dir),0).rgb;
             const float3 bodies = EvalCelestialBodies(dir,Atmosphere,AtmosphereTransmittance,ClampSampler);
             sky = (cloud.rgb+saturate(cloud.a)*(background+bodies))*Raytracing.Sky;

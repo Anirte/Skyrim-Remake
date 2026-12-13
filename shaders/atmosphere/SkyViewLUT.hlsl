@@ -15,6 +15,29 @@ float3 LightSource(float3 p, float r, float3 dir, float2 phase, float3 scatR, fl
 
 float2 Phase(float cosTheta) { return float2(RayleighPhase(cosTheta),MiePhaseCornetteShanks(cosTheta)); }
 
+// Use the spare alpha channel for a low-frequency incident light map.
+// Three 192x18 strips store R/G/B. Average over a cone so cloud lighting
+// follows the moving curtains without projecting a sharp duplicate onto them.
+float AuroraChannel(uint2 pixel)
+{
+    if (pixel.y>=54 || Atmosphere.AuroraIntensity<=0 || Atmosphere.SunDirection.z>=-0.085) return 0;
+    float azimuth=((pixel.x+0.5)/192.0-0.5)*2*kAtmoPI;
+    float elevation=(pixel.y%18+0.5)*(0.5*kAtmoPI/18.0);
+    float3 axis=float3(cos(azimuth),sin(azimuth),0);
+    float3 direction=axis*cos(elevation)+float3(0,0,sin(elevation));
+    if (direction.y < -0.6) return 0;
+    float3 right=float3(-axis.y,axis.x,0);
+    float3 up=cross(direction,right);
+    float3 sum=0;
+    [loop] for (int i=0;i<8;i++)
+    {
+        float angle=i*2.399963;
+        float3 d=normalize(direction+0.135*sqrt(i+0.5)*(right*cos(angle)+up*sin(angle)));
+        sum+=EvalAurora(d,Atmosphere,1.0);
+    }
+    return ToWorkingSpace(sum/8,Atmosphere.EnableACEScg)[pixel.y/18];
+}
+
 [numthreads(8, 8, 1)]
 void Main(uint3 id : SV_DispatchThreadID)
 {
@@ -52,5 +75,5 @@ void Main(uint3 id : SV_DispatchThreadID)
     }
     float3 airglow = float3(0.0005,0.0007,0.0010)*saturate(0.4+0.6*max(dir.z,0.0));
     airglow *= 1.0-smoothstep(-0.12,0.02,Atmosphere.SunDirection.z);
-    Output[id.xy] = float4(ToWorkingSpace(radiance*Atmosphere.SunIlluminance+airglow,Atmosphere.EnableACEScg),1);
+    Output[id.xy] = float4(ToWorkingSpace(radiance*Atmosphere.SunIlluminance+airglow,Atmosphere.EnableACEScg),AuroraChannel(id.xy));
 }

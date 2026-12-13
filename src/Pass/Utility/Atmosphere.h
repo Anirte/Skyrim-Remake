@@ -39,13 +39,19 @@ namespace Pass::Utility
         MaterialTexture m_RealmMaps[3][4]{};
         bool m_RealmLoaded[3]{};
 #endif
-        enum Stage { Transmittance, MultiScattering, ClearSky, SkyView, Hemisphere, CloudView, NoiseBake, Density, Beer, Resolve, SunVolume, CloudBounds, Count }; // [remake]
+        enum Stage { Transmittance, MultiScattering, ClearSky, SkyView, Hemisphere, CloudView, NoiseBake, Density, Beer, Resolve, SunVolume, CloudBounds, CloudSdf, FluidA, FluidB, Count }; // [remake]
         nvrhi::TextureHandle m_CloudDepth, m_CloudFront; // [remake]
+        // [remake] SDF ping-pong target and the four separable build pipelines.
+        nvrhi::TextureHandle m_CloudSdfTemp;
+        nvrhi::ComputePipelineHandle m_SdfPipelines[4];
+        nvrhi::BindingSetHandle m_SdfSets[4];
         nvrhi::SamplerHandle m_VolumeWrap;
         bool m_NoiseReady = false;
         // [remake] Camera reconstruction history and world-space clipmap state.
         nvrhi::TextureHandle m_RawDepth, m_RawFront, m_History, m_PrevDepth;
         float4 m_Centers[4]{};
+        nvrhi::TextureHandle m_Velocity[2];
+        float2 m_FluidCenter{};
         float m_SliceTime[16]{};
         uint32_t m_WeatherFrame = 0, m_World = 0, m_Genus = 0;
         float m_LastCover = -1, m_LastClock = -1, m_LastStorm = -1;

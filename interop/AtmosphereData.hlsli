@@ -64,6 +64,9 @@ INTEROP_STRUCT(AtmosphereData, 16)
     float HistoryValid;
     float3 GroundReflectance;
     float SnowCover;
+    float2 FluidShiftKm;
+    float FluidDt;
+    uint FluidReset;
 };
 VALIDATE_CBUFFER(AtmosphereData, 16);
 #endif

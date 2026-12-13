@@ -38,7 +38,7 @@ float MountainDensity(float3 p)
         float rise = ridge-SummitHeight(p.xy-0.09*axis);
         float lift = saturate(0.5+rise*8.0+wind.z*0.035);
         float wet = smoothstep(0.49,0.82,rh+lift*0.085);
-        float3 q = p-flow.xyz-wind.xyz*(0.001*Atmosphere.FieldAge);
+        float3 q = p-CloudDriftRate*(flow.xyz+wind.xyz*(0.001*Atmosphere.FieldAge));
         float3 shape = WeatherVolume.SampleLevel(VolumeWrap,q*float3(1.6,1.6,2.1),0).rgb;
         float3 small = WeatherVolume.SampleLevel(VolumeWrap,q*4.6+shape*0.12,0).rgb;
         float center = 0.79*ridge+0.116+0.079*(shape.r-0.5);
@@ -56,14 +56,15 @@ RWTexture3D<float> DensityOutput : register(u0);
 [numthreads(8,8,4)]
 void Main(uint3 id : SV_DispatchThreadID)
 {
-    uint level = id.z / (Atmosphere.RefreshAll ? 128u : 8u);
-    uint z = Atmosphere.RefreshAll ? id.z%128u : (Atmosphere.WeatherFrame%16u)*8u+id.z%8u;
+    // [remake] Match the doubled cadence: 16 slabs refresh per frame, full cycle in 8 frames.
+    uint level = id.z / (Atmosphere.RefreshAll ? 128u : 16u);
+    uint z = Atmosphere.RefreshAll ? id.z%128u : (Atmosphere.WeatherFrame&7u)*16u+id.z%16u;
     float4 grid = Atmosphere.DensityGrid[level];
     float3 p = grid.xyz+(float3(id.xy,z)+0.5-float3(128,128,64))*grid.w;
     float density = 0.0;
     if (p.z>0.0 && p.z<13.5)
     {
-        if (p.z>0.16) density = CloudMedium(p,grid.w).x;
+        if (p.z>0.16) density = CloudMedium(p,WindField.SampleLevel(FieldSampler,FieldUVW(p),0),grid.w).x;
         if (Atmosphere.CloudType==0u && p.z<1.6)
         {
             if (Atmosphere.WeatherWorld==0x3cu && p.z>0.24 && p.z<0.79)
@@ -73,7 +74,10 @@ void Main(uint3 id : SV_DispatchThreadID)
             float4 air = AirField.SampleLevel(FieldSampler,uvw,0);
             float4 flow = FlowField.SampleLevel(FieldSampler,uvw,0);
             float3 wind = WindField.SampleLevel(FieldSampler,uvw,0).xyz;
-            float2 q = p.xy-flow.xy-wind.xy*(Atmosphere.FieldAge*0.001);
+            float2 q = p.xy-CloudDriftRate*(flow.xy+wind.xy*(Atmosphere.FieldAge*0.001));
+            float3 fluid=FluidUV(p);
+            float4 water=FluidWater.SampleLevel(FieldSampler,fluid,0)*FluidWeight(fluid);
+            density+=min(2.0,water.z*3)*exp(-p.z*5)+min(1.2,water.w*2);
             float humid = smoothstep(0.76,0.99,air.y);
             float bank = CloudNoise(float3(q*3.1,p.z*4.2));
             density += humid*1.6*bank*exp(-max(0.0,p.z-0.09)*7.5)*(1.0-smoothstep(0.5,0.7,p.z));

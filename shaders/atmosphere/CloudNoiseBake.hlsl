@@ -73,9 +73,18 @@ void Main(uint3 id : SV_DispatchThreadID)
 {
     float3 uv = (id+0.5)/128.0;
     float g = 0.62*Gradient(uv,4)+0.27*Gradient(uv,8)+0.11*Gradient(uv,16);
-    float c = Billow(uv,4);
-    float m = Billow(uv,8);
-    float f = Billow(uv,16);
+    // Distort a periodic domain with three independent gradient fields.
+    // Keep the red channel unchanged for the coverage and bounds passes.
+    float3 warp=float3(g,Gradient(uv.zxy+0.37,4),Gradient(uv.yzx+0.63,8))-0.5;
+    float3 q=uv+0.115*warp;
+    float large=Gradient(q.zxy+0.137,4);
+    float medium=Gradient(q.yzx+0.473,8);
+    float small=Gradient(q+0.831,16);
+    float wisps=Gradient(q.xzy+0.292,32);
+    // Keep cells as a weak erosion term, never as the main density field.
+    float cell=Billow(q,8);
+    float plume=0.51+1.24*dot(float3(large,medium,small)-0.5,float3(0.52,0.31,0.17));
+    float filament=0.51+1.16*dot(float3(medium,small,wisps)-0.5,float3(0.38,0.40,0.22));
     float ridge = 0;
     [unroll] for (int i=0;i<19;++i)
     {
@@ -83,5 +92,5 @@ void Main(uint3 id : SV_DispatchThreadID)
         float summit = 0.10+Peaks[i].z/70000.0;
         ridge = max(ridge,summit-1.01*length(offset));
     }
-    NoiseVolume[id] = float4(g,0.68*c+0.32*m,0.64*m+0.36*f,ridge);
+    NoiseVolume[id] = float4(g,plume,lerp(filament,cell,0.16),ridge);
 }

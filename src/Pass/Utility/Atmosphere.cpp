@@ -19,11 +19,12 @@ namespace Pass::Utility
     namespace
     {
         // [remake] Keep the expensive clear-air integration at its original resolution.
-        // [remake] Keep the weather sky at full LUT resolution. The 512x224 reduction
-        // produced visible bilinear texels in cloud edges and celestial transmittance.
-        constexpr uint32_t widths[] = { 256, 32, 192, 1024, 128, 1536, 128, 256, 768, 1536, 128, 128 }; // [remake] Camera volume viewport
-        constexpr uint32_t heights[] = { 64, 32, 108, 448, 128, 704, 128, 256, 384, 704, 128, 128 }; // [remake]
-        constexpr const char* names[] = { "Transmittance LUT", "Multi-scattering LUT", "Clear Sky LUT", "Weather Sky LUT", "Sky Hemisphere", "Cloud View", "Weather Noise", "Weather Density", "Beer Cascades", "Cloud Resolve", "Cloud Sun Volume", "Cloud Bounds" }; // [remake]
+        // [remake] The sky LUT only feeds the hemisphere, indirect light and
+        // reflections; primary sky rays use the cloud view and its resolve.
+        // [remake] Native output grid. Each 2x2 Bayer phase traces 1720 x 720 rays.
+        constexpr uint32_t widths[] = { 256, 32, 192, 512, 128, 3440, 128, 256, 768, 3440, 128, 128, 64, 96, 96 }; // [remake] Camera volume viewport
+        constexpr uint32_t heights[] = { 64, 32, 108, 224, 128, 1440, 128, 256, 384, 1440, 128, 128, 64, 96, 96 }; // [remake]
+        constexpr const char* names[] = { "Transmittance LUT", "Multi-scattering LUT", "Clear Sky LUT", "Weather Sky LUT", "Sky Hemisphere", "Cloud View", "Weather Noise", "Weather Density", "Beer Cascades", "Cloud Resolve", "Cloud Light Volume", "Cloud Bounds", "Cloud SDF", "Cloud Thermodynamics A", "Cloud Thermodynamics B" }; // [remake]
         constexpr const wchar_t* sources[] = {
             L"data/shaders/atmosphere/TransmittanceLUT.hlsl", L"data/shaders/atmosphere/MultiScatteringLUT.hlsl",
             L"data/shaders/atmosphere/SkyViewLUT.hlsl", L"data/shaders/atmosphere/WeatherSky.hlsl",
@@ -31,7 +32,9 @@ namespace Pass::Utility
             L"data/shaders/atmosphere/CloudNoiseBake.hlsl", // [remake]
             L"data/shaders/atmosphere/WeatherDensity.hlsl", L"data/shaders/atmosphere/BeerCascades.hlsl",
             L"data/shaders/atmosphere/CloudResolve.hlsl",
-            L"data/shaders/atmosphere/CloudSun.hlsl", L"data/shaders/atmosphere/CloudBounds.hlsl" // [remake]
+            L"data/shaders/atmosphere/CloudLightVolume.hlsl", L"data/shaders/atmosphere/CloudBounds.hlsl", // [remake]
+            L"data/shaders/atmosphere/CloudSdf.hlsl",
+            L"data/shaders/atmosphere/FluidSim.hlsl", L"data/shaders/atmosphere/FluidSim.hlsl" // [remake]
         };
 
         float3 ToLinear(const float3& c)
@@ -52,10 +55,20 @@ namespace Pass::Utility
             // [remake] Four 256 x 256 x 128 half-float clipmaps in one volume.
             if (i == Density)
                 desc.setDimension(nvrhi::TextureDimension::Texture3D).setDepth(512).setFormat(nvrhi::Format::R16_FLOAT);
-            // [remake] Two cascades of integrated sunlight and a periodic coverage bound.
+            if (i == FluidA || i == FluidB) {
+                // Retain small per-frame moisture and buoyancy changes.
+                desc.setDimension(nvrhi::TextureDimension::Texture3D).setDepth(48).setFormat(nvrhi::Format::RGBA32_FLOAT);
+                auto velocity = desc;
+                m_Velocity[i-FluidA] = device->createTexture(velocity.setDebugName(i == FluidA ? "Velocity A" : "Velocity B"));
+            }
             if (i == SunVolume)
-                desc.setDimension(nvrhi::TextureDimension::Texture3D).setDepth(128).setFormat(nvrhi::Format::R16_FLOAT);
+                desc.setDimension(nvrhi::TextureDimension::Texture3D).setDepth(128).setFormat(nvrhi::Format::RGBA16_FLOAT);
             if (i == Beer || i == CloudBounds) desc.setFormat(nvrhi::Format::R16_FLOAT);
+            // [remake] Four 64x64x32 coarse levels stacked in Z, distances in kilometres.
+            if (i == CloudSdf) {
+                desc.setDimension(nvrhi::TextureDimension::Texture3D).setDepth(128).setFormat(nvrhi::Format::R16_FLOAT);
+                m_CloudSdfTemp = device->createTexture(desc.setDebugName("Cloud SDF Temp"));
+            }
             m_Textures[i] = device->createTexture(desc);
             if (i == CloudView) { // [remake]
                 m_RawDepth = device->createTexture(desc.setDebugName("Raw Cloud Moments"));
@@ -93,8 +106,11 @@ namespace Pass::Utility
     {
         auto device = GetRenderer()->GetDevice();
         for (size_t i = 0; i < Count; ++i) {
+            if (i == CloudSdf) continue; // [remake] Built from four entry points below.
             winrt::com_ptr<IDxcBlob> blob;
-            ShaderUtils::CompileShader(blob, sources[i], {}, ShaderStage::Compute);
+            eastl::vector<DxcDefine> defines;
+            if (i == FluidA) defines.push_back({ L"FIRST_SUBSTEP", L"1" });
+            ShaderUtils::CompileShader(blob, sources[i], defines, ShaderStage::Compute);
             if (!blob) continue;
             auto shader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, blob->GetBufferPointer(), blob->GetBufferSize());
             if (!shader) continue;
@@ -132,7 +148,24 @@ namespace Pass::Utility
             // [remake] Keep lighting and coverage separate from the staggered density atlas.
             if (i == CloudBounds) srv(4,m_Textures[NoiseBake]);
             if (i == CloudView || i == SkyView) srv(6,m_Textures[SunVolume]);
-            if (i == CloudView || i == Density) srv(7,m_Textures[CloudBounds]);
+            if (i == CloudView || i == Density) {
+                srv(7,m_Textures[CloudBounds]);
+                srv(9,m_Textures[FluidB]);
+                srv(10,m_Velocity[1]);
+            }
+            if (i == FluidA || i == FluidB) {
+                const size_t dst = i-FluidA;
+                srv(0,m_Textures[dst ? FluidA : FluidB]);
+                srv(1,m_FieldTextures[RemakeWeather::Field::Air]);
+                srv(2,m_FieldTextures[RemakeWeather::Field::Wind]);
+                srv(3,m_Velocity[1-dst]);
+                srv(4,m_Textures[NoiseBake]);
+                srv(5,m_FieldTextures[RemakeWeather::Field::Transport]);
+                layout.addItem(nvrhi::BindingLayoutItem::Sampler(1));
+                bindings.addItem(nvrhi::BindingSetItem::Sampler(1,m_LinearClampSampler));
+                layout.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
+                bindings.addItem(nvrhi::BindingSetItem::Texture_UAV(1,m_Velocity[dst]));
+            }
             if (i == Resolve || i == Beer || i == SunVolume) {
                 layout.addItem(nvrhi::BindingLayoutItem::Sampler(1));
                 bindings.addItem(nvrhi::BindingSetItem::Sampler(1,m_LinearClampSampler));
@@ -143,6 +176,7 @@ namespace Pass::Utility
                 srv(4,m_History); srv(5,m_PrevDepth);
             }
             if (i == SkyView || i == CloudView || i == Beer || i == SunVolume) srv(5,m_Textures[Density]);
+            if (i == SkyView || i == CloudView) srv(8,m_Textures[CloudSdf]); // [remake] Empty-space skipping.
             if (i == SkyView || i == CloudView || i == Density) {
                 layout.addItem(nvrhi::BindingLayoutItem::Sampler(2)); // [remake]
                 bindings.addItem(nvrhi::BindingSetItem::Sampler(2, m_VolumeWrap));
@@ -167,6 +201,50 @@ namespace Pass::Utility
                     pipeline.addBindingLayout(pipelineGraph->GetTextureDescriptors()->m_Layout);
             }
             m_Pipelines[i] = device->createComputePipeline(pipeline);
+        }
+        // [remake] Build the SDF with one init pass and three separable sweeps.
+        {
+            // [remake] Strict ping-pong with no read-write hazard: INIT fills the temp
+            // volume, X and Z write the published volume, Y refills the temp one, so the
+            // final distances always land in m_Textures[CloudSdf], which CloudView and
+            // SkyView sample at t8.
+            const struct { const wchar_t* define; nvrhi::ITexture* target; nvrhi::ITexture* source; } passes[4] = {
+                { L"SDF_INIT", m_CloudSdfTemp, m_Textures[Density] },        // temp  <- atlas
+                { L"SDF_SWEEP_X", m_Textures[CloudSdf], m_CloudSdfTemp },    // sdf   <- temp
+                { L"SDF_SWEEP_Y", m_CloudSdfTemp, m_Textures[CloudSdf] },    // temp  <- sdf
+                { L"SDF_SWEEP_Z", m_Textures[CloudSdf], m_CloudSdfTemp },    // sdf   <- temp (final)
+            };
+            for (int p = 0; p < 4; ++p) {
+                winrt::com_ptr<IDxcBlob> blob;
+                eastl::vector<DxcDefine> defines{ { passes[p].define, L"1" } };
+                ShaderUtils::CompileShader(blob, L"data/shaders/atmosphere/CloudSdf.hlsl", defines, ShaderStage::Compute);
+                if (!blob) continue;
+                auto shader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, blob->GetBufferPointer(), blob->GetBufferSize());
+                if (!shader) continue;
+                nvrhi::BindingLayoutDesc layout;
+                layout.visibility = nvrhi::ShaderType::Compute;
+                nvrhi::BindingSetDesc bindings;
+                layout.addItem(nvrhi::BindingLayoutItem::VolatileConstantBuffer(0));
+                bindings.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, m_AtmosphereBuffer));
+                layout.addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
+                bindings.addItem(nvrhi::BindingSetItem::Texture_UAV(0, passes[p].target));
+                if (p == 0) {
+                    layout.addItem(nvrhi::BindingLayoutItem::Sampler(1));
+                    bindings.addItem(nvrhi::BindingSetItem::Sampler(1, m_LinearClampSampler));
+                    layout.addItem(nvrhi::BindingLayoutItem::Texture_SRV(5));
+                    bindings.addItem(nvrhi::BindingSetItem::Texture_SRV(5, passes[p].source));
+                } else {
+                    layout.addItem(nvrhi::BindingLayoutItem::Texture_SRV(8));
+                    bindings.addItem(nvrhi::BindingSetItem::Texture_SRV(8, passes[p].source));
+                }
+                auto bindingLayout = device->createBindingLayout(layout);
+                m_SdfSets[p] = device->createBindingSet(bindings, bindingLayout);
+                nvrhi::ComputePipelineDesc pipeline;
+                pipeline.setComputeShader(shader).addBindingLayout(bindingLayout);
+                m_SdfPipelines[p] = device->createComputePipeline(pipeline);
+            }
+            m_Pipelines[CloudSdf] = m_SdfPipelines[0];
+            m_BindingSets[CloudSdf] = m_SdfSets[0];
         }
         m_HistoryValid = m_DensityValid = false; // [remake]
         m_NoiseReady = false; // [remake]
@@ -506,11 +584,18 @@ namespace Pass::Utility
             data.DensityGrid[level] = g;
         }
         data.WeatherDt = reset ? 0.0f : std::clamp(data.Time-m_LastClock,0.0f,0.25f);
+        data.FluidShiftKm = {data.FieldCenterKm.x-m_FluidCenter.x,data.FieldCenterKm.y-m_FluidCenter.y};
+        data.FluidReset = reset;
+        data.FluidDt = freezeSky ? 0.0f : data.WeatherDt*0.5f;
+        if (active) m_FluidCenter = data.FieldCenterKm;
         data.RefreshAll = refill ? 1u : 0u;
         data.WeatherFrame = m_WeatherFrame++;
-        data.HistoryValid = (m_HistoryValid && !refill && data.OpenSky) ? 1.0f : 0.0f;
+        // [remake] Ordinary near-clipmap snaps must not discard the temporal history.
+        data.HistoryValid = (m_HistoryValid && !reset && data.OpenSky) ? 1.0f : 0.0f;
         for (int j=0;j<16;++j)
-            if (refill || (!freezeSky && (data.WeatherFrame&15u)==uint32_t(j))) m_SliceTime[j]=data.Time;
+            // [remake] 16 slices per frame: two adjacent slabs follow the accelerated cadence.
+            if (refill || (!freezeSky && (uint32_t(j) == (data.WeatherFrame & 7u) * 2u ||
+                                          uint32_t(j) == (data.WeatherFrame & 7u) * 2u + 1u))) m_SliceTime[j]=data.Time;
         for (int j=0;j<4;++j)
             data.SliceTimes[j]={m_SliceTime[4*j],m_SliceTime[4*j+1],m_SliceTime[4*j+2],m_SliceTime[4*j+3]};
         // [remake] Snow persistence is an estimate based on weather and local temperature.
@@ -578,8 +663,20 @@ namespace Pass::Utility
         };
         if (active) {
             // [remake] Rebuild conservative bounds before density and sunlight before both views.
+            if (reset || data.FluidDt > 0 || data.FluidShiftKm.x != 0 || data.FluidShiftKm.y != 0) {
+                run(FluidA,12,12,12);
+                run(FluidB,12,12,12);
+            }
             run(CloudBounds,16,16,1);
-            if (refill || !freezeSky) run(Density,32,32,refill ? 128u : 8u);
+            if (refill || !freezeSky) run(Density,32,32,refill ? 128u : 16u); // [remake] full cycle in 8 frames
+            // [remake] Rebuild empty-space distances right after every density update.
+            for (int s = 0; s < 4; ++s) {
+                if (!m_SdfPipelines[s] || !m_SdfSets[s]) continue;
+                nvrhi::ComputeState sdf;
+                sdf.setPipeline(m_SdfPipelines[s]).addBindingSet(m_SdfSets[s]);
+                commandList->setComputeState(sdf);
+                commandList->dispatch(16,16,32);
+            }
             run(SunVolume,16,16,32);
             run(Beer,96,48,1);
         }
@@ -596,10 +693,14 @@ namespace Pass::Utility
                     state.addBindingSet(dispatchGraph->GetTextureDescriptors()->m_DescriptorTable->GetDescriptorTable());
             }
             commandList->setComputeState(state);
-            commandList->dispatch((widths[i] + 7) / 8, (heights[i] + 7) / 8);
+            if (i == CloudView && data.HistoryValid) { // One Bayer phase per frame.
+                commandList->dispatch((widths[i] / 2 + 7) / 8, (heights[i] / 2 + 7) / 8);
+            } else {
+                commandList->dispatch((widths[i] + 7) / 8, (heights[i] + 7) / 8);
+            }
         }
         if (active && data.OpenSky) { // [remake] Resolve before publishing to PT.
-            run(Resolve,192,88,1);
+            run(Resolve,(widths[Resolve]+7)/8,(heights[Resolve]+7)/8,1);
             commandList->copyTexture(m_History,{},m_Textures[Resolve],{});
             commandList->copyTexture(m_PrevDepth,{},m_CloudDepth,{});
         }

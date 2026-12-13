@@ -73,7 +73,9 @@ namespace RemakeWeather
             const int cy = static_cast<int>(std::round(f.northKm/StepKm));
             const auto source = windMap.load();
             const bool reset = stamp < 0 || f.reset || f.world != world || f.seconds < stamp;
-            if (!reset && cx==centerX && cy==centerY && f.seconds-stamp < 0.5 && source==previousSource)
+            // [remake] Smooth advection cadence: wind drifts continuously instead of
+            // snapping twice per second.
+            if (!reset && cx==centerX && cy==centerY && f.seconds-stamp < 0.08 && source==previousSource)
                 return false;
             const float dt = reset ? 0.0f : std::min(float(f.seconds-stamp),2.0f);
             auto& dst = grid[Transport];
