@@ -36,6 +36,11 @@ namespace Pass::Common
 
 		winrt::com_ptr<IDxcBlob> shaderBlob;
 		ShaderUtils::CompileShader(shaderBlob, L"data/shaders/old/Accumulation.hlsl", {}, ShaderStage::Compute);
+		if (!shaderBlob) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("Accumulation::CreatePipeline - failed to compile 'shaderBlob'");
+			return;
+		}
 		m_ComputeShader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize());
 
 		if (!m_ComputeShader)
@@ -46,6 +51,8 @@ namespace Pass::Common
 			.addBindingLayout(m_BindingLayout);
 
 		m_ComputePipeline = device->createComputePipeline(pipelineDesc);
+		if (!m_ComputePipeline)
+			logger::error("Accumulation::CreatePipeline - failed to create the compute pipeline");  // [remake]
 	}
 
 	void Accumulation::CheckBindings()

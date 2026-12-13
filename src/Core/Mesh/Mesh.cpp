@@ -24,7 +24,15 @@ Mesh::Mesh(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* commandList)
 	if (!ValidateCounts(triShapeData.triangleCount, triShapeData.vertexCount))
 		return;
 
-	m_VertexDesc = rendererData->vertexDesc;
+	// [remake] fall back to BSGeometry::vertexDesc if rendererData->vertexDesc lacks vertex flags
+	const auto effectiveDesc = (rendererData->vertexDesc.GetFlags() != 0) ?
+		rendererData->vertexDesc :
+		geometryData.vertexDesc;
+	const auto strideDesc = (Util::Geometry::GetStoredVertexSize(effectiveDesc) != 0) ?
+		effectiveDesc :
+		rendererData->vertexDesc;
+
+	m_VertexDesc = effectiveDesc;
 
 	m_IndexBuffer = CreateIndexBuffer(rendererData);
 	if (!m_IndexBuffer.m_Buffer)
@@ -38,8 +46,10 @@ Mesh::Mesh(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* commandList)
 		return;
 
 	const uint32_t indexCount = static_cast<uint32_t>(triShapeData.triangleCount) * 3;
-	const uint16_t vertexStride = Util::Geometry::GetStoredVertexSize(rendererData->vertexDesc);
-	const nvrhi::Format vertexFormat = Util::Geometry::GetVertexPositionFormat(rendererData->vertexDesc);
+	// [remake] stride follows the effective desc (with the non-zero-stride guard above)
+	const uint16_t vertexStride = Util::Geometry::GetStoredVertexSize(strideDesc);
+	// [remake] position format follows the effective desc
+	const nvrhi::Format vertexFormat = Util::Geometry::GetVertexPositionFormat(effectiveDesc);
 
 	const auto geometryIndex = AllocateGeometryIndex();
 	if (geometryIndex == UINT16_MAX)
@@ -47,8 +57,9 @@ Mesh::Mesh(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* commandList)
 
 	m_GeometryEntries.push_back({ MakeGeometryDesc(m_IndexBuffer.m_Buffer, m_IndexBuffer.m_Offset, indexCount, m_VertexBuffer.m_Buffer, m_VertexBuffer.m_Offset, vertexStride, triShapeData.vertexCount, GetMeshIndex(), vertexFormat), geometryIndex });
 
-	SetupOpacityMicromap(commandList);
-
+	// [remake] the GPU OMM bake reads the material's alpha texture, so build it first.
 	CreateMaterial();
+
+	SetupOpacityMicromap(commandList);
 	m_IsReady = m_Material != nullptr;
 }

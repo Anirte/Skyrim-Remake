@@ -6,7 +6,10 @@
 
 #include "RE/B/BSLightingShaderProperty.h"
 #include "RE/B/BSLightingShaderMaterialBase.h"
+#include "RE/B/BSShaderMaterial.h"
 #include "RE/B/BGSTextureSet.h"
+
+#include <cstring>
 
 namespace Remake
 {
@@ -53,9 +56,14 @@ namespace Remake
 		// неприменим. Используем тот же приём, что CERT (Properties.cpp:78):
 		// reinterpret_cast, но только если тип материала — Lighting (проверка RTTI формы
 		// здесь избыточна: layer 1 уже гарантирует BSLightingShaderProperty для освещения).
-		auto* shaderProperty = reinterpret_cast<RE::BSLightingShaderProperty*>(triShape->shaderProperty.get());
-		if (!shaderProperty)
+		// [remake] The BSLightingShaderProperty / BSLightingShaderMaterialBase casts below are only
+		// valid for lighting materials; water / effect / sky properties share the BSShaderProperty
+		// base but have a different layout behind the same pointer.
+		auto* baseProperty = triShape->shaderProperty.get();
+		if (!baseProperty || baseProperty->GetMaterialType() != RE::BSShaderMaterial::Type::kLighting)
 			return probe;
+
+		auto* shaderProperty = static_cast<RE::BSLightingShaderProperty*>(baseProperty);
 
 		probe.shaderFlags = shaderProperty->flags.underlying();
 		probe.materialAlpha = shaderProperty->alpha;
@@ -84,8 +92,26 @@ namespace Remake
 		// Ni_RTTI у BGSTextureSet нет, поэтому dynamic/netimmerse_cast неприменим;
 		// static_cast вниз безопасен (BGSTextureSet — единственная реализация BSTextureSet
 		// как формы), он корректно скорректирует смещение базового указателя.
-		if (probe.textureSet)
-			return static_cast<RE::BGSTextureSet*>(probe.textureSet)->GetFormID();
+		if (probe.textureSet) {
+			// [remake] Only BGSTextureSet carries a form ID. Engine-side BSShaderTextureSet is a plain
+			// NiObject that shares the BSTextureSet base, so the previous unconditional
+			// static_cast was undefined behaviour for it - gate the cast on the RTTI name.
+			const auto* rtti = probe.textureSet->GetRTTI();
+			const char* rttiName = rtti ? rtti->GetName() : nullptr;
+			if (rttiName && std::strcmp(rttiName, "BGSTextureSet") == 0)
+				return static_cast<RE::BGSTextureSet*>(probe.textureSet)->GetFormID();
+
+			// Fallback for BSShaderTextureSet / unknown implementations: FNV-1a over the diffuse
+			// path. Stable per material; never 0 so it can't collide with "no texture set".
+			if (const char* path = probe.textureSet->GetTexturePath(RE::BSTextureSet::Textures::kDiffuse)) {
+				uint32_t hash = 2166136261u;
+				for (const char* c = path; *c; ++c) {
+					hash ^= static_cast<uint8_t>(*c);
+					hash *= 16777619u;
+				}
+				return hash != 0u ? hash : 1u;
+			}
+		}
 
 		return 0;
 	}

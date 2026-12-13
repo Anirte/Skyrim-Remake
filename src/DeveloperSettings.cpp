@@ -57,6 +57,8 @@ void DeveloperSettings::Load()
 	perfMenu = getInt(L"Debug", L"PerfMenu", 1) != 0;
 	perfMenuStartOpen = getInt(L"Debug", L"PerfMenuOpen", 0) != 0;
 
+	enableGpuOmmBake = getInt(L"OMM", L"EnableGpuOmmBake", 1) != 0;
+
 	mcpEnabled = getInt(L"Mcp", L"Enabled", 1) != 0;
 	mcpPollIntervalMs = getInt(L"Mcp", L"PollIntervalMs", 100);
 	mcpAutoAnswerSurvival = getInt(L"Mcp", L"AutoAnswerSurvival", 1) != 0;

@@ -24,6 +24,9 @@ public:
 	bool perfMenu = true;  // in-game ray tracing menu (End toggles it)
 	bool perfMenuStartOpen = false;  // open the ray tracing menu at startup (useful for screenshots)
 
+	// [OMM] asymptotic opacity micromap GPU baking (A/B switch for perf measurements)
+	bool enableGpuOmmBake = true;
+
 	// [Mcp] file-based remote control used by the external test tooling
 	bool mcpEnabled = true;
 	std::uint32_t mcpPollIntervalMs = 100;

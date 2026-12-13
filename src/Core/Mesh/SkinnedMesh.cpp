@@ -9,6 +9,7 @@
 #include "Pass/Raytracing/Common/Skinning.h"
 #include "Pass/Raytracing/Common/VertexAnimation.h"
 #include "Types/RE/RE.h"
+#include "Core/ParallelTriShapeWalker.h"  // [remake] TreeDiag
 
 SkinnedMesh::SkinnedMesh(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* commandList)
 {
@@ -95,7 +96,7 @@ SkinnedMesh::SkinnedMesh(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* comman
 
 	// Skinned tree leaves sway in model space before skinning (vanilla TREE_ANIM).
 	m_IsTreeAnim = Util::Adapter::IsTreeAnim(geometryData.shaderProperty, m_VertexDesc);
-	if (m_IsTreeAnim && !CreateAnimatedPositionBuffer())
+	if (m_IsTreeAnim && !CreateAnimatedPositionBuffer(commandList))
 		return;
 
 	CreateMaterial();
@@ -106,6 +107,18 @@ SkinnedMesh::SkinnedMesh(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* comman
 
 	InitDismemberSkin(geometryData.skinInstance);
 	m_IsReady = m_Material != nullptr;
+
+	// [remake] TreeDiag stage 1: state right after SkinnedMesh initialization.
+	if (g_treeDiagEnabled.load(std::memory_order_relaxed) && IsTreePineDiagName(m_Name.c_str()) && g_treeDiagSkinned.fetch_add(1) < 12) {
+		logger::info(
+			"[TreeDiag] skinned name='{}' meshIndex={} isReady={} isTreeAnim={} vertexCount={} "
+			"geomEntries={} visibleEntries={} partitionVis={} bones={} dismember={} vertexDesc=0x{:016X} "
+			"animatedBuf={} liveBuf={}",
+			m_Name, m_MeshIndex, m_IsReady ? 1 : 0, m_IsTreeAnim ? 1 : 0, m_VertexCount,
+			m_GeometryEntries.size(), GetGeometryEntries().size(), m_PartitionVisibility.size(),
+			m_BoneWorlds.size(), m_Flags.all(Flags::DismemberSkinInstance) ? 1 : 0,
+			GetVertexDescRaw(), m_AnimatedPositionBuffer ? 1 : 0, m_LiveVertexBuffer ? 1 : 0);
+	}
 }
 
 void SkinnedMesh::InitSkinToBones(RE::BSGeometry* geometry)
@@ -320,12 +333,25 @@ void SkinnedMesh::SetSkinningBufferStates(nvrhi::ICommandList* commandList, bool
 	if (writing)
 		commandList->setBufferState(m_VertexBuffer.m_Buffer, nvrhi::ResourceStates::ShaderResource);
 
-	commandList->setBufferState(m_LiveVertexBuffer, writing
-		? nvrhi::ResourceStates::UnorderedAccess
-		: nvrhi::ResourceStates::ShaderResource | nvrhi::ResourceStates::AccelStructBuildInput);
-	commandList->setBufferState(m_PrevPositionBuffer, writing
-		? nvrhi::ResourceStates::UnorderedAccess
-		: nvrhi::ResourceStates::ShaderResource);
+	// [remake] The animated position buffer is a skinning output for TreeAnim meshes and is read as
+	// [remake] ShaderResource by the raytracing passes; transition it together with the other outputs.
+	if (m_AnimatedPositionBuffer) {
+		commandList->setBufferState(m_AnimatedPositionBuffer, writing
+			? nvrhi::ResourceStates::UnorderedAccess
+			: nvrhi::ResourceStates::ShaderResource);
+	}
+
+	// [remake] A partially built skinned mesh may be missing either output buffer.
+	if (m_LiveVertexBuffer) {
+		commandList->setBufferState(m_LiveVertexBuffer, writing
+			? nvrhi::ResourceStates::UnorderedAccess
+			: nvrhi::ResourceStates::ShaderResource | nvrhi::ResourceStates::AccelStructBuildInput);
+	}
+	if (m_PrevPositionBuffer) {
+		commandList->setBufferState(m_PrevPositionBuffer, writing
+			? nvrhi::ResourceStates::UnorderedAccess
+			: nvrhi::ResourceStates::ShaderResource);
+	}
 }
 
 void SkinnedMesh::Update(nvrhi::ICommandList* commandList)
@@ -347,8 +373,14 @@ void SkinnedMesh::Update(nvrhi::ICommandList* commandList)
 			InitSkinToBones(m_BSTriShape);
 		}
 
-		for (uint32_t i = 0; i < skinData.numBones; i++)
+		for (uint32_t i = 0; i < skinData.numBones; i++) {
+			// [remake] Guard against a null bone transform pointer (dangling / partially built skin).
+			if (!skinData.boneWorldTransforms[i]) {
+				logger::error("SkinnedMesh::Update - null boneWorldTransforms[{}] for '{}' (numBones {})", i, m_Name, skinData.numBones);
+				return false;
+			}
 			Util::Math::PackNiTransform(*skinData.boneWorldTransforms[i], m_BoneWorlds[i]);
+		}
 
 		Util::Math::PackNiTransform(m_BSTriShape->world.Invert(), m_GeomInv_Rot0_Scale, m_GeomInv_Rot1, m_GeomInv_Rot2, m_GeomInv_Translate);
 		return true;
@@ -360,8 +392,11 @@ void SkinnedMesh::Update(nvrhi::ICommandList* commandList)
 		const bool isForceCulled = isPathTracing; // Should also check for kEye and kEnvMap materials
 
 		bool isVisible = false;
-		if (isForceCulled)
-			isVisible = m_Flags.all(Flags::FirstPerson) || scene->GetSceneGraph()->GetCamera()->NodeInFrustum(m_BSTriShape);
+		if (isForceCulled) {
+			// [remake] Guard against a null scene graph / camera during teardown.
+			auto* cameraForCull = scene->GetSceneGraph() ? scene->GetSceneGraph()->GetCamera() : nullptr;
+			isVisible = m_Flags.all(Flags::FirstPerson) || (cameraForCull && cameraForCull->NodeInFrustum(m_BSTriShape));
+		}
 
 		// Only recompute when the game advanced the animation this frame.
 		const auto frameID = skinData.frameID;
@@ -396,13 +431,35 @@ void SkinnedMesh::Update(nvrhi::ICommandList* commandList)
 	}
 
 	// Queue this mesh for the GPU skinning pass when the pose advanced or its vertices changed.
+	bool skinningQueued = false;
 	if (m_DirtyFlags.any(DirtyFlags::Vertex, DirtyFlags::Skin)) {
-		if (auto* skinningPass = Renderer::GetSingleton()->GetRenderGraph()->GetPass<Pass::Skinning>())
+		if (auto* skinningPass = Renderer::GetSingleton()->GetRenderGraph()->GetPass<Pass::Skinning>()) {
 			skinningPass->QueueUpdate(m_DirtyFlags.get(), this);
+			skinningQueued = true;
+		}
+	}
+
+	// [remake] TreeDiag stage 2: per-frame update state for pines (first few updates only).
+	const bool treeAnimQueued = m_AnimatedPositionBuffer != nullptr;
+	if (g_treeDiagEnabled.load(std::memory_order_relaxed) && IsTreePineDiagName(m_Name.c_str()) && g_treeDiagUpdate.fetch_add(1) < 10) {
+		logger::info(
+			"[TreeDiag] update name='{}' meshIndex={} hasSkin={} numBones={} isVisible={} "
+			"animQueued={} dirty=0x{:X} skinningQueued={} entries={} visibleEntries={} treeAnim={}",
+			m_Name, m_MeshIndex, skinData.hasSkin ? 1 : 0, skinData.numBones,
+			[&]() {
+				auto* scene = Scene::GetSingleton();
+				if (!scene->IsPathTracingActive())
+					return 1;
+				// [remake] Same null-camera guard as above.
+				auto* diagCamera = scene->GetSceneGraph() ? scene->GetSceneGraph()->GetCamera() : nullptr;
+				return (m_Flags.all(Flags::FirstPerson) || (diagCamera && diagCamera->NodeInFrustum(m_BSTriShape))) ? 1 : 0;
+			}(),
+			treeAnimQueued ? 1 : 0, static_cast<uint32_t>(m_DirtyFlags.get()), skinningQueued ? 1 : 0,
+			m_GeometryEntries.size(), GetGeometryEntries().size(), m_IsTreeAnim ? 1 : 0);
 	}
 }
 
-bool SkinnedMesh::CreateAnimatedPositionBuffer()
+bool SkinnedMesh::CreateAnimatedPositionBuffer(nvrhi::ICommandList* commandList)
 {
 	auto device = Renderer::GetSingleton()->GetDevice();
 	auto* sceneGraph = Scene::GetSingleton()->GetSceneGraph();
@@ -419,6 +476,32 @@ bool SkinnedMesh::CreateAnimatedPositionBuffer()
 	m_AnimatedPositionBuffer = device->createBuffer(animatedPositionBufferDesc);
 	if (!m_AnimatedPositionBuffer)
 		return false;
+
+	// [remake] seed animated position buffer with rest pose so skinning never reads zeros.
+	// VertexAnimation may never dispatch for this mesh (silent queue/ordering paths), and an
+	// all-zero buffer degenerates every crown triangle to the local origin (invisible in BLAS).
+	{
+#if defined(SKYRIM)
+		const auto& seedGeoData = Util::Adapter::GetGeometryRuntimeData(m_BSTriShape);
+		auto* sourceTriShape = (seedGeoData.skinInstance && seedGeoData.skinInstance->skinPartition)
+			? seedGeoData.skinInstance->skinPartition->partitions[0].buffData
+			: nullptr;
+#else
+		auto* sourceTriShape = Util::Adapter::GetGeometryRuntimeData(m_BSTriShape).rendererData;
+#endif
+		const auto* vertexData = sourceTriShape ? Util::Adapter::GetVertexData(sourceTriShape) : nullptr;
+		eastl::vector<float3> restPositions;
+		Util::Geometry::ExtractVertexPositions(vertexData, m_VertexDesc, m_VertexCount, restPositions);
+		if (!restPositions.empty()) {
+			eastl::vector<float4> initPositions;
+			initPositions.reserve(restPositions.size());
+			for (const auto& p : restPositions)
+				initPositions.push_back(float4(p.x, p.y, p.z, 1.0f));
+			commandList->writeBuffer(m_AnimatedPositionBuffer, initPositions.data(), initPositions.size() * sizeof(float4));
+			commandList->setBufferState(m_AnimatedPositionBuffer, nvrhi::ResourceStates::ShaderResource);
+			commandList->commitBarriers();
+		}
+	}
 
 	// Skinning reads the animated positions; VertexAnimation writes them.
 	device->writeDescriptorTable(sceneGraph->GetAnimatedPositionDescriptors()->m_DescriptorTable,
@@ -465,6 +548,12 @@ bool SkinnedMesh::QueueVertexAnimation(nvrhi::ICommandList* commandList)
 	return true;
 }
 
+void SkinnedMesh::OnOmmAttached()
+{
+	// [remake] The visible cache holds copies of the geometry descs for dismember skins.
+	if (m_Flags.all(Flags::DismemberSkinInstance))
+		RefreshVisibleGeometryCache();
+}
 void SkinnedMesh::RefreshVisibleGeometryCache()
 {
 	m_VisibleGeometryEntries.clear();

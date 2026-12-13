@@ -16,6 +16,7 @@
 #include "interop/Properties.hlsli"
 #include "interop/Material/Skyrim/LightingMaterialData.hlsli"
 #include "interop/Material/Skyrim/DistantTreeMaterialData.hlsli"
+#include "interop/Material/Skyrim/EffectMaterialData.hlsli" // [remake] E2 effect (sprite) alpha for blend/additive planes
 
 #include "pathtracer/RemakeSampling.hlsli"
 
@@ -61,6 +62,13 @@ namespace Remake
         return tri;
     }
 
+    // [remake] unpack a packed half2 pair into float4 (bone quaternion stream)
+    float4 UnpackHalf4(uint2 packed)
+    {
+        return float4(f16tof32(packed.x & 0xFFFF), f16tof32(packed.x >> 16),
+                      f16tof32(packed.y & 0xFFFF), f16tof32(packed.y >> 16));
+    }
+
     // ---- вершины (half/full precision, packed byte4 snorm) ----
     float4 DecodeSNorm4(uint packed)
     {
@@ -77,15 +85,17 @@ namespace Remake
         Vertex v = (Vertex)0;
         const VertexDesc desc = mesh.VertexDesc;
         const uint stride = (uint)desc.GetVertexSize();
-        const uint base = mesh.VertexOffset + min(vertexIdx, (uint)mesh.NumVertices - 1u) * stride;
+        const uint safeVtx = min(vertexIdx, (uint)mesh.NumVertices - 1u); // [remake] shared clamp for static + dynamic position reads
+        const uint base = mesh.VertexOffset + safeVtx * stride;
         ByteAddressBuffer vb = Vertices[NonUniformResourceIndex(mesh.VertexID)];
 
         float4 nrm4 = 0, bin4 = 0;
 
-        if (desc.HasFlag(VertexFlags::Vertex))
+        float4 pos = 0;
+        const bool hasPosition = desc.HasFlag(VertexFlags::Vertex); // [remake]
+        if (hasPosition)
         {
             const uint off = base + desc.GetAttributeOffset(VertexAttribute::Position);
-            float4 pos;
             if (desc.HasFlag(VertexFlags::FullPrec))
             {
                 pos = asfloat(vb.Load4(off));
@@ -97,22 +107,33 @@ namespace Remake
                              f16tof32(p.y & 0xFFFF), f16tof32(p.y >> 16));
             }
             v.Position = pos.xyz;
+        }
 
-            if (desc.HasFlag(VertexFlags::Normal))
+        // Dynamic positions are independent of the static vertex-position attribute.
+        if (mesh.Type == MeshType::Dynamic)
+            v.Position = DynamicPositions[NonUniformResourceIndex(mesh.DynamicID)][safeVtx].xyz;
+
+        if (desc.HasFlag(VertexFlags::Normal))
+        {
+            nrm4 = DecodeSNorm4(vb.Load(base + desc.GetAttributeOffset(VertexAttribute::Normal)));
+            const float3 N = normalize(nrm4.xyz);
+            v.Normal = (half3)N;
+
+            if (desc.HasFlag(VertexFlags::Tangent))
             {
-                nrm4 = DecodeSNorm4(vb.Load(base + desc.GetAttributeOffset(VertexAttribute::Normal)));
-                const float3 N = normalize(nrm4.xyz);
-                v.Normal = (half3)N;
-
-                if (desc.HasFlag(VertexFlags::Tangent))
+                bin4 = DecodeSNorm4(vb.Load(base + desc.GetAttributeOffset(VertexAttribute::Binormal)));
+                float3 B = normalize(bin4.xyz - N * dot(N, bin4.xyz));
+                v.Bitangent = (half3)B;
+                // [remake] Recover tangent handedness when the position stream is absent.
+                float3 T = float3(pos.w, nrm4.w, bin4.w);
+                if (!hasPosition)
                 {
-                    bin4 = DecodeSNorm4(vb.Load(base + desc.GetAttributeOffset(VertexAttribute::Binormal)));
-                    float3 B = normalize(bin4.xyz - N * dot(N, bin4.xyz));
-                    v.Bitangent = (half3)B;
-                    // w-компоненты position/normal/binormal хранят тангенс
-                    float3 T = float3(pos.w, nrm4.w, bin4.w);
-                    v.Tangent = (half3)normalize(T - N * dot(N, T));
+                    const float3 Tapprox = float3(0.0f, nrm4.w, bin4.w);
+                    const float3 Tortho = cross(B, N);
+                    T = Tortho * ((dot(Tapprox, Tortho) < 0.0f) ? -1.0f : 1.0f);
                 }
+                T = T - N * dot(N, T);
+                v.Tangent = (half3)((dot(T, T) > 1e-8f) ? normalize(T) : normalize(cross(B, N)));
             }
         }
 
@@ -197,6 +218,8 @@ namespace Remake
         float4    color;      // [0..1] RGBA (vertex paint, unpack())
         float4    land0, land1;
         float     hitT;
+        float3    prevLocalPos; // [remake] previous-frame local position for motion vectors
+        float4    boneQuat;     // [remake] interpolated skin bone rotation for model-space normal maps
     };
 
     // Разрешает хит RayQuery в world-space данные. Мировая позиция берётся из
@@ -240,6 +263,76 @@ namespace Remake
         h.v2 = RemakeVertex(h.mesh, tri.z);
 
         h.bary = RemakeBary(q.CommittedTriangleBarycentrics());
+
+        // [remake] previous-frame positions: DynamicMesh keeps [current | previous] halves
+        // in the same DynamicPositions buffer; other meshes reuse the live vertices.
+        if (h.mesh.Type == MeshType::Dynamic)
+        {
+            StructuredBuffer<float4> dynPos = DynamicPositions[NonUniformResourceIndex(h.mesh.DynamicID)];
+            const uint basePrev = (uint)h.mesh.NumVertices;
+            const float3 pp0 = dynPos[basePrev + min((uint)tri.x, basePrev - 1u)].xyz;
+            const float3 pp1 = dynPos[basePrev + min((uint)tri.y, basePrev - 1u)].xyz;
+            const float3 pp2 = dynPos[basePrev + min((uint)tri.z, basePrev - 1u)].xyz;
+            h.prevLocalPos = Interp3(pp0, pp1, pp2, h.bary);
+        }
+        else if (h.mesh.Type == MeshType::Skinned || h.mesh.Type == MeshType::TreeAnim)
+        {
+            // [remake] skinned/tree-animated meshes publish last-frame positions into PrevPositions
+            StructuredBuffer<float3> prevVertices = PrevPositions[NonUniformResourceIndex(h.mesh.VertexID)];
+            const uint maxVtx = max((uint)h.mesh.NumVertices, 1u) - 1u;
+            const float3 pp0 = prevVertices[min((uint)tri.x, maxVtx)];
+            const float3 pp1 = prevVertices[min((uint)tri.y, maxVtx)];
+            const float3 pp2 = prevVertices[min((uint)tri.z, maxVtx)];
+            // Zero-filled buffer (first frame / unskinned slot) must not produce garbage motion.
+            const float prevValid = dot(pp0, pp0) + dot(pp1, pp1) + dot(pp2, pp2);
+            if (prevValid > 1e-4f && isfinite(prevValid))
+                h.prevLocalPos = Interp3(pp0, pp1, pp2, h.bary);
+            else
+                h.prevLocalPos = Interp3(h.v0.Position, h.v1.Position, h.v2.Position, h.bary);
+        }
+        else
+        {
+            h.prevLocalPos = Interp3(h.v0.Position, h.v1.Position, h.v2.Position, h.bary);
+        }
+
+        // [remake] model-space normal maps on skinned/dynamic meshes need the bone
+        // rotation: the map normal lives in bone space, Vertices[] carries a packed
+        // half4 quaternion per vertex right after the vertex data (stride 8 bytes).
+        if ((h.props.ShaderFlags & ShaderFlags::kModelSpaceNormals) != 0u &&
+            (h.mesh.Type == MeshType::Skinned || h.mesh.Type == MeshType::Dynamic))
+        {
+            const uint baseQuat = h.mesh.VertexOffset +
+                (uint)h.mesh.VertexDesc.GetVertexSize() * (uint)h.mesh.NumVertices;
+            const ByteAddressBuffer qvb = Vertices[NonUniformResourceIndex(h.mesh.VertexID)];
+            const uint maxIdx = max((uint)h.mesh.NumVertices, 1u) - 1u;
+
+            float4 q0 = UnpackHalf4(qvb.Load2(baseQuat + min((uint)tri.x, maxIdx) * 8u));
+            float4 q1 = UnpackHalf4(qvb.Load2(baseQuat + min((uint)tri.y, maxIdx) * 8u));
+            float4 q2 = UnpackHalf4(qvb.Load2(baseQuat + min((uint)tri.z, maxIdx) * 8u));
+
+            // Align quaternion hemispheres using the full 4D dot product before blending.
+            // A quaternion and its negation encode the same rotation, but blending
+            // opposite signs can cancel their contributions.
+            if (dot(q1, q0) < 0.0f) q1 = -q1;
+            if (dot(q2, q0) < 0.0f) q2 = -q2;
+
+            const float4 q = Interp4(q0, q1, q2, h.bary);
+            // [remake] Normalize with the full 4D length squared; the xyz-only length
+            // underestimates |q| and left the quaternion unnormalized (scale drift).
+            const float qLen2 = dot(q, q);
+            if (qLen2 > 0.25f && isfinite(qLen2))
+            {
+                h.boneQuat = q * rsqrt(qLen2);
+            }
+            else
+            {
+                h.boneQuat = float4(0.0f, 0.0f, 0.0f, 1.0f);
+            }
+        }
+        else
+        {
+            h.boneQuat = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        }
 
         // [remake] полная цепочка: mesh-трансформ, поверх — instance-трансформ.
         const float3x3 objectToWorld3x3 = mul((float3x3)h.instance.Transform, (float3x3)h.xform.Transform);
@@ -366,21 +459,24 @@ namespace Remake
         const uint p = Vertices[NonUniformResourceIndex(mesh.VertexID)].Load(base + desc.GetAttributeOffset(VertexAttribute::Color));
         return (float)((p >> 24) & 0xFF) * (1.0f / 255.0f);
     }
-
-    // [remake] Проверка альфы КАНДИДАТА RayQuery: вызывается ДО коммита хита, чтобы
-    // не требовался ручной перезапуск трея (старый путь терял следующие пересечения).
-    // Возвращает true — поверхность непрозрачна в этой точке (хит принимаем).
-    // skipWater: refracted rays and shadow rays pass THROUGH water surfaces
-    // (otherwise waterfalls block the sun and the refracted ray re-hits water).
-    bool EvaluateCandidateAlpha(uint instID, uint geomIdx, uint primIdx, float2 bary, float mipLevel, bool skipWater)
+    // [remake] E2 candidate alpha for EVERY translucent Skyrim material, not only
+    // AlphaFlags::Test. Skyrim encodes four different transparency styles and each one
+    // must resolve differently inside a path tracer:
+    //   Test        - binary cutout, no path through the texel (leaves, fences, hair).
+    //   Blend       - stochastic cutout against a per-sample threshold (glass, cloth).
+    //   Transmission- stochastic cutout as well, unless the shader is a true refraction
+    //                 surface (kRefraction): that pane must be resolved, not stochastically
+    //                 dropped, otherwise window glass flickers between frames.
+    //   Additive    - glow/mist/spray planes add light; they are NOT occluders, so a ray
+    //                 must never commit on them (a committed quad produced the solid
+    //                 colored squares over water and river banks).
+    // stochasticU is a uniform random number in [0,1): NextFloat(rng) for camera and
+    // bounce rays, a fixed 0.5 for shadow rays (temporally stable, noise-free shadows).
+    bool EvaluateCandidateAlpha(uint instID, uint geomIdx, uint primIdx, float2 bary, float mipLevel, bool skipWater, float stochasticU)
     {
         const uint safeInst = min(instID, Raytracing.NumInstances);
         const Instance inst = Instances[NonUniformResourceIndex(safeInst)];
         const Mesh mesh = Meshes[NonUniformResourceIndex(RemakeMeshSlot(safeInst, geomIdx))];
-
-        uint localPrim = primIdx;
-        if (mesh.Type == MeshType::MergedInstance)
-            localPrim = localPrim % max((uint)mesh.NumTriangles, 1u);
 
         const Properties props = RemakeProperties(mesh.MeshID);
         const MaterialBaseData baseMat = Materials[0].Load<MaterialBaseData>(mesh.GetMaterialOffset());
@@ -388,8 +484,29 @@ namespace Remake
         if (baseMat.Type == Type::Water)
             return !skipWater;
 
-        if ((props.AlphaFlags & AlphaFlags::Test) == 0)
+        // [remake] Blend-only eye alpha is not geometric coverage.
+        if (baseMat.Type == Type::Lighting && baseMat.Feature == Feature::kEye &&
+            (props.AlphaFlags & AlphaFlags::Test) == 0u)
             return true;
+
+        const uint16_t aFlags = props.AlphaFlags;
+
+        // [remake] Additive planes (glow, mist, spray, fake volume walls) never block a
+        // path-traced ray: committing them turned water/shore geometry into flat quads.
+        if ((aFlags & AlphaFlags::Additive) != 0u)
+            return false;
+
+        const bool hasTest  = (aFlags & AlphaFlags::Test) != 0u;
+        const bool hasBlend = (aFlags & AlphaFlags::Blend) != 0u;
+        const bool hasTrans = (aFlags & AlphaFlags::Transmission) != 0u;
+        const bool isRefract = (props.ShaderFlags & ShaderFlags::kRefraction) != 0u;
+        const bool needAlpha = hasTest || hasBlend || (hasTrans && !isRefract);
+        if (!needAlpha)
+            return true;
+
+        uint localPrim = primIdx;
+        if (mesh.Type == MeshType::MergedInstance)
+            localPrim = localPrim % max((uint)mesh.NumTriangles, 1u);
 
         const Triangle tri = RemakeTriangle(mesh, localPrim);
         const float3 w = RemakeBary(bary);
@@ -399,34 +516,67 @@ namespace Remake
             RemakeVertexUV(mesh, tri.z), w));
 
         float alpha = 1.0f;
-        uint16_t alphaTex = 0xFFFFu;
+
         if (baseMat.Type == Type::DistantTree)
         {
+            // Tree LOD is a single atlas slice; its alpha channel is the cutout.
             const DistantTreeMaterialData tree = Materials[0].Load<DistantTreeMaterialData>(mesh.GetMaterialOffset());
-            alphaTex = tree.TreeLODAtlas;
+            if (tree.TreeLODAtlas != 0xFFFFu)
+                alpha *= Textures[NonUniformResourceIndex(tree.TreeLODAtlas)].SampleLevel(DefaultSampler, uv, mipLevel).a;
+        }
+        else if (baseMat.Type == Type::Effect)
+        {
+            // EffectMaterialData derives from MaterialBaseData, NOT from LightingMaterialData:
+            // reading it as lighting pulled garbage into alpha (and vice versa).
+            const EffectMaterialData fx = Materials[0].Load<EffectMaterialData>(mesh.GetMaterialOffset());
+            alpha *= (float)fx.BaseColor.a;
+            if (fx.SourceTexture != 0xFFFFu)
+                alpha *= Textures[NonUniformResourceIndex(fx.SourceTexture)].SampleLevel(DefaultSampler, uv, mipLevel).a;
         }
         else
         {
+            // Lighting / Grass / everything else that carries a diffuse texture.
             const LightingMaterialData mat = Materials[0].Load<LightingMaterialData>(mesh.GetMaterialOffset());
-            alphaTex = mat.DiffuseTexture;
-            alpha *= mat.MaterialAlpha;
+            alpha *= (float)mat.MaterialAlpha;
+            if (mat.DiffuseTexture != 0xFFFFu)
+            {
+                // [remake] Grass billboards tile across the whole cell: a wrap sampler
+                // smears the neighbouring blades into the cutout, so clamp them. The
+                // sampler must be a literal per call site (a local SamplerState selected
+                // at runtime is rejected by DXC: "local resource not guaranteed to map
+                // to unique global resource").
+                if (baseMat.Type == Type::Grass)
+                    alpha *= Textures[NonUniformResourceIndex(mat.DiffuseTexture)].SampleLevel(ClampSampler, uv, mipLevel).a;
+                else
+                    alpha *= Textures[NonUniformResourceIndex(mat.DiffuseTexture)].SampleLevel(DefaultSampler, uv, mipLevel).a;
+            }
         }
 
-        if (alphaTex != 0xFFFFu)
-            alpha *= Textures[NonUniformResourceIndex(alphaTex)].SampleLevel(DefaultSampler, uv, mipLevel).a;
-
-        alpha *= props.Alpha * inst.Alpha;
+        alpha *= (float)props.Alpha * (float)inst.Alpha;
 
         if ((props.ShaderFlags & ShaderFlags::kVertexAlpha) && !(props.ShaderFlags & ShaderFlags::kTreeAnim))
         {
             const float a0 = RemakeVertexAlpha(mesh, tri.x);
             const float a1 = RemakeVertexAlpha(mesh, tri.y);
             const float a2 = RemakeVertexAlpha(mesh, tri.z);
-            const float vertexAlpha = a0 * w.x + a1 * w.y + a2 * w.z;
-            alpha *= vertexAlpha;
+            alpha *= a0 * w.x + a1 * w.y + a2 * w.z;
         }
 
-        return alpha >= (float)props.AlphaThreshold;
+        // [remake] Soften cutout threshold on two-sided foliage so thin 1-2px twigs stay connected
+        // (matches the OmmManager GPU bake cutoff).
+        const float effectiveThreshold = ((props.ShaderFlags & ShaderFlags::kTwoSided) != 0u)
+            ? min((float)props.AlphaThreshold, 0.35f)
+            : (float)props.AlphaThreshold;
+        if (hasTest && alpha < effectiveThreshold)
+            return false;
+
+        // [remake] Stochastic cutout for blended/transmissive surfaces: no blending
+        // hardware exists in a ray tracer, so the coverage becomes a random decision
+        // that the denoiser integrates over frames.
+        if ((hasBlend || (hasTrans && !isRefract)) && alpha <= stochasticU)
+            return false;
+
+        return true;
     }
 }
 

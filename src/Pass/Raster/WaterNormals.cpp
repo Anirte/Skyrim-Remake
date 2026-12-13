@@ -92,7 +92,17 @@ namespace Pass::Raster
 
 		winrt::com_ptr<IDxcBlob> vertexBlob, pixelBlob;
 		ShaderUtils::CompileShader(vertexBlob, L"data/shaders/old/WaterNormalsRaster.hlsl", defines, ShaderStage::Vertex, L"MainVS");
+		if (!vertexBlob) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("WaterNormals::CreatePipeline - failed to compile 'vertexBlob'");
+			return;
+		}
 		ShaderUtils::CompileShader(pixelBlob, L"data/shaders/old/WaterNormalsRaster.hlsl", defines, ShaderStage::Pixel, L"MainPS");
+		if (!pixelBlob) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("WaterNormals::CreatePipeline - failed to compile 'pixelBlob'");
+			return;
+		}
 
 		if (!vertexBlob || !pixelBlob)
 			return;
@@ -102,12 +112,19 @@ namespace Pass::Raster
 
 		winrt::com_ptr<IDxcBlob> argsBlob;
 		ShaderUtils::CompileShader(argsBlob, L"data/shaders/old/WaterNormalsArgs.hlsl", {}, ShaderStage::Compute, L"Main");
+		if (!argsBlob) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("WaterNormals::CreatePipeline - failed to compile 'argsBlob'");
+			return;
+		}
 		m_ArgsShader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, argsBlob->GetBufferPointer(), argsBlob->GetBufferSize());
 
 		m_ArgsPipeline = device->createComputePipeline(
 			nvrhi::ComputePipelineDesc()
 			.setComputeShader(m_ArgsShader)
 			.addBindingLayout(m_ArgsBindingLayout));
+		if (!m_ArgsPipeline)
+			logger::error("WaterNormals::CreatePipeline - failed to create the indirect-args compute pipeline");  // [remake]
 	}
 
 	void WaterNormals::CheckGraphicsBindings()
@@ -171,6 +188,10 @@ namespace Pass::Raster
 	void WaterNormals::Execute(nvrhi::ICommandList* commandList)
 	{
 		if (!m_Enabled)
+			return;
+
+		// [remake] CreatePipeline() logs and bails out when a pipeline is missing.
+		if (!m_GraphicsPipeline || !m_ArgsPipeline)
 			return;
 
 		CheckGraphicsBindings();
@@ -249,6 +270,8 @@ namespace Pass::Raster
 			pipelineDesc.renderState.rasterState.setCullBack();
 
 			m_GraphicsPipeline = GetRenderer()->GetDevice()->createGraphicsPipeline(pipelineDesc, fbinfo);
+			if (!m_GraphicsPipeline)
+				logger::error("WaterNormals::Execute - failed to create the water graphics pipeline");  // [remake]
 		}
 
 		commandList->clearTextureFloat(textureManager.GetTexture(RenderTarget::WaterNormal), nvrhi::AllSubresources, nvrhi::Color(0.f));

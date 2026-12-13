@@ -48,6 +48,14 @@ void Properties::Update(RE::BSTriShape* triShape, bool isEye)
 		m_Data.ShaderFlags = MapShaderFlags(shaderProperty);
 		m_Data.Alpha = shaderProperty->alpha;
 
+#if defined(SKYRIM)
+		// [remake] Kynareth sky-portal window pane. The shaders split the lead lattice from the clear
+		// glass by texture luminance, so the mesh itself must be identifiable.
+		if (triShape && triShape->name.c_str() &&
+			std::string_view(triShape->name.c_str()).starts_with("WRTempIntStr01:7"))
+			m_Data.ShaderFlags |= ShaderFlags::kPortalWindowGlass;
+#endif
+
 		const auto materialType = shaderProperty->GetMaterialType();
 		if (materialType == RE::BSShaderMaterial::Type::kWater) {
 #if defined(SKYRIM)
@@ -57,6 +65,12 @@ void Properties::Update(RE::BSTriShape* triShape, bool isEye)
 			auto scene = Scene::GetSingleton();
 
 			int32_t flowMapSize = *scene->g_FlowMapSize;
+			// [remake] Flags belong to the mesh property, not the shared water material.
+			if (!m_WaterDiagLogged) {
+				logger::info("WaterDiag property={} flags=0x{:04x} WaterObjectUV.x={}",
+					static_cast<const void*>(waterShaderProperty), static_cast<unsigned>(m_Data.WaterFlags), flowMapSize);
+				m_WaterDiagLogged = true;
+			}
 
 			// CellTexCoordOffset - Flowmap
 			m_Data.ProjectedUVParams = {
@@ -182,6 +196,9 @@ uint32_t Properties::MapShaderFlags(RE::BSShaderProperty* shaderProperty)
 	if (flags.any(EShaderPropertyFlag::kLODObjects)) result |= kLODObjects;
 	if (flags.any(EShaderPropertyFlag::kHDLODObjects)) result |= kHDLODObjects;
 	if (flags.any(EShaderPropertyFlag::kSnow)) result |= kSnow;
+	// [remake] own-emissive: without this mapping the bit was never set, so the
+	// kOwnEmit emission branch in RemakeMaterial.hlsli stayed dead.
+	if (flags.any(EShaderPropertyFlag::kOwnEmit)) result |= kOwnEmit;
 	if (flags.any(EShaderPropertyFlag::kEffectLighting)) result |= kEffectLighting;
 	if (flags.any(EShaderPropertyFlag::kWeaponBlood)) result |= kWeaponBlood;
 

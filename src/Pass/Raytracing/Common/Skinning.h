@@ -78,7 +78,7 @@ namespace Pass
 		virtual void CreatePipeline() override;
 
 		void QueueUpdate(DirtyFlags updateFlags, SkinnedMesh* mesh);
-		bool PrepareResources(nvrhi::ICommandList* commandList, uint32_t& count, uint32_t& vertexCount);
+		bool PrepareResources(nvrhi::ICommandList* commandList, uint32_t& count, uint32_t& vertexCount, uint32_t& maxBonesPerMesh);  // [remake] maxBonesPerMesh drives the BoneCompute dispatch
 		void ClearQueue();
 
 		void CheckBoneBindings();

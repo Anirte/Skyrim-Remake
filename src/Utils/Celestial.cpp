@@ -15,7 +15,7 @@ namespace Util
 			const float3 MasserBaseColor = { 142.0f / 255.0f, 96.0f / 255.0f, 90.0f / 255.0f };
 			constexpr float MasserBaseIntensity = 0.5f;
 			const float3 SecundaBaseColor = { 117.0f / 255.0f, 115.0f / 255.0f, 109.0f / 255.0f };
-			constexpr float SecundaBaseIntensity = 0.25f;
+			constexpr float SecundaBaseIntensity = 0.40f; // [remake] Secunda must read as a disc, not a ghost
 
 			constexpr float NewMoonIntensityFactor = 0.05f;
 			constexpr float CrescentMoonIntensityFactor = 0.25f;
@@ -78,8 +78,9 @@ namespace Util
 				if (!moon || !moon->root || !moon->moonNode || !moon->moonMesh)
 					return result;
 
-				if (Util::Adapter::IsNiAVObjectHidden(moon->root.get()) || Util::Adapter::IsNiAVObjectHidden(moon->moonNode.get()))
-					return result;
+				// [remake] Do not bail out on the vanilla hidden flag: with the built-in sky renderer
+				// disabled the moon nodes keep a stale hidden state and Secunda never appeared.
+				// Sub-horizon moons are already rejected by GetHorizonDim().
 
 				// SkySync: facing axis from the moon's local rotation, brought to world space by the sky root.
 				RE::NiPoint3 raw = moon->root->local.rotate.GetVectorY();
@@ -95,10 +96,17 @@ namespace Util
 					return result;
 
 				float phase = 1.0f;
-				if (auto* texture = shaderProperty->pBaseTexture)
-					phase = GetPhaseIntensityFactor(GetPhaseFromTexture(texture->name.c_str()));
+				if (auto* texture = shaderProperty->pBaseTexture) {
+					const auto phaseId = GetPhaseFromTexture(texture->name.c_str());
+					result.PhaseAngle = static_cast<float>(phaseId) * DirectX::XM_PIDIV4;
+					phase = GetPhaseIntensityFactor(phaseId);
+				}
 
-				const float alpha = shaderProperty->kBlendColor.alpha;
+				// [remake] The vanilla fade alpha drops to ~0 while time scrolls or on cell change,
+				// which made the discs vanish; keep a visible floor for moons above the horizon.
+				const float alpha = dir.z > 0.01f
+					? std::max(shaderProperty->kBlendColor.alpha, 0.75f)
+					: shaderProperty->kBlendColor.alpha;
 
 				result.Direction = dir;
 				result.Color = baseColor;
@@ -109,7 +117,7 @@ namespace Util
 		}
 #endif
 
-		bool GetNightLights(NightLights& out)
+		bool GetNightLights(NightLights& out, bool linkedExterior)
 		{
 			out = {};
 
@@ -127,7 +135,7 @@ namespace Util
 					openSky = !cell->IsInteriorCell() || (showSky && useSkyLighting);
 				}
 			}
-			if (!sky || !openSky)
+			if (!sky || (!openSky && !linkedExterior))
 				return false;
 
 			// The engine's sun node is driven by the culled sky pass; at night it can stay frozen at
@@ -144,12 +152,15 @@ namespace Util
 			float sunElevSin = -1.0f;
 			if (dayLength > 1e-3f) {
 				const float t = std::fmod(gameHour - sunriseBegin + 24.0f, 24.0f) / dayLength;
-				if (t >= 0.0f && t <= 1.0f)
+				if (t <= 1.0f)
 					sunElevSin = std::sin(kPi * t);
+				else
+					sunElevSin = -std::sin(kPi * (t - 1.0f) * dayLength / std::max(24.0f - dayLength, 0.001f));
 			}
 			out.SunBelowHorizon = sunElevSin <= 0.0f;
 
-			if (sky->sun && sky->sun->root) {
+			out.SunDirection = { std::sqrt(std::max(1.0f - sunElevSin * sunElevSin, 0.0f)), 0.0f, sunElevSin };
+			if (sky->root && sky->sun && sky->sun->root) {
 				const auto sunOffset = sky->sun->root->world.translate - sky->root->world.translate;
 				float3 engineSun = Util::Math::Float3(sunOffset);
 				if (engineSun.LengthSquared() > 1e-6f) {

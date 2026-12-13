@@ -184,11 +184,11 @@ struct LightingSettings
 
 struct SHaRCSettings
 {
-	bool Enabled = false;
-	float SceneScale = 1.0f;
+	bool Enabled = true;  // [remake] E2: own SHaRC radiance cache is on by default
+	float SceneScale = 0.12f;  // [remake] ~12 cm voxels at 1 m and ~1 m at 10 m so the sparse 1/25 update hits >90% of the volume
 	int AccumFrameNum = 10;
 	int StaleFrameNum = 64;
-	float RadianceScale = 1e3f;
+	float RadianceScale = 1e5f;  // [remake] linear ACEScg indirect radiance is 1e-4..1e-2; 1e3 quantised most voxels to zero
 };
 
 struct RISSettings

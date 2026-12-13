@@ -166,15 +166,31 @@ void SubIndexMesh::CreateSegment(uint32_t start, uint32_t numTris)
 	m_SegmentMap[key] = rawSeg;
 }
 
-void SubIndexMesh::DestroyAllSegments()
+void SubIndexMesh::DetachSegments()
 {
 	for (auto& segmentMesh: m_Segments)
 	{
-		segmentMesh->GetCluster()->RemoveMember(segmentMesh.get());
+		// [remake] The cluster pointer may already be null (segment never added, or the cluster was
+		// [remake] dropped after its last member left); never dereference it blindly.
+		if (auto* cluster = segmentMesh ? segmentMesh->GetCluster() : nullptr)
+			cluster->RemoveMember(segmentMesh.get());
 	}
 
 	m_SegmentMap.clear();
+}
+
+void SubIndexMesh::DestroyAllSegments()
+{
+	DetachSegments();
 	m_Segments.clear();
+}
+
+SubIndexMesh::~SubIndexMesh()
+{
+	// [remake] Only runs once the SceneGraph deferred-destroy fence resolved (the manager is kept
+	// alive in m_PendingMeshDestroy), so the segments can safely free their bindless descriptor
+	// slots (geometryIndex) here instead of inside OnDestroy().
+	DestroyAllSegments();
 }
 
 void SubIndexMesh::OnDestroy()
@@ -183,8 +199,10 @@ void SubIndexMesh::OnDestroy()
 	// and the manager is recognized as "destroyed" by SceneGraph::OnDestroy.
 	BaseMesh::OnDestroy();
 
-	// Destroy all K segments (removes each from its cluster and m_SubIndexSegmentClusters,
-	// then deletes the SubIndexSegmentMesh). The SubIndexMesh itself is deferred-destroyed
-	// by SceneGraph's pending-destroy flow after the GPU fence resolves.
-	DestroyAllSegments();
+	// [remake] Detach the segments from their clusters immediately (they leave the TLAS this
+	// frame) but keep the objects alive: SubIndexSegmentMesh frees its bindless descriptor slot
+	// in ~BaseMesh, which must not run while in-flight GPU work may still reference it. The
+	// SceneGraph pending-destroy flow holds this manager until the fence recorded at destroy
+	// time completes, and ~SubIndexMesh then deletes the segments.
+	DetachSegments();
 }

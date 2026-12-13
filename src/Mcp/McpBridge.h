@@ -25,6 +25,10 @@ public:
 
 	void Initialize();
 
+	// [remake] Stops and joins the polling thread. The instance is a function-local static, so this
+	// runs at process exit; without it the joinable m_Worker would call std::terminate().
+	~McpBridge();
+
 private:
 	void WorkerLoop();
 	void TickOnMainThread();

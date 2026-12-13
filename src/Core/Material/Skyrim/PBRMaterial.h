@@ -20,6 +20,9 @@ struct PBRMaterial : public MaterialBase
 
 	virtual size_t GetDataSize() override { return sizeof(Data); }
 
+	// [remake] Alpha comes from the diffuse texture for PBR materials.
+	const MaterialTexture* GetPrimaryAlphaTexture() const override { return &m_DiffuseTexture; }
+
 	MaterialTexture m_DiffuseTexture;
 	MaterialTexture m_NormalTexture;
 	MaterialTexture m_RimSoftLightingTexture;

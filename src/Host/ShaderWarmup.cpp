@@ -2,7 +2,9 @@
 
 #include "Utils/Shader.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <unordered_set>
 
@@ -11,9 +13,13 @@ namespace
 	using Defines = eastl::vector<ShaderDefine>;
 
 	constexpr const wchar_t* kPathTracing = L"data/shaders/old/raytracing/PathTracing/RayGeneration.hlsl";
+	// [remake] Single-permutation entry point of the remake pipeline (see
+	// PathTracing::CreateComputePipelineForMode).
+	constexpr const wchar_t* kRemakePathTracing = L"data/shaders/pathtracer/RemakePathTracing.hlsl";
 	constexpr const wchar_t* kSharcResolve = L"data/shaders/old/SharcResolve.hlsl";
 	constexpr const wchar_t* kPostProcess = L"data/shaders/old/PostProcess.hlsl";
 	constexpr const wchar_t* kPTComposite = L"data/shaders/old/PTComposite.hlsl";
+	constexpr const wchar_t* kRemakeComposite = L"data/shaders/pathtracer/RemakeComposite.hlsl";  // [remake]
 	constexpr const wchar_t* kAccumulation = L"data/shaders/old/Accumulation.hlsl";
 
 	constexpr const wchar_t* kReSTIRShaders[] = {
@@ -133,11 +139,15 @@ namespace
 			AddJob(jobs, kSharcResolve, ShaderStage::Compute, L"Main", std::move(defines), "SHaRC resolve");
 		}
 
-		for (int globalLights = 0; globalLights < 2; ++globalLights) {
-			Settings s = a_baseSettings;
-			s.ExperimentalSettings.GlobalLights = globalLights != 0;
-			for (const wchar_t* path : kReSTIRShaders) {
-				AddJob(jobs, path, ShaderStage::Compute, L"Main", ReSTIRDefines(s), "ReSTIR GI resampling");
+		// [remake] The remake graph has no upstream ReSTIR GI pass. Keep these
+		// variants for the legacy graph even when GI is currently disabled: it can be toggled live.
+		if (!a_baseSettings.GeneralSettings.RemakePipeline) {
+			for (int globalLights = 0; globalLights < 2; ++globalLights) {
+				Settings s = a_baseSettings;
+				s.ExperimentalSettings.GlobalLights = globalLights != 0;
+				for (const wchar_t* path : kReSTIRShaders) {
+					AddJob(jobs, path, ShaderStage::Compute, L"Main", ReSTIRDefines(s), "ReSTIR GI resampling");
+				}
 			}
 		}
 
@@ -155,6 +165,12 @@ namespace
 			{ { L"NRD", L"1" }, { L"NRD_REBLUR", L"1" } }, "PT composite (Reblur)");
 		AddJob(jobs, kPTComposite, ShaderStage::Compute, L"Main",
 			{ { L"NRD", L"1" }, { L"NRD_RELAX", L"1" } }, "PT composite (Relax)");
+
+		// [remake] Warm both denoiser variants for the independent composite.
+		AddJob(jobs, kRemakeComposite, ShaderStage::Compute, L"Main",
+			{ { L"NRD", L"1" }, { L"NRD_REBLUR", L"1" } }, "Remake composite (Reblur)");
+		AddJob(jobs, kRemakeComposite, ShaderStage::Compute, L"Main",
+			{ { L"NRD", L"1" }, { L"NRD_RELAX", L"1" } }, "Remake composite (Relax)");
 
 		AddJob(jobs, kAccumulation, ShaderStage::Compute, L"Main", {}, "Accumulation");
 
@@ -177,12 +193,34 @@ namespace Host::ShaderWarmup
 		const bool accumulation = s.GeneralSettings.Denoiser == Denoiser::Accumulation;
 		const bool restir = s.ReSTIRGI.Enabled;
 		const bool sharc = s.SHaRCSettings.Enabled;
+		const bool remake = s.GeneralSettings.RemakePipeline;
 
 		// Phase 1: exactly the blobs the current preset needs before the first path-traced frame.
-		AddJob(result.critical, kPathTracing, ShaderStage::Compute, L"Main",
-			PathTracingDefines(s, true, false, true), "Path tracing (active preset)");
+		if (remake) {
+			// [remake] The remake pipeline compiles exactly one permutation of its own entry point.
+			// Warming the 16+ legacy RayGeneration permutations here would only delay first light.
+			// The define set has to match PathTracing::CreateComputePipelineForMode exactly, or the
+			// warmed blob is not the one the pass ends up asking for.
+			Defines remakeDefines;
+			if (sharc) {
+				remakeDefines = { { L"SHARC", L"1" }, { L"SHARC_UPDATE", L"0" }, { L"SHARC_QUERY", L"1" } };
+			} else {
+				remakeDefines = { { L"SHARC_UPDATE", L"0" }, { L"SHARC_QUERY", L"0" } };
+			}
+			AddJob(result.critical, kRemakePathTracing, ShaderStage::Compute, L"Main",
+				std::move(remakeDefines), "Remake path tracing (active preset)");
 
-		if (sharc) {
+			if (sharc) {
+				// [remake] E2: the SHaRC update pass is the same file in cache-fill mode.
+				AddJob(result.critical, kRemakePathTracing, ShaderStage::Compute, L"Main",
+					{ { L"SHARC", L"1" }, { L"SHARC_UPDATE", L"1" }, { L"SHARC_QUERY", L"0" } },
+					"Remake SHaRC update (active preset)");
+			}
+		} else {
+			AddJob(result.critical, kPathTracing, ShaderStage::Compute, L"Main",
+				PathTracingDefines(s, true, false, true), "Path tracing (active preset)");
+		}
+		if (sharc && !remake) {
 			AddJob(result.critical, kPathTracing, ShaderStage::Compute, L"Main",
 				PathTracingDefines(s, true, true, false), "SHaRC update (active preset)");
 			AddJob(result.critical, kSharcResolve, ShaderStage::Compute, L"Main",
@@ -195,7 +233,7 @@ namespace Host::ShaderWarmup
 				"SHaRC resolve");
 		}
 
-		if (restir) {
+		if (restir && !remake) { // [remake] No upstream ReSTIR GI pass in the remake graph.
 			for (const wchar_t* path : kReSTIRShaders) {
 				AddJob(result.critical, path, ShaderStage::Compute, L"Main", ReSTIRDefines(s), "ReSTIR GI (active preset)");
 			}
@@ -209,7 +247,8 @@ namespace Host::ShaderWarmup
 			AddJob(result.critical, kPostProcess, ShaderStage::Compute, L"main", std::move(defines),
 				s.RaytracingSettings.WaterIndirectLighting ? "Post process (NRD + water)" : "Post process (NRD)");
 
-			AddJob(result.critical, kPTComposite, ShaderStage::Compute, L"Main",
+			// [remake] Match the composite selected by PTComposite at runtime.
+			AddJob(result.critical, remake ? kRemakeComposite : kPTComposite, ShaderStage::Compute, L"Main",
 				reblur ? Defines{ { L"NRD", L"1" }, { L"NRD_REBLUR", L"1" } }
 				       : Defines{ { L"NRD", L"1" }, { L"NRD_RELAX", L"1" } },
 				reblur ? "PT composite (Reblur)" : "PT composite (Relax)");
@@ -219,6 +258,16 @@ namespace Host::ShaderWarmup
 
 		if (accumulation) {
 			AddJob(result.critical, kAccumulation, ShaderStage::Compute, L"Main", {}, "Accumulation");
+		}
+
+		// [remake] With the remake pipeline active the legacy path tracer never runs, so its
+		// permutations are dropped from the background warmup as well.
+		if (remake) {
+			all.erase(
+				std::remove_if(all.begin(), all.end(), [](const Job& a_job) {
+					return a_job.path && std::wcscmp(a_job.path, kPathTracing) == 0;
+				}),
+				all.end());
 		}
 
 		// Phase 2: everything else that the menu can switch to without a recompile stall.

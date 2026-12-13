@@ -20,6 +20,9 @@ struct EffectMaterial : public MaterialBase
 
 	virtual size_t GetDataSize() override { return sizeof(Data); }
 
+	// [remake] Effect materials take their cutout mask from the source texture.
+	const MaterialTexture* GetPrimaryAlphaTexture() const override { return &m_SourceTexture; }
+
 	MaterialTexture m_SourceTexture;
 	MaterialTexture m_EffectTexture;
 };

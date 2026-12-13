@@ -1,4 +1,5 @@
 #include "SceneGraph.h"
+#include "Light/KynarethWindow.h"
 
 #include "Scene.h"
 
@@ -22,10 +23,14 @@
 #include "Core/Mesh/InstancedMesh.h"
 #include "Core/Mesh/MultiStreamInstanceMesh.h"
 #include "Core/Mesh/MergedInstanceMesh.h"
+#include "Core/Material/Skyrim/LightingMaterial.h"  // [remake] TreeDiag: read LightingMaterialData
 #include "Core/BLASInstanceCluster.h"
 #include "Core/ParallelTriShapeWalker.h"
+#include "Pass/Raytracing/PathTracing.h"  // [remake] TreeSteady: ProbeArmed trigger
+#include "Core/Mesh/BaseMesh.h"  // [remake] TreeSteady: GeometryEntry
 
 #include <cassert>
+#include <bit>
 #include <chrono>
 #include <numbers>
 
@@ -301,6 +306,102 @@ namespace
 	}
 }
 
+void SceneGraph::CaptureWindowScene()
+{
+#if defined(SKYRIM)
+	if (!m_WindowRegion || m_WindowFrames < 60 || m_WindowFrames % 60 != 0)
+		return;
+	auto& snapshot = m_WindowScenes[m_WindowRegion - 1];
+	if (!snapshot.shapes.empty())
+		return;
+	const bool inside = m_WindowRegion == KynarethWindow::Temple;
+	const auto center = KynarethWindow::Center(m_WindowRegion);
+	const auto mapping = KynarethWindow::ToOther(m_WindowRegion);
+
+	// [remake][SkyPortal][diag] One-shot dump of every architectural mesh around the portal centre,
+	// so the exact window sub-shapes are known before the glass flag is pinned to mesh names.
+	{
+		static bool s_diagDone[2] = { false, false };
+		const size_t diagSlot = inside ? 0u : 1u;
+		if (!s_diagDone[diagSlot]) {
+			s_diagDone[diagSlot] = true;
+			for (auto* mesh : m_CurrentVisible) {
+				if (!mesh || mesh->GetType() != BaseMesh::Type::Default || IsWindowCopy(mesh->GetTriShape()))
+					continue;
+				auto* shape = mesh->GetTriShape();
+				const std::string_view name(shape->name.c_str() ? shape->name.c_str() : "");
+				if (!name.starts_with("WRTempIntStr01") && !name.starts_with("WRTempleOfK01") &&
+					!name.starts_with("L2_TempleParts"))
+					continue;
+				const auto& bound = mesh->GetWorldBound();
+				const auto delta = bound.center - center;
+				if (delta.Length() > 600.f + bound.radius)
+					continue;
+				const auto material = mesh->GetMaterial();
+				const auto* materialData = material ? material->GetData() : nullptr;
+				logger::info("[SkyPortal][diag] side={} name='{}' c=({:.1f},{:.1f},{:.1f}) r={:.1f} type={} feature={}",
+					m_WindowRegion, name, bound.center.x, bound.center.y, bound.center.z, bound.radius,
+					materialData ? materialData->Type : 0xFFFF, materialData ? materialData->Feature : 0xFFFF);
+			}
+		}
+	}
+	std::vector<BaseMesh*> candidates;
+	bool hasWindow = false;
+	for (auto* mesh : m_CurrentVisible) {
+		if (!mesh || mesh->GetType() != BaseMesh::Type::Default || IsWindowCopy(mesh->GetTriShape()))
+			continue;
+		const std::string_view name(mesh->GetTriShape()->name.c_str() ? mesh->GetTriShape()->name.c_str() : "");
+		// Architectural statics only. Never clone actors, animated objects or controllers.
+		if (!name.starts_with("WR") && !name.starts_with("Whiterun") && !name.starts_with("L2_TempleParts"))
+			continue;
+		const auto& bound = mesh->GetWorldBound();
+		const auto delta = bound.center - center;
+		if (delta.Length() > (inside ? 2200.f : 4200.f) + bound.radius)
+			continue;
+		if (inside) {
+			hasWindow |= name.starts_with("WRTempIntStr01:7") && delta.Length() < 150.f;
+		} else {
+			hasWindow |= name.starts_with("WRTempleOfK01:");
+			if (name.starts_with("WRTempleOfK01:") || name.starts_with("L2_TempleParts"))
+				continue; // The local frame already supplies the aperture.
+			if ((delta.y - delta.x) * 0.707107f + bound.radius < 0.f)
+				continue;
+		}
+		candidates.push_back(mesh);
+	}
+	if (!hasWindow || candidates.size() < 8)
+		return;
+	std::sort(candidates.begin(), candidates.end(), [&](BaseMesh* a, BaseMesh* b) {
+		return (a->GetWorldBound().center - center).Length() < (b->GetWorldBound().center - center).Length();
+	});
+	for (auto* mesh : candidates) {
+		if (snapshot.shapes.size() >= 640) break;
+		auto* source = mesh->GetTriShape();
+		RE::NiPointer<RE::NiObject> copy{ source->Clone() };
+		if (!copy || copy.get() == source) continue;
+		auto* shape = static_cast<RE::BSTriShape*>(copy.get());
+		if (!Util::Adapter::GetGeometryRuntimeData(shape).rendererData) continue;
+		shape->world = mapping * mesh->GetWorld();
+		shape->worldBound = mesh->GetWorldBound();
+		shape->worldBound.center = mapping * shape->worldBound.center;
+		snapshot.shapes.emplace_back(shape);
+		m_WindowCopies.insert(shape);
+	}
+	for (std::uint32_t i = 0; i < m_NumWrittenLights; ++i) {
+		LightData light = m_LightData[i];
+		if (!(light.Flags & LightFlags::Active) || (light.Flags & (LightFlags::Remote | LightFlags::SkyPortal)) || m_LightFillFlags[i])
+			continue;
+		const RE::NiPoint3 pos(light.Position.x, light.Position.y, light.Position.z);
+		if ((pos - center).Length() > 2000.f) continue;
+		light.Position = Util::Math::Float3(mapping * pos);
+		light.Direction = Util::Math::Float3(mapping.rotate * RE::NiPoint3(light.Direction.x, light.Direction.y, light.Direction.z));
+		light.Flags |= LightFlags::Remote;
+		snapshot.lights.push_back(light);
+	}
+	logger::info("[SkyPortal] captured side={} shapes={} lights={}", m_WindowRegion, snapshot.shapes.size(), snapshot.lights.size());
+#endif
+}
+
 void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 {
 	const auto updateStart = std::chrono::high_resolution_clock::now();
@@ -382,6 +483,7 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 
 	uint numLights = 0;
 	m_LightFillFlags.fill(0);
+	m_PortalCount = 0;
 
 	// Geometric centre of the cell's lights: window portals aim at it (and slightly down) so they
 	// light the hall instead of washing the columns standing right next to them.
@@ -479,6 +581,13 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 			a_worldDir.z);
 	};
 	const float3 sunDirInterior = toInterior(worldSunDir);
+	// Continue the sky below the horizon without enabling exterior misses indoors.
+	const float nightHours = std::max(24.0f - dayLength, 1.0f);
+	const float nightT = std::fmod(sunHour - sunset + 24.0f, 24.0f) / nightHours;
+	const float depression = 0.65f * std::sin(pi * nightT);
+	m_PortalSun = isDay ? sunDirInterior : toInterior(float3(
+		-std::cos(pi * nightT) * std::cos(depression),
+		std::sin(pi * nightT) * std::cos(depression), -std::sin(depression)));
 
 	// --- Two moons -----------------------------------------------------------------------
 	// CommonLibSSE-NG exposes Sky::masser / Sky::secunda but no Moon::currentPhase member, so the
@@ -822,7 +931,10 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 
 			lightData.Position = Util::Math::Float3(niLight->world.translate);
 
-			lightData.InvRadius = 1.0f / runtimeData.radius;
+			// [remake] Guard the division: zero-radius lights (engine placeholders, disabled
+			// references) produced InvRadius = inf and NaN-ed every light evaluation.
+			if (runtimeData.radius > 1e-4f)
+				lightData.InvRadius = 1.0f / runtimeData.radius;
 
 			lightData.Fade = runtimeData.fade;
 
@@ -855,7 +967,9 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 			} else if (shadersAbsent) {
 				// No Community Shaders: drop known vanilla ambient/bounce fills (e.g. DefaultGreen01NS)
 				// so they cannot tint path-traced interiors, and apply physical ISL profiles to real emitters.
-				if (!verdict.keep) {
+				// [remake] Respect lights_filter 0: when fake-light filtering is disabled every
+				// classified light is kept, so the shadersAbsent branch must not drop it.
+				if (!verdict.keep && dev.filterFakeLights) {
 					light.m_Active = false;
 				} else {
 					const PhysicalLightProfile profile = GetPhysicalLightProfile(classifyInput, verdict);
@@ -889,6 +1003,11 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 						const float3 outward = (cellLightCount >= 2 && horizontal >= 64.0f)
 							? float3(ox / horizontal, oy / horizontal, 0.0f)
 							: float3(0.0f, 0.0f, 1.0f);
+
+						if (currentCell && currentCell->IsInteriorCell() && Scene::GetSingleton()->m_Settings.GeneralSettings.RemakePipeline) {
+							lightData.Flags |= LightFlags::SkyPortal;
+							lightData.Pad = outward.z > 0.5f ? 4.0f : std::atan2(outward.y, outward.x);
+						}
 
 						const float sunAlign = isDay
 							? std::clamp(outward.x * sunDirInterior.x + outward.y * sunDirInterior.y + outward.z * sunDirInterior.z, 0.0f, 1.0f)
@@ -1070,6 +1189,8 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 				m_LightData[numLights].Flags &= ~LightFlags::Active;
 			}
 		}
+		if (light.m_Active && (m_LightData[numLights].Flags & LightFlags::SkyPortal))
+			++m_PortalCount;
 		if (verdict.category == LightCategory::DynamicLight || verdict.category == LightCategory::CarryLight)
 			++stats.dynamicLights;
 
@@ -1218,6 +1339,12 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 		++candlesEmitted;
 	}
 
+	if (m_WindowSide) {
+		for (const auto& light : m_WindowScenes[2 - m_WindowSide].lights) {
+			if (numLights >= Constants::LIGHTS_MAX) break;
+			m_LightData[numLights++] = light;
+		}
+	}
 	m_NumWrittenLights = numLights;
 	stats.written = numLights;
 	{
@@ -1307,6 +1434,38 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 	const auto updateStart = std::chrono::high_resolution_clock::now();
 	auto phaseStart = updateStart;
 
+#if defined(SKYRIM)
+	const auto region = settings.GeneralSettings.RemakePipeline ? KynarethWindow::Region(RE::PlayerCharacter::GetSingleton()) : 0u;
+	if (region != m_WindowRegion) {
+		m_WindowRegion = region;
+		m_WindowFrames = 0;
+
+		// [remake] Leaving both window regions: drop the stale portal snapshots so their clones
+		// and the GPU buffers behind them do not stay alive in another part of the world.
+		if (region == 0 && (!m_WindowScenes[0].shapes.empty() || !m_WindowScenes[1].shapes.empty())) {
+			for (auto& windowScene : m_WindowScenes) {
+				windowScene.lights.clear();
+				for (const auto& copy : windowScene.shapes) {
+					auto it = m_Meshes.find(copy.get());
+					if (it == m_Meshes.end())
+						continue;
+					auto* mesh = it->second.get();
+					mesh->OnDestroy();
+					if (auto* cluster = mesh->GetCluster())
+						cluster->RemoveMember(mesh);
+					m_PendingMeshDestroy.push_back({ eastl::move(it->second),
+						Renderer::GetSingleton()->GetLastSubmittedFence() });
+					m_Meshes.erase(it);
+				}
+				windowScene.shapes.clear();
+			}
+			m_WindowCopies.clear();
+		}
+	}
+	++m_WindowFrames;
+	m_WindowSide = region && m_WindowFrames > 60 && !m_WindowScenes[region - 1].shapes.empty()
+		&& !m_WindowScenes[2 - region].shapes.empty() ? region : 0u;
+#endif
 	UpdateLights(commandList);
 
 	const auto timings = settings.DebugSettings.Timings == TimingMode::Extended;
@@ -1343,7 +1502,11 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 			m_Meshes.erase(it);
 		}
 
-		m_InstancedData.erase(destroyedMesh);
+		{
+			// [remake] Same mutex the engine callbacks use: a group update may land while a mesh dies.
+			std::scoped_lock lock(m_InstancedDataMutex);
+			m_InstancedData.erase(destroyedMesh);
+		}
 		{
 			std::scoped_lock lock(m_GrassMutex);
 			m_GrassShapes.erase(destroyedMesh);
@@ -1463,6 +1626,19 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 		phaseStart = nowTp;
 	}
 
+	// Detached copies never enter the engine scene or its save data.
+	if (m_WindowSide) {
+		for (const auto& copy : m_WindowScenes[2 - m_WindowSide].shapes) {
+			auto it = m_Meshes.find(copy.get());
+			if (it == m_Meshes.end()) {
+				m_CreateList.push_back({ copy.get(), nullptr });
+			} else {
+				m_UpdateList.push_back({ it->second.get(), nullptr });
+				m_CurrentVisible.push_back(it->second.get());
+			}
+		}
+	}
+
 	// Phase B (parallel): update known meshes AND filter new meshes via thread pool (the former C1
 	// candidate filtering is folded into this phase)
 	{
@@ -1500,16 +1676,60 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 			for (size_t i = start; i < end; ++i) {
 				auto& [bsTriShape, refr] = m_CreateList[i];
 
+				// [remake] TreeDiag: per-candidate logger shared with the walker. Reads the
+				// runtime data again only for pines, so the hot path stays untouched.
+				const bool diagTarget = g_treeDiagEnabled.load(std::memory_order_relaxed) && bsTriShape && IsTreePineDiagTarget(refr, bsTriShape);
+				auto treeDiag = [&](bool passed, const char* reason) {
+					if (!diagTarget || g_treeDiagCount.fetch_add(1) >= 12)
+						return;
+
+					const auto gd = Util::Adapter::GetGeometryRuntimeData(bsTriShape);
+					auto* sp = gd.shaderProperty;
+					const auto matType = sp ? static_cast<int>(sp->GetMaterialType()) : -1;
+					int feature = -1;
+					if (sp && matType == static_cast<int>(RE::BSShaderMaterial::Type::kLighting)) {
+						auto* lp = reinterpret_cast<RE::BSLightingShaderProperty*>(sp);
+						if (lp->material)
+							feature = static_cast<int>(lp->material->GetFeature());
+					}
+					const bool alphaTest = gd.alphaProperty && gd.alphaProperty->GetAlphaTesting();
+					const bool alphaBlend = gd.alphaProperty && Util::Adapter::GetAlphaBlending(gd.alphaProperty);
+					const float threshold = alphaTest ? gd.alphaProperty->alphaThreshold / 255.0f : 0.0f;
+					// [remake] TreeDiag: compare BSGeometry::vertexDesc against rendererData->vertexDesc
+					const uint64_t geomFlags = static_cast<uint64_t>(gd.vertexDesc.GetFlags());
+					const uint64_t rndFlags = gd.rendererData ?
+						static_cast<uint64_t>(gd.rendererData->vertexDesc.GetFlags()) : 0ull;
+					const uint64_t geomRaw = std::bit_cast<uint64_t>(gd.vertexDesc);
+					const uint64_t rndRaw = gd.rendererData ?
+						std::bit_cast<uint64_t>(gd.rendererData->vertexDesc) : 0ull;
+					const uint64_t vflags = rndFlags;
+
+					logger::info(
+						"[TreeDiag] shape='{}' type={} matType={} feature={} alpha={:.3f} alphaTest={} "
+						"alphaBlend={} threshold={:.4f} rawFlags=0x{:X} vflags=0x{:X} passed={} reason='{}' renderTreeLOD={} "
+						"geomFlags=0x{:X} rndFlags=0x{:X} geomRaw=0x{:016X} rndRaw=0x{:016X}",
+						bsTriShape->name.c_str(), static_cast<int>(bsTriShape->GetType().underlying()),
+						matType, feature,
+						sp ? sp->alpha : 1.0f, alphaTest ? 1 : 0, alphaBlend ? 1 : 0, threshold,
+						sp ? sp->flags.underlying() : 0ull, vflags, passed ? 1 : 0,
+						passed ? "" : reason, renderTreeLOD ? 1 : 0,
+						geomFlags, rndFlags, geomRaw, rndRaw);
+				};
+
 				if (!bsTriShape)
 					continue;
 
-				if (!Util::Adapter::IsValidTriShape(bsTriShape, allowInstancedTriShape))
+				if (!Util::Adapter::IsValidTriShape(bsTriShape, allowInstancedTriShape)) {
+					treeDiag(false, "invalid trishape type");
 					continue;
+				}
 
 				const auto& geometryData = Util::Adapter::GetGeometryRuntimeData(bsTriShape);
 				auto* shaderProperty = geometryData.shaderProperty;
-				if (!shaderProperty)
+				if (!shaderProperty) {
+					treeDiag(false, "no shader property");
 					continue;
+				}
 
 				const auto materialType = static_cast<RE::BSShaderMaterial::Type>(shaderProperty->GetMaterialType());
 
@@ -1534,14 +1754,18 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 					auto waterShaderProperty = reinterpret_cast<RE::BSWaterShaderProperty*>(shaderProperty);
 					const auto waterFlags = waterShaderProperty->waterFlags.underlying();
 
-					if (waterFlags & WaterFlags::kProcedural || waterFlags & WaterFlags::kDisplacement)
+					if (waterFlags & WaterFlags::kProcedural || waterFlags & WaterFlags::kDisplacement) {
+						treeDiag(false, "procedural/displacement water");
 						continue;
+					}
 				}
 #endif
 
 				// Let base pass, we'll filter below
-				if (!isBase && !isLightingShader && !validEffect && !isWaterShader)
+				if (!isBase && !isLightingShader && !validEffect && !isWaterShader) {
+					treeDiag(false, "material type not supported");
 					continue;
+				}
 
 				if (isBase) {
 					// We're only interested in Tree LOD and Grass
@@ -1549,24 +1773,33 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 					const bool isDistantTree = renderTreeLOD && (shaderPropertyRTTI == Constants::rtti::BSDistantTreeShaderProperty.get());
 					const bool isGrass = settings.ExperimentalSettings.RenderGrass && (shaderPropertyRTTI == Constants::rtti::BSGrassShaderProperty.get());
 
-					if (!isDistantTree && !isGrass)
+					if (!isDistantTree && !isGrass) {
+						treeDiag(false, "base shader: tree LOD/grass disabled");
 						continue;
+					}
 				}
 
-				if (Util::Geometry::IsBlocklisted(bsTriShape->name.c_str()))
+				if (Util::Geometry::IsBlocklisted(bsTriShape->name.c_str())) {
+					treeDiag(false, "name blocklisted");
 					continue;
+				}
 
 				const bool skinned = Util::Adapter::IsSkinned(geometryData);
 				if (!skinned) {
 					const auto& trishapeData = Util::Adapter::GetTrishapeRuntimeData(bsTriShape);
-					if (trishapeData.vertexCount == 0 || trishapeData.triangleCount == 0)
+					if (trishapeData.vertexCount == 0 || trishapeData.triangleCount == 0) {
+						treeDiag(false, "empty geometry");
 						continue;
+					}
 				}
 
 				const auto rendererData = Util::Adapter::GetRendererData(geometryData);
-				if (!rendererData)
+				if (!rendererData) {
+					treeDiag(false, "no renderer data");
 					continue;
+				}
 
+				treeDiag(true, "");
 				out.push_back({ bsTriShape, refr });
 			}
 		};
@@ -1621,7 +1854,33 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 				mesh->Update(commandList);
 				mesh->CommitDirtyFlags();
 				m_CurrentVisible.push_back(mesh);
+
+				// [remake] TreeDiag: dump the GPU-visible state of the pine mesh after update.
+				if (g_treeDiagEnabled.load(std::memory_order_relaxed) && IsTreePineDiagTarget(refr, bsTriShape) && g_treeDiagCount.fetch_add(1) < 12) {
+					auto* mat = mesh->GetMaterial().get();
+					const auto& pdata = mesh->GetProperties().GetData();
+					logger::info(
+						"[TreeDiag] created shape='{}' meshType={} meshIndex={} geomEntries={} hasOMM={} "
+						"shaderFlags=0x{:X} alphaFlags=0x{:X} propsAlpha={:.3f} threshold={:.4f}",
+						bsTriShape->name.c_str(), static_cast<int>(mesh->GetType()),
+						mesh->GetMeshIndex(), mesh->GetGeometryEntries().size(),
+						mesh->GetOmmHash() != 0 ? 1 : 0, pdata.ShaderFlags, pdata.AlphaFlags,
+						float(pdata.Alpha), float(pdata.AlphaThreshold));
+
+					if (mat && mat->GetData() && mat->GetData()->Type == MaterialBase::Type::Lighting) {
+						auto* lm = static_cast<LightingMaterial*>(mat);
+						auto* ldata = static_cast<LightingMaterialData*>(lm->GetData());
+						if (ldata)
+							logger::info(
+								"[TreeDiag] created shape='{}' diffuseTex={} matAlpha={:.3f}",
+								bsTriShape->name.c_str(), ldata->DiffuseTexture, float(ldata->MaterialAlpha));
+					}
+				}
 			}
+		}
+		else if (g_treeDiagEnabled.load(std::memory_order_relaxed) && IsTreePineDiagTarget(refr, bsTriShape) && g_treeDiagCount.fetch_add(1) < 12) {
+			// [remake] TreeDiag: pine passed filtering but the factory refused it.
+			logger::info("[TreeDiag] BaseMesh::Create returned nullptr shape='{}'", bsTriShape->name.c_str());
 		}
 	}
 
@@ -1648,6 +1907,7 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 		}
 	}
 
+	CaptureWindowScene();
 	m_PreviousVisible.swap(m_CurrentVisible);
 
 	if (timings) {
@@ -1686,6 +1946,11 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 		phaseStart = nowTp;
 	}
 
+	// [remake] GPU OMM bakes: attach finished ones (flagging their BLAS for rebuild) and start new
+	// ones for meshes created in Phase C, all before clusters rebuild in Phase G.
+	if (m_OmmManager)
+		m_OmmManager->ProcessBakes(commandList);
+
 	// Phase G (parallel): per-cluster counts, a serial prefix-sum to assign offsets, then a parallel
 	// fill of the remap/instance data. No global lock is needed: offsets are assigned on the main
 	// thread between two lock-free parallel passes.
@@ -1708,6 +1973,11 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 
 		for (auto& [_, cluster] : m_GrassGroupClusters)
 			m_AllClusters.push_back(cluster.get());
+
+		// [remake] TreeDiag: drive the pine live-buffer readbacks serially, before the clusters
+		// are touched by the parallel phase below (BLASCluster::Update queues new entries there).
+		for (auto* cluster : m_AllClusters)
+			cluster->UpdateTreeDiagReadbacks(commandList);
 
 		const size_t totalWork = m_AllClusters.size();
 		m_ClusterWork.resize(totalWork);
@@ -1809,7 +2079,111 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 				cluster->WriteInstanceData(work.firstMesh, meshCount, &m_InstanceData[instanceIndex], &m_InstanceBounds[instanceIndex]);
 			});
 		}
-	}
+		// [remake] TreeSteady: one-shot steady-state capture of the pine :0/:1 pairs while the
+		// center-pixel probe is armed. Runs after population so instance indices are final and
+		// VertexAnimation / Skinning / TLAS have all executed for this frame.
+		// [remake] heavy steady-state capture (GPU readbacks) now sits behind the
+		// global tree-diag gate so probes no longer trigger readback stalls.
+		static bool s_steadyDone = false;
+		if (!s_steadyDone && Pass::PathTracing::ProbeArmed() && g_treeDiagEnabled.load(std::memory_order_relaxed)) {
+
+			struct SteadyPair { BLASCluster* cluster = nullptr; BaseMesh* mesh = nullptr; };
+			eastl::vector<SteadyPair> crowns, trunks;
+			for (auto* cluster : m_AllClusters) {
+				for (auto* mesh : cluster->GetMembers()) {
+					const auto& name = mesh->GetName();
+					if (name.find("TreePineForest") == eastl::string::npos)
+						continue;
+					if (name.size() >= 2 && name[name.size() - 2] == ':' && name[name.size() - 1] == '1')
+						crowns.push_back({ cluster, mesh });
+					else if (name.size() >= 2 && name[name.size() - 2] == ':' && name[name.size() - 1] == '0')
+						trunks.push_back({ cluster, mesh });
+				}
+			}
+
+			auto logSteady = [&](BLASCluster* cluster, BaseMesh* mesh) {
+				uint32_t tris = 0;
+				for (const auto& entry : mesh->GetGeometryEntries())
+					tris += entry.desc.geometryData.triangles.indexCount / 3u;
+
+				const auto inst = cluster->MakeInstanceDesc();
+				const auto& world = mesh->GetWorld().translate;
+				const auto& xform = mesh->GetTransform();
+				auto* sm = mesh->AsSkinnedMesh();
+				logger::info(
+					"[TreeSteady] name='{}' meshIndex={} hidden={} valid={} instID={} mask=0x{:X} tris={} "
+					"meshWorldPos=({:.1f},{:.1f},{:.1f}) instPos=({:.1f},{:.1f},{:.1f}) "
+					"meshTransformOffset=({:.1f},{:.1f},{:.1f}) isTreeAnim={} bones={}",
+					mesh->GetName(), mesh->GetMeshIndex(), mesh->IsHidden() ? 1 : 0,
+					cluster->Valid() ? 1 : 0, cluster->GetInstanceIndex(), inst.instanceMask, tris,
+					world.x, world.y, world.z,
+					inst.transform[3], inst.transform[7], inst.transform[11],
+					xform.m[0][3], xform.m[1][3], xform.m[2][3],
+					sm && sm->HasAnimatedPositions() ? 1 : 0, sm ? sm->GetBoneCount() : 0u);
+			};
+
+			// [remake] TreeSteady: pair crown and trunk by shape-name stem (same tree). Owner
+			// clusters do NOT work here: live pines are orphans (owner=<orphan>), each in its own
+			// degenerate cluster, so crown and trunk never share a cluster pointer.
+			eastl::vector<SteadyPair> pairedCrowns, pairedTrunks;
+			for (const auto& c : crowns) {
+				const auto& cn = c.mesh->GetName();
+				const eastl::string stem(cn.c_str(), cn.size() >= 2 ? cn.size() - 2 : 0);
+				for (const auto& t : trunks) {
+					const auto& tn = t.mesh->GetName();
+					if (tn.size() == stem.size() + 2 && std::strncmp(tn.c_str(), stem.c_str(), stem.size()) == 0) {
+						pairedCrowns.push_back(c);
+						pairedTrunks.push_back(t);
+						break;
+					}
+				}
+				if (pairedCrowns.size() >= 4)
+					break;
+			}
+			const size_t pairs = pairedCrowns.size();
+			for (size_t i = 0; i < pairs; i++) {
+				logSteady(pairedCrowns[i].cluster, pairedCrowns[i].mesh);
+				logSteady(pairedTrunks[i].cluster, pairedTrunks[i].mesh);
+			}
+			logger::info("[TreeSteady] capture crowns={} trunks={} pairs={}", crowns.size(), trunks.size(), pairs);
+			if (pairs > 0)
+				s_steadyDone = true;
+
+			// [remake] TreeSteady: GPU readbacks for the first pair - live vertices, animated
+			// positions (crown only) and the first index buffer of each mesh.
+			if (pairs > 0) {
+				auto queueBuffers = [&](BLASCluster* cluster, BaseMesh* mesh, bool wantAnim) {
+					auto* sm = mesh->AsSkinnedMesh();
+					if (!sm)
+						return;
+					uint32_t tris = 0;
+					for (const auto& entry : mesh->GetGeometryEntries())
+						tris += entry.desc.geometryData.triangles.indexCount / 3u;
+					const uint32_t entries = static_cast<uint32_t>(sm->GetGeometryEntries().size());
+					const std::string base = sm->GetName().c_str();
+
+					if (sm->GetLiveVertexBuffer())
+						cluster->QueueTreeDiagReadback((base + "|live").c_str(), sm->GetMeshIndex(),
+							sm->GetVertexCount(), sm->GetVertexDescRaw(), entries, tris,
+							sm->GetLiveVertexBuffer(), 0, 0);
+					if (wantAnim && sm->GetAnimatedPositionBuffer())
+						cluster->QueueTreeDiagReadback((base + "|anim").c_str(), sm->GetMeshIndex(),
+							sm->GetVertexCount(), sm->GetVertexDescRaw(), entries, tris,
+							sm->GetAnimatedPositionBuffer(), 1, 0);
+
+					const auto& ge = sm->GetGeometryEntries();
+					if (!ge.empty()) {
+						const auto& tri = ge[0].desc.geometryData.triangles;
+						if (tri.indexBuffer)
+							cluster->QueueTreeDiagReadback((base + "|idx").c_str(), sm->GetMeshIndex(),
+								tri.indexCount, sm->GetVertexDescRaw(), entries, tris,
+								tri.indexBuffer, 2, tri.indexOffset);
+					}
+				};
+				queueBuffers(pairedCrowns[0].cluster, pairedCrowns[0].mesh, true);
+				queueBuffers(pairedTrunks[0].cluster, pairedTrunks[0].mesh, false);
+			}
+		}	}
 
 	if (timings) {
 		const auto nowTp = std::chrono::high_resolution_clock::now();
@@ -1983,18 +2357,51 @@ void SceneGraph::WriteTransformData(uint32_t index, const float3x4& transform, c
 	m_MeshManager->WriteTransformData(index, transform, prevTransform);
 }
 
+namespace
+{
+	// [remake] Caller must hold SceneGraph::m_InstancedDataMutex.
+	InstancedData* GetOrCreateInstancedDataNoLock(
+		eastl::unordered_map<RE::BSTriShape*, eastl::unique_ptr<InstancedData>>& a_map,
+		RE::BSTriShape* a_geometry)
+	{
+		auto& entry = a_map[a_geometry];
+		if (!entry)
+			entry = eastl::make_unique<InstancedData>();
+		return entry.get();
+	}
+}
+
 InstancedData* SceneGraph::GetOrCreateInstancedData(RE::BSTriShape* a_geometry)
 {
-	auto& entry = m_InstancedData[a_geometry];
-	if (!entry)
-		entry = eastl::make_unique<InstancedData>();
-	return entry.get();
+	// [remake] Serialized against the engine group callbacks and the mesh-side readers.
+	std::scoped_lock lock(m_InstancedDataMutex);
+	return GetOrCreateInstancedDataNoLock(m_InstancedData, a_geometry);
+}
+
+void SceneGraph::ConsumeLandLODUpdates(eastl::vector<LandLODUpdate>& a_out)
+{
+	std::scoped_lock lock(m_LandLODUpdateMutex);  // [remake]
+	a_out.reserve(a_out.size() + m_LandLODMeshUpdates.size());
+	for (auto& [mesh, update] : m_LandLODMeshUpdates)
+		a_out.push_back(update);
+	m_LandLODMeshUpdates.clear();
+}
+
+void SceneGraph::QueueLandLODUpdate(LandLODMesh* mesh, const LandLODUpdate& update)
+{
+	if (!mesh)
+		return;
+
+	// [remake] Called from LandLODMesh::UpdateOcclusion inside the Phase B ParallelFor, while the
+	// render thread may be reading the same map.
+	std::scoped_lock lock(m_LandLODUpdateMutex);
+	m_LandLODMeshUpdates[mesh] = update;
 }
 
 void SceneGraph::UpdateInstancedData(RE::BSMultiStreamInstanceTriShape* a_geometry, uint32_t a_count, const void* a_data, uint32_t a_strideBytes)
 {
-	auto* data = GetOrCreateInstancedData(a_geometry);
-
+	// [remake] Parse into a local vector first, then publish under the mutex: InstancedMesh may be
+	// reading the payload from a worker thread.
 	eastl::vector<InstancedData::Instance> parsed;
 	if (a_data && a_count > 0 && a_strideBytes > 0)
 	{
@@ -2029,6 +2436,8 @@ void SceneGraph::UpdateInstancedData(RE::BSMultiStreamInstanceTriShape* a_geomet
 		}
 	}
 
+	std::scoped_lock lock(m_InstancedDataMutex);  // [remake]
+	auto* data = GetOrCreateInstancedDataNoLock(m_InstancedData, a_geometry);
 	if (parsed != data->instances)
 	{
 		data->instances = eastl::move(parsed);
@@ -2038,6 +2447,8 @@ void SceneGraph::UpdateInstancedData(RE::BSMultiStreamInstanceTriShape* a_geomet
 
 void SceneGraph::ClearInstancedData(RE::BSMultiStreamInstanceTriShape* a_geometry)
 {
+	std::scoped_lock lock(m_InstancedDataMutex);  // [remake]
+
 	auto it = m_InstancedData.find(a_geometry);
 	if (it == m_InstancedData.end())
 		return;

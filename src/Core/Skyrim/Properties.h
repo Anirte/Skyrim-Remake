@@ -48,9 +48,12 @@ struct Properties
 		kLODObjects = 1 << 22,
 		kHDLODObjects = 1 << 23,
 		kSnow = 1 << 24,
-		kOwnEmit = 1 << 24,
+		// [remake] moved off bit 24 (it aliased kSnow); mirrors interop/Properties.hlsli.
+		kOwnEmit = 1 << 25,
 		kEffectLighting = 1 << 26,
-		kWeaponBlood = 1 << 27
+		kWeaponBlood = 1 << 27,
+		// [remake] Kynareth sky-portal window glass (lattice vs clear pane split in the shaders).
+		kPortalWindowGlass = 1 << 28
 	};
 
 	// Water shader flags (mirrors interop/Properties.hlsli WaterShaderFlags namespace).
@@ -77,6 +80,7 @@ struct Properties
 	};
 
 	PropertiesData m_Data;
+	bool m_WaterDiagLogged = false; // [remake]
 
 	Properties();
 

@@ -20,6 +20,7 @@ struct WaterMaterial : public MaterialBase
 
 	virtual size_t GetDataSize() override { return sizeof(Data); }
 
+	bool m_WaterDiagLogged = false; // [remake]
 	MaterialTexture m_NormalTexture1;
 	MaterialTexture m_NormalTexture2;
 	MaterialTexture m_NormalTexture3;

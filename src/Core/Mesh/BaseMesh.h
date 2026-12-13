@@ -87,6 +87,10 @@ public:
 	virtual class InstancedMesh* AsInstancedMesh() { return nullptr; }
 	virtual class MultiStreamInstanceMesh* AsMultiStreamInstanceMesh() { return nullptr; }
 
+	// [remake] Lets the VertexAnimation pass bracket its dispatch with the right buffer
+	// transitions for the non-skinned TREE_ANIM path.
+	virtual class TreeAnimMesh* AsTreeAnimMesh() { return nullptr; }
+
 	struct OwnedBufferStats
 	{
 		uint32_t skinnedMeshCount = 0;
@@ -220,6 +224,26 @@ public:
 
 	const std::shared_ptr<OmmResource>& GetOmmResource() const noexcept { return m_OmmResource; }
 
+	// [remake] Hand-off for an asynchronously GPU-baked opacity micromap: binds the resource to one
+	// geometry entry of this mesh (SkinnedMesh has one entry per skin partition).
+	void AttachOmmResource(size_t geometryIndex, const std::shared_ptr<OmmResource>& resource);
+
+	// [remake] Called after an OMM was attached; derived meshes refresh caches built from the
+	// geometry descs (dismember skin instance visibility).
+	virtual void OnOmmAttached() {}
+
+	// [remake] Rest-pose vertex buffer the GPU OMM baker samples Texcoord0 from. Returns false for
+	// meshes without a native rest-pose buffer.
+	virtual bool GetRestVertexBuffer(nvrhi::IBuffer*& outBuffer, uint64_t& outOffset) const
+	{
+		outBuffer = nullptr;
+		outOffset = 0;
+		return false;
+	}
+
+	// [remake] Lifetime token for asynchronous work (GPU OMM bakes) owned by this mesh.
+	const eastl::shared_ptr<bool>& GetAliveToken() const noexcept { return m_AliveToken; }
+
 protected:
 
 	static eastl::string MakeDebugName(RE::BSTriShape* bsTriShape);
@@ -246,7 +270,9 @@ protected:
 		const char* logContext,
 		const char* resourceKind,
 		DescriptorTableManager* descriptorTable,
-		uint64_t offset);
+		uint64_t offset,
+		// [remake] Optional typed format so the GPU OMM baker can read the index element size.
+		nvrhi::Format format = nvrhi::Format::UNKNOWN);
 
 	static nvrhi::rt::GeometryDesc MakeGeometryDesc(
 		nvrhi::IBuffer* indexBuffer, uint64_t indexOffset, uint32_t indexCount,
@@ -315,7 +341,16 @@ protected:
 
 	eastl::shared_ptr<MaterialBase> m_Material;
 	std::shared_ptr<OmmResource> m_OmmResource;
+	// [remake] Per-geometry OMM resources (one per skin partition); m_OmmResource mirrors the last
+	// attachment for the payload path and for callers that expect a single resource.
+	eastl::vector<std::shared_ptr<OmmResource>> m_OmmResources;
 	uint64_t m_OmmHash = 0;
 
+	// [remake] Cleared in the destructor / OnDestroy so pending GPU bakes never touch a dead mesh.
+	eastl::shared_ptr<bool> m_AliveToken = eastl::make_shared<bool>(true);
+
 	void SetupOpacityMicromap(nvrhi::ICommandList* commandList);
+
+	// [remake] Queues asynchronous GPU OMM bakes for every geometry whose material is alpha-tested.
+	void EnqueueGpuOmmBakes(class OmmManager& ommManager);
 };

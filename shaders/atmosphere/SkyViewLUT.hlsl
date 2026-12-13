@@ -19,7 +19,7 @@ float2 Phase(float cosTheta) { return float2(RayleighPhase(cosTheta),MiePhaseCor
 void Main(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= uint2(192,108))) return;
-    if (Atmosphere.OpenSky == 0) { Output[id.xy] = float4(0,0,0,1); return; }
+    if (Atmosphere.OpenSky == 0 && Atmosphere.PortalCount == 0 && Atmosphere.WindowSide == 0) { Output[id.xy] = float4(0,0,0,1); return; }
     float3 dir = SkyViewUVToDir((id.xy+0.5)/float2(192,108));
     float3 origin = float3(0,0,kPlanetRadiusKm+Atmosphere.CameraHeightKm);
     bool ground;
@@ -37,9 +37,9 @@ void Main(uint3 id : SV_DispatchThreadID)
         SampleMedium(r-kPlanetRadiusKm,Atmosphere.MieScale,scatR,scatM,ext);
         float3 source = LightSource(p,r,Atmosphere.SunDirection,solarPhase,scatR,scatM);
         if (Atmosphere.MasserIntensity > 0 && Atmosphere.MasserDirection.z > -0.05)
-            source += Atmosphere.MasserColor*(0.0045*Atmosphere.MasserIntensity)*LightSource(p,r,Atmosphere.MasserDirection,masserPhase,scatR,scatM);
+            source += Atmosphere.MasserColor*(0.018*Atmosphere.MasserIntensity)*LightSource(p,r,Atmosphere.MasserDirection,masserPhase,scatR,scatM); // [remake] visible lunar halo
         if (Atmosphere.SecundaIntensity > 0 && Atmosphere.SecundaDirection.z > -0.05)
-            source += Atmosphere.SecundaColor*(0.0045*Atmosphere.SecundaIntensity)*LightSource(p,r,Atmosphere.SecundaDirection,secundaPhase,scatR,scatM);
+            source += Atmosphere.SecundaColor*(0.018*Atmosphere.SecundaIntensity)*LightSource(p,r,Atmosphere.SecundaDirection,secundaPhase,scatR,scatM); // [remake] visible lunar halo
         float3 stepT = exp(-ext*ds);
         radiance += T*AtmoSegment(ext,ds,stepT)*source;
         T *= stepT;

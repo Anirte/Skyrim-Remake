@@ -6,6 +6,7 @@ enum InstanceMask : uint8_t
 	Default = 1 << 0,
 	Water = 1 << 1,
 	FrustumCulled = 1 << 2,
+	WindowCopy = 1 << 3,
 	All = 0xFF
 };
 

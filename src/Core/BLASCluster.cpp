@@ -6,8 +6,36 @@
 #include "Util.h"
 #include "Types/RE/RE.h"
 #include "Types/InstanceMask.h"
+#include "Core/ParallelTriShapeWalker.h"  // [remake] TreeDiag
+#include "Core/Mesh/SkinnedMesh.h"        // [remake] TreeDiag
 
 #include <eastl/algorithm.h>
+
+#include <cmath>    // [remake] TreeDiag
+#include <cfloat>   // [remake] TreeSteady
+#include <string>   // [remake] TreeDiag
+#include <algorithm>  // [remake] TreeDiag
+
+void BLASCluster::DeferReleaseDedicatedBLAS()
+{
+	// [remake] Only dedicated (unshared) resources are owned solely by this cluster, so dropping the
+	// [remake] shared_ptr here would free the GPU structure immediately while in-flight TLAS builds or
+	// [remake] traces may still reference it. Route it through the manager's fence-backed queue.
+	if (!m_BLASResource || m_BLASResource->m_IsShared || !m_BLASResource->m_BLAS)
+		return;
+
+	auto* sceneGraph = Scene::GetSingleton()->GetSceneGraph();
+	if (!sceneGraph)
+		return;
+
+	if (auto* blasManager = sceneGraph->GetBLASManager().get())
+		blasManager->QueueDeferredRelease(m_BLASResource);
+}
+
+BLASCluster::~BLASCluster()
+{
+	DeferReleaseDedicatedBLAS();  // [remake]
+}
 
 BLASCluster::BLASCluster(RE::TESObjectREFR* owner) :
 	m_Owner(owner)
@@ -110,7 +138,151 @@ void BLASCluster::UpdateTransform() {
 	}
 }
 
-bool BLASCluster::Empty() const
+// [remake] TreeSteady: enqueue a one-shot GPU readback; copy runs on the next driver call,
+// map on the frame after that (no blocking during scene load).
+void BLASCluster::QueueTreeDiagReadback(const char* name, uint16_t meshIndex, uint32_t vertexCount,
+	uint64_t vertexDescRaw, uint32_t entries, uint32_t triangles,
+	nvrhi::IBuffer* src, uint32_t kind, uint64_t srcOffset)
+{
+	if (!src)
+		return;
+	for (const auto& k : m_TreeDiagReadbackKeys)
+		if (k == name)
+			return;
+	m_TreeDiagReadbackKeys.push_back(name);
+
+	TreeDiagReadback rb;
+	rb.name = name;
+	rb.meshIndex = meshIndex;
+	rb.vertexCount = vertexCount;
+	rb.vertexDescRaw = vertexDescRaw;
+	rb.geometryEntries = entries;
+	rb.triangles = triangles;
+	rb.live = src;
+	rb.kind = kind;
+	rb.srcOffset = srcOffset;
+	m_TreeDiagReadbacks.push_back(eastl::move(rb));
+}
+
+// [remake] TreeSteady: two-phase readback driver for live vertices (interleaved), animated
+// positions (float4) and index buffers (uint16). Copy on frame N, map on frame N+1.
+void BLASCluster::UpdateTreeDiagReadbacks(nvrhi::ICommandList* commandList)
+{
+	if (m_TreeDiagReadbacks.empty())
+		return;
+
+	auto* renderer = Renderer::GetSingleton();
+	auto device = renderer->GetDevice();
+
+	for (auto& rb : m_TreeDiagReadbacks) {
+		if (rb.stage == TreeDiagReadback::Stage::Copy) {
+			if (!rb.live) {
+				rb.name = {};
+				continue;
+			}
+
+			size_t elemSize = 16;
+			if (rb.kind == 0) {
+				VertexDesc desc(rb.vertexDescRaw);
+				elemSize = desc.GetVertexSize();
+			} else if (rb.kind == 2) {
+				elemSize = 2;
+			}
+			if (elemSize == 0 || rb.vertexCount == 0) {
+				logger::info("[TreeSteady] readback name='{}' SKIPPED elemSize=0 count={}", rb.name, rb.vertexCount);
+				rb.name.clear();
+				continue;
+			}
+
+			const uint32_t sample = std::min<uint32_t>(rb.vertexCount, 96u);
+			const size_t bytes = static_cast<size_t>(sample) * elemSize;
+			rb.staging = device->createBuffer(nvrhi::BufferDesc()
+				.setByteSize(bytes)
+				.setCpuAccess(nvrhi::CpuAccessMode::Read)
+				.setDebugName(std::format("TreeSteady readback {}", rb.name).c_str()));
+			if (!rb.staging) {
+				rb.name.clear();
+				continue;
+			}
+
+			rb.copyBytes = bytes;
+			commandList->copyBuffer(rb.staging, 0, rb.live, rb.srcOffset, bytes);
+			rb.stage = TreeDiagReadback::Stage::Read;
+			continue;
+		}
+
+		void* mapped = device->mapBuffer(rb.staging, nvrhi::CpuAccessMode::Read);
+		if (!mapped) {
+			logger::info("[TreeSteady] readback name='{}' FAILED to map staging buffer", rb.name);
+			rb.name.clear();
+			continue;
+		}
+
+		const auto* bytes = static_cast<const uint8_t*>(mapped);
+		size_t elemSize = 16;
+		if (rb.kind == 0)
+			elemSize = std::max<size_t>(VertexDesc(rb.vertexDescRaw).GetVertexSize(), 1);
+		else if (rb.kind == 2)
+			elemSize = 2;
+		const uint32_t sample = static_cast<uint32_t>(rb.copyBytes / elemSize);
+
+		if (rb.kind == 2) {
+			// [remake] TreeSteady: first 6 uint16 indices (tri0 / tri1).
+			std::string dump;
+			const uint32_t n = std::min<uint32_t>(sample, 6u);
+			for (uint32_t i = 0; i < n; i++) {
+				uint16_t idx = 0;
+				std::memcpy(&idx, bytes + static_cast<size_t>(i) * 2, sizeof(uint16_t));
+				dump += std::format("{}i{}={} ", i < 3 ? "tri0" : "tri1", i % 3, idx);
+			}
+			logger::info("[TreeSteady] index name='{}' meshIndex={} copied={} {}", rb.name, rb.meshIndex, rb.copyBytes, dump);
+		} else {
+			uint32_t stride = 16;
+			uint32_t posOffset = 0;
+			if (rb.kind == 0) {
+				VertexDesc desc(rb.vertexDescRaw);
+				stride = desc.GetVertexSize();
+				posOffset = desc.GetAttributeOffset(VertexAttribute::Position);
+			}
+
+			uint32_t zeroCount = 0;
+			uint32_t nanCount = 0;
+			float3 mn{ FLT_MAX, FLT_MAX, FLT_MAX };
+			float3 mx{ -FLT_MAX, -FLT_MAX, -FLT_MAX };
+			std::string dump;
+			for (uint32_t i = 0; i < sample; i++) {
+				float3 p{};
+				std::memcpy(&p, bytes + static_cast<size_t>(i) * stride + posOffset, sizeof(float3));
+				if (p.x == 0.0f && p.y == 0.0f && p.z == 0.0f)
+					zeroCount++;
+				if (!(std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z))) {
+					nanCount++;
+				} else {
+					mn.x = std::min(mn.x, p.x); mn.y = std::min(mn.y, p.y); mn.z = std::min(mn.z, p.z);
+					mx.x = std::max(mx.x, p.x); mx.y = std::max(mx.y, p.y); mx.z = std::max(mx.z, p.z);
+				}
+				if (i < 3)
+					dump += std::format("{}{}=({:.2f},{:.2f},{:.2f}) ", rb.kind == 1 ? "a" : "v", i, p.x, p.y, p.z);
+			}
+
+			logger::info(
+				"[TreeSteady] {} name='{}' meshIndex={} sampled={} stride={} posOffset={} zeros={} nans={} "
+				"min=({:.2f},{:.2f},{:.2f}) max=({:.2f},{:.2f},{:.2f}) {}",
+				rb.kind == 1 ? "anim" : "live", rb.name, rb.meshIndex, sample, stride, posOffset,
+				zeroCount, nanCount, mn.x, mn.y, mn.z, mx.x, mx.y, mx.z, dump);
+		}
+
+		device->unmapBuffer(rb.staging);
+		rb.staging = nullptr;
+		rb.live = nullptr;
+		rb.name.clear();
+	}
+
+	m_TreeDiagReadbacks.erase(
+		std::remove_if(m_TreeDiagReadbacks.begin(), m_TreeDiagReadbacks.end(),
+			[](const TreeDiagReadback& rb) { return rb.name.empty(); }),
+		m_TreeDiagReadbacks.end());
+}bool BLASCluster::Empty() const
 {
 	return m_Members.empty();
 }
@@ -233,6 +405,7 @@ uint32_t BLASCluster::Update()
 
 		auto* blasManager = sceneGraph->GetBLASManager().get();
 		if (m_GeometryDescs.empty()) {
+			DeferReleaseDedicatedBLAS();  // [remake] release behind the GPU fence, not immediately
 			m_BLASResource = nullptr;
 			m_BLAS = nullptr;
 		}
@@ -257,7 +430,9 @@ uint32_t BLASCluster::Update()
 				}
 			}
 			auto buildFlags = MakeDesc(BuildMode::Rebuild).buildFlags;
+			DeferReleaseDedicatedBLAS();  // [remake] the replaced dedicated BLAS goes behind the GPU fence
 			m_BLASResource = blasManager->CreateDedicatedBLAS(m_GeometryDescs, buildFlags, bufferRefs, m_Name);
+
 			m_BLAS = m_BLASResource->m_BLAS;
 		}
 		else {
@@ -332,6 +507,7 @@ uint32_t BLASCluster::Update()
 
 			auto buildFlags = MakeDesc(BuildMode::Rebuild).buildFlags;
 			m_BLASResource = blasManager->GetOrCreateSharedBLAS(key, sharedDescs, buildFlags, bufferRefs, m_Name);
+
 			m_BLAS = m_BLASResource->m_BLAS;
 			m_GeometryDescs = m_BLASResource->m_GeometryDescs;
 		}
@@ -341,6 +517,36 @@ uint32_t BLASCluster::Update()
 	}
 
 	const uint32_t meshCount = static_cast<uint32_t>(m_GeometrySlots.size());
+
+	// [remake] TreeDiag stage 3: does the pine crown (:1) / trunk (:0) reach the BLAS, and
+	// therefore the TLAS instance, with a non-zero triangle count?
+	if (g_treeDiagEnabled.load(std::memory_order_relaxed) && g_treeDiagTlas.load(std::memory_order_relaxed) < 24) {
+		for (auto* mesh : m_Members) {
+			if (!IsTreePineDiagName(mesh->GetName().c_str()) || mesh->IsHidden())
+				continue;
+
+			if (g_treeDiagTlas.fetch_add(1, std::memory_order_relaxed) >= 24)
+				break;
+
+			uint32_t tris = 0;
+			uint32_t geoms = 0;
+			for (const auto& entry : mesh->GetGeometryEntries()) {
+				++geoms;
+				tris += entry.desc.geometryData.triangles.indexCount / 3u;
+			}
+
+			auto* sm = mesh->AsSkinnedMesh();
+			logger::info(
+				"[TreeDiag] blas name='{}' meshIndex={} clusterGeoms={} numGeometry={} entries={} "
+				"triangles={} valid={} liveBuf={} animBuf={} vertexDesc=0x{:016X}",
+				mesh->GetName(), mesh->GetMeshIndex(), m_GeometryDescs.size(), meshCount, geoms,
+				tris, meshCount > 0 ? 1 : 0,
+				sm && sm->GetLiveVertexBuffer() ? 1 : 0,
+				sm && sm->HasAnimatedPositions() ? 1 : 0,
+				mesh->GetVertexDescRaw());
+
+					}
+	}
 
 	m_IsValid = meshCount > 0;
 	if (m_IsValid) {
@@ -427,7 +633,9 @@ void BLASCluster::PromoteToDynamic(SceneGraph* sceneGraph)
 	auto* blasManager = sceneGraph->GetBLASManager().get();
 	auto buildFlags = MakeDesc(BuildMode::Rebuild).buildFlags;
 
+	DeferReleaseDedicatedBLAS();  // [remake] release the replaced dedicated BLAS behind the GPU fence
 	m_BLASResource = blasManager->CreateDedicatedBLAS(m_GeometryDescs, buildFlags, bufferRefs, m_Name);
+
 	m_BLAS = m_BLASResource->m_BLAS;
 	m_UpdateCount = 0;
 }
@@ -470,6 +678,9 @@ nvrhi::rt::InstanceDesc BLASCluster::MakeInstanceDesc() const
 	uint8_t instanceMask = m_Flags.all(Flags::Water) ? InstanceMask::Water : InstanceMask::Default;
 	if (m_Flags.all(Flags::FrustumCulled))
 		instanceMask |= InstanceMask::FrustumCulled;
+
+	if (!m_Owner && !m_Members.empty() && Scene::GetSingleton()->GetSceneGraph()->IsWindowCopy(m_Members.front()->GetTriShape()))
+		instanceMask = InstanceMask::WindowCopy;
 
 	auto instanceDesc = nvrhi::rt::InstanceDesc()
 		.setInstanceID(m_InstanceIndex)

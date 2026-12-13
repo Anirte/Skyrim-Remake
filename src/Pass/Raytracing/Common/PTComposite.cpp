@@ -31,6 +31,7 @@ namespace Pass::Common
 		: RenderPass(renderer)
 	{
 		m_Defines = GetCompositeDefines(Scene::GetSingleton()->m_Settings);
+		m_RemakePipeline = Scene::GetSingleton()->m_Settings.GeneralSettings.RemakePipeline;  // [remake]
 	}
 
 	void PTComposite::Initialize()
@@ -66,8 +67,10 @@ namespace Pass::Common
 
 		auto defines = Util::Shader::GetDXCDefines(m_Defines);
 
+		m_ComputePipeline = nullptr;  // [remake] Never retain a pipeline for the previous tracer/denoiser on failure.
 		winrt::com_ptr<IDxcBlob> shaderBlob;
-		ShaderUtils::CompileShader(shaderBlob, L"data/shaders/old/PTComposite.hlsl", defines, ShaderStage::Compute);
+		// [remake] Keep the legacy composite available when the legacy tracer is selected.
+		ShaderUtils::CompileShader(shaderBlob, m_RemakePipeline ? L"data/shaders/pathtracer/RemakeComposite.hlsl" : L"data/shaders/old/PTComposite.hlsl", defines, ShaderStage::Compute);
 
 		if (!shaderBlob)
 			return;
@@ -82,13 +85,18 @@ namespace Pass::Common
 			.addBindingLayout(m_BindingLayout);
 
 		m_ComputePipeline = device->createComputePipeline(pipelineDesc);
+		if (!m_ComputePipeline)
+			logger::error("PTComposite::CreatePipeline - failed to create the compute pipeline");  // [remake]
 	}
 
 	void PTComposite::SettingsChanged(const Settings& settings)
 	{
 		auto defines = GetCompositeDefines(settings);
 
-		if (defines != m_Defines) {
+		// [remake] A tracer switch changes the shader even when NRD defines stay identical.
+		const bool remakeChanged = m_RemakePipeline != settings.GeneralSettings.RemakePipeline;
+		m_RemakePipeline = settings.GeneralSettings.RemakePipeline;
+		if (defines != m_Defines || remakeChanged) {
 			m_Defines = eastl::move(defines);
 			CreatePipeline();
 		}
@@ -136,6 +144,10 @@ namespace Pass::Common
 
 	void PTComposite::Execute(nvrhi::ICommandList* commandList)
 	{
+
+		// [remake] CreatePipeline() logs and bails out when the pipeline is missing.
+		if (!m_ComputePipeline)
+			return;
 		CheckBindings();
 
 		uint32_t currentSlot = GetRenderer()->GetCurrentSlot();

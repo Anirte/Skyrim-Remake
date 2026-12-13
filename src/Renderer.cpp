@@ -745,6 +745,7 @@ nvrhi::ICommandList* Renderer::StartExecution()
 		slot.eventQuery = device->createEventQuery();
 
 	m_FrameIndex++;
+	slot.frameIndex = m_FrameIndex; // [remake] tag the slot so completion can be reported per frame
 
 	if (!slot.commandList)
 		slot.commandList = GetGraphicsCommandList();
@@ -915,6 +916,9 @@ void Renderer::RunPostExecutionForSlot(uint32_t slot)
 
 		Host::Perf::Publish(snapshot);
 	}
+
+	// [remake] publish the newest frame index whose GPU work is finished (async OMM bake readback)
+	m_CompletedFrameIndex = std::max(m_CompletedFrameIndex, m_FrameSlots[slot].frameIndex);
 
 	device->runGarbageCollection();
 

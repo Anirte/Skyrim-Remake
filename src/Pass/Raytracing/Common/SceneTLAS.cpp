@@ -85,8 +85,15 @@ namespace Pass
 		// Directional Light
 		{
 #if defined(SKYRIM)
-			auto dirLight = ce_cast<RE::NiDirectionalLight*>(Util::Adapter::GetShaderManagerState().shadowSceneNode[0]->GetRuntimeData().sunLight->light.get());
-			m_RaytracingData->DirectionalLight.Direction = -Util::Math::Normalize(Util::Math::Float3(dirLight->GetWorldDirection()));
+			// [remake] shadowSceneNode[0] / sunLight / sunLight->light can be null during cell
+			// transitions and in interior cells without a sun; dereferencing them crashed.
+			auto* shadowSceneNode0 = Util::Adapter::GetShaderManagerState().shadowSceneNode[0];
+			auto* sunLightRef = shadowSceneNode0 ? shadowSceneNode0->GetRuntimeData().sunLight : nullptr;
+			auto* dirLight = (sunLightRef && sunLightRef->light)
+				? ce_cast<RE::NiDirectionalLight*>(sunLightRef->light.get())
+				: nullptr;
+			if (dirLight)
+				m_RaytracingData->DirectionalLight.Direction = -Util::Math::Normalize(Util::Math::Float3(dirLight->GetWorldDirection()));
 			// Colour comes from CS linear lighting (SkySync sets it per sun/moon). Alpha stays in Fade because the
 			// non-LL path in DirLightToLinear applies the sRGB transfer to Color before the alpha is applied.
 			const auto& llColor = scene->m_FeatureData->LinearLighting.directionalLightColor;

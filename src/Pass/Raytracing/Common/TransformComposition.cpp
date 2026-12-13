@@ -40,6 +40,11 @@ namespace Pass
 
 		winrt::com_ptr<IDxcBlob> shaderBlob;
 		ShaderUtils::CompileShader(shaderBlob, L"data/shaders/old/TransformComposition.hlsl", {}, ShaderStage::Compute);
+		if (!shaderBlob) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("TransformComposition::CreatePipeline - failed to compile 'shaderBlob'");
+			return;
+		}
 		m_ComputeShader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize());
 
 		if (!m_ComputeShader)
@@ -50,6 +55,8 @@ namespace Pass
 			.addBindingLayout(m_BindingLayout);
 
 		m_ComputePipeline = device->createComputePipeline(pipelineDesc);
+		if (!m_ComputePipeline)
+			logger::error("TransformComposition::CreatePipeline - failed to create the compute pipeline");  // [remake]
 	}
 
 	void TransformComposition::CheckBindings()
@@ -79,6 +86,10 @@ namespace Pass
 
 	void TransformComposition::Execute(nvrhi::ICommandList* commandList)
 	{
+
+		// [remake] CreatePipeline() logs and bails out when the pipeline is missing.
+		if (!m_ComputePipeline)
+			return;
 		auto* scene = Scene::GetSingleton();
 		auto* sceneGraph = scene->GetSceneGraph();
 

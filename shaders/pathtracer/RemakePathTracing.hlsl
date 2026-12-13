@@ -7,6 +7,14 @@
 //   * alpha-test цикл в шейдере (OMM-ready: FORCE_OPAQUE когда OMM покроют геометрию).
 // Ресурсы — те же регистры, что у upstream PathTracing (C++-биндинги не меняются).
 
+// [remake] E2 - SHaRC permutations: SHARC_UPDATE fills the cache, SHARC_QUERY consumes it.
+#ifndef SHARC_UPDATE
+#define SHARC_UPDATE 0
+#endif
+#ifndef SHARC_QUERY
+#define SHARC_QUERY 0
+#endif
+
 #include "interop/CameraData.hlsli"
 #include "interop/RaytracingData.hlsli"
 #include "interop/SharedData.hlsli"
@@ -16,6 +24,8 @@
 #include "interop/Transform.hlsli"
 #include "interop/Light.hlsli"
 #include "interop/RemakeProbeData.hlsli"
+#include "interop/SHaRCData.hlsli"
+#include "interop/SharcTypes.h"
 #include "include/Vulkan.hlsli"
 
 ConstantBuffer<CameraData>      Camera      : register(b0);
@@ -28,11 +38,21 @@ StructuredBuffer<Instance>      Instances           : register(t4);
 StructuredBuffer<Mesh>          Meshes              : register(t5);
 ByteAddressBuffer               Indices[]           : register(t0, space1);
 ByteAddressBuffer               Vertices[]          : register(t0, space2);
+StructuredBuffer<float4>        DynamicPositions[]  : register(t0, space8); // [remake] live morphed positions for MeshType::Dynamic (NPC faces)
+StructuredBuffer<float3>        PrevPositions[]     : register(t0, space6); // [remake] last-frame positions for MeshType::Skinned / TreeAnim motion vectors
 ByteAddressBuffer               Materials[]         : register(t0, space3);
 Texture2D<float4>               Textures[]          : register(t0, space4);
 StructuredBuffer<Transform>     Transforms          : register(t11);
 StructuredBuffer<Light>         Lights              : register(t3);
 StructuredBuffer<uint>          InstanceLightList   : register(t12);
+#if !SHARC_UPDATE
+// [remake] Frustum volume, optical depths in km and unobscured sky.
+Texture2D<float4> CameraClouds : register(t24);
+Texture2D<float4> CloudDepthKm : register(t25);
+Texture2D<float4> ClearBackground : register(t26);
+Texture2D<float4> CloudFront : register(t27); // [remake] Local cap without the distant sky.
+#endif
+Texture2D<float> SolarOpticalDepth : register(t28); // [remake]
 Texture2D<float4>               AtmosphereSkyView   : register(t14);
 Texture2D<float4>               AtmosphereTransmittance : register(t15);
 Texture2D<float4>               SkyHemisphere       : register(t1);
@@ -43,6 +63,25 @@ StructuredBuffer<Transform>     InstanceTransforms  : register(t23);
 SamplerState DefaultSampler             : register(s0);
 SamplerState AtmosphereSkyViewSampler   : register(s3);
 SamplerState ClampSampler               : register(s1);
+#if !SHARC_UPDATE
+// [remake] E2 river/canal flow map. Bound by PathTracing::CheckBindings at t2;
+// deliberately absent from the SHaRC update permutation so its own binding
+// layout (SHaRC.cpp) stays untouched.
+Texture2D<float4>               WaterFlowMap        : register(t2);
+#endif
+
+// [remake] E2 - SHaRC cache view (see pathtracer/RemakeSharc.hlsli).
+#if defined(SHARC)
+ConstantBuffer<SHaRCData>          SHaRC                : register(b3);
+StructuredBuffer<SharcPackedData>  SharcResolvedBuffer  : register(t6);
+#if SHARC_UPDATE
+RWStructuredBuffer<uint64_t>                SharcHashEntriesBuffer : register(u0);
+RWStructuredBuffer<uint>                    SharcLockBuffer        : register(u1);
+RWStructuredBuffer<SharcAccumulationData>   SharcAccumulationBuffer: register(u2);
+#else
+StructuredBuffer<uint64_t>         SharcHashEntriesBuffer : register(t7);
+#endif
+#endif
 
 // NRD front-end (библиотека NVIDIA — формат упаковки сигналов, не чужая логика).
 // REBLUR_FRONTEND выбирает REBLUR-упаковку; для RELAX-варианта соберём отдельный
@@ -51,6 +90,9 @@ SamplerState ClampSampler               : register(s1);
 #include "include/NRD.hlsli"
 
 // UAV выходы — совместимы с существующим NRDIntegration
+// [remake] E2 - the update permutation reuses u0..u2 for the SHaRC cache, so every
+// render-target UAV below is compiled out of it.
+#if !SHARC_UPDATE
 VK_STORAGE_FORMAT("rgba16f") RWTexture2D<float4> Output           : register(u0);
 VK_STORAGE_FORMAT("rgba16f") RWTexture2D<float4> NormalRoughness  : register(u1);
 VK_STORAGE_FORMAT("rgba16f") RWTexture2D<float4> MotionVectors    : register(u2);
@@ -63,12 +105,17 @@ RWTexture2D<float3>                            DiffuseFactor    : register(u8);
 RWTexture2D<float3>                            SpecularFactor   : register(u9);
 // [remake] center-pixel probe record (only written while RemakeProbeActive != 0).
 RWStructuredBuffer<RemakePixelProbe>           PixelProbe       : register(u10);
+#endif // !SHARC_UPDATE
 
 #include "pathtracer/RemakeSampling.hlsli"
 #include "pathtracer/RemakeGeometry.hlsli"
 #include "pathtracer/RemakeMaterial.hlsli"
 #include "pathtracer/RemakeBSDF.hlsli"
+// [remake] AtmosphereCommon samples the bindless Textures[] table for the native moon DDS files;
+// define the guard here — SkyViewLUT.hlsl includes the same header without that table.
+#define CERT_MOON_TEXTURES 1
 #include "atmosphere/AtmosphereCommon.hlsli"
+#include "pathtracer/RemakeSharc.hlsli"
 
 using namespace Remake;
 
@@ -97,14 +144,71 @@ float2 EvalHemiUV(float3 dir)
     return disk * 0.5f + 0.5f;
 }
 
+// Each invocation starts in the camera cell. Both sides use camera-space
+// aligned world transforms but live in disjoint instance masks.
+static bool gRemoteSide = false;
+bool OutsideWindow() { return (Atmosphere.OpenSky != 0u) != gRemoteSide; }
+uint WorldMask(bool remote) { return remote ? 8u : 7u; }
+
+bool CrossesRim(float3 origin, float3 dir, float3 center, float radius)
+{
+    if (dir.z <= 0.0001 || origin.z >= center.z) return false;
+    float2 offset = origin.xy + dir.xy*((center.z-origin.z)/dir.z) - center.xy;
+    return dot(offset,offset) < radius*radius;
+}
+
+bool CaveSky(float3 origin, float3 dir)
+{
+    // Ref 38CDB, the stacked Nordic shaft ending at 46CFC, and ref 37972.
+    if (Atmosphere.WindowSide == 3u)
+        return CrossesRim(origin,dir,float3(-448,-5056,-1154),390.0) ||
+               CrossesRim(origin,dir,float3(3200,-3328,864),218.0);
+    if (Atmosphere.WindowSide == 4u)
+        return CrossesRim(origin,dir,float3(-3424,242,1852),430.0);
+    return false;
+}
+
+float2 WindowInterval(float3 origin, float3 dir, float tMax)
+{
+    if (Atmosphere.WindowSide == 0u || Atmosphere.WindowSide >= 3u) return 0.0;
+    float3 n = Atmosphere.WindowOutward;
+    float cosine = dot(n,dir);
+    if ((OutsideWindow() ? -cosine : cosine) <= 0.015) return 0.0;
+    float3 p = origin - Atmosphere.WindowCenter;
+    float t = -dot(p,n)/cosine;
+    if (t <= 0.0 || t >= tMax) return 0.0;
+    float3 hit = p+t*dir;
+    float x = dot(hit.xy,float2(n.y,-n.x))/Atmosphere.WindowHalfWidth;
+    float y = hit.z/Atmosphere.WindowHalfHeight;
+    float arch = max(0.0,(y-0.60)/0.40);
+    if (y < -1.0 || x*x+arch*arch >= 1.0) return 0.0;
+    // Skip only the measured backing thickness inside the arched opening.
+    float skin = rcp(abs(cosine));
+    return float2(max(0.001,t-(OutsideWindow()?19.0:8.5)*skin),
+                  t+(OutsideWindow()?8.5:19.0)*skin);
+}
+
+float3 VisibleBodies(float3 dir)
+{
+    if (!OutsideWindow() || Atmosphere.Realm != 0u) return 0.0; // [remake] realm skies supply their own visuals
+    // [remake] Attenuate sun, moons, stars and aurora by cloud transmittance stored in SkyView.a.
+    const float cloudT = saturate(AtmosphereSkyView.SampleLevel(AtmosphereSkyViewSampler, DirToSkyViewUV(dir), 0.0f).a);
+    // [remake] Keep the transition continuous; a hard transmittance cutoff clips faint rays.
+    AtmosphereData sky = Atmosphere;
+    sky.OpenSky = 1u;
+    return EvalCelestialBodies(dir, sky, AtmosphereTransmittance, ClampSampler) * (Raytracing.Sky * cloudT);
+}
+
 float3 EvalSky(float3 dir)
 {
     // × Raytracing.Sky — тот же пользовательский множитель неба, что в old-пути.
-    // Atmosphere LUT живёт только при OpenSky; иначе — фоллбэк SkyHemisphere
-    // (1×1 RGBA32, средний цвет неба из RE::Sky в ACEScg-линейном).
-    if (Atmosphere.OpenSky != 0)
-        return AtmosphereSkyView.SampleLevel(AtmosphereSkyViewSampler, DirToSkyViewUV(dir), 0.0f).rgb * Raytracing.Sky;
-    return SkyHemisphere.SampleLevel(DefaultSampler, EvalHemiUV(dir), 0.0f).rgb * Raytracing.Sky;
+    // [remake] E2 A closed interior has no line of sight to the sky. The old
+    // SkyHemisphere fallback painted the outdoor average through every crack in
+    // the cell geometry (blue veins on the dwemer ceiling); interiors are lit by
+    // lamps, bounce and emissives now, so the sky term is gated on OpenSky.
+    if (!OutsideWindow())
+        return float3(0.0f, 0.0f, 0.0f);
+    return AtmosphereSkyView.SampleLevel(AtmosphereSkyViewSampler, DirToSkyViewUV(dir), 0.0f).rgb * Raytracing.Sky;
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +223,7 @@ struct TraceResult
 
 // skipWater=true: water candidates are rejected (refracted rays looking for the
 // bottom, shadow rays). Default false keeps primary/bounce behaviour.
-TraceResult TraceAlphaTested(float3 origin, float3 dir, float tMin, float tMax, inout Rng rng, float mip, bool skipWater = false)
+TraceResult TraceSegment(float3 origin, float3 dir, float tMin, float tMax, inout Rng rng, float mip, bool skipWater)
 {
     TraceResult res = (TraceResult)0;
 
@@ -131,7 +235,7 @@ TraceResult TraceAlphaTested(float3 origin, float3 dir, float tMin, float tMax, 
     // RayQuery с tMin = hit+eps терял пересечения между ними — отсюда «дырявая» вода
     // и листва, просвечивающая сквозь дома.
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
+    q.TraceRayInline(Scene, RAY_FLAG_NONE, WorldMask(gRemoteSide), ray);
 
     [loop]
     while (q.Proceed())
@@ -144,7 +248,8 @@ TraceResult TraceAlphaTested(float3 origin, float3 dir, float tMin, float tMax, 
                 q.CandidatePrimitiveIndex(),
                 q.CandidateTriangleBarycentrics(),
                 mip,
-                skipWater))
+                skipWater,
+                NextFloat(rng))) // [remake] per-ray threshold for stochastic cutout
             {
                 q.CommitNonOpaqueTriangleHit();
             }
@@ -163,15 +268,33 @@ TraceResult TraceAlphaTested(float3 origin, float3 dir, float tMin, float tMax, 
 }
 
 // Теневой луч: первый непрозрачный хит блокирует; альфа-тексели пропускаются.
-float TraceShadow(float3 origin, float3 dir, float tMax)
+TraceResult TraceAlphaTested(float3 origin, float3 dir, float tMin, float tMax, inout Rng rng, float mip, bool skipWater = false)
+{
+    float2 gate = WindowInterval(origin,dir,tMax);
+    if (gate.y <= 0.0)
+    {
+        TraceResult localHit = TraceSegment(origin,dir,tMin,tMax,rng,mip,skipWater);
+        if (!localHit.hit && CaveSky(origin,dir))
+            gRemoteSide = true;
+        return localHit;
+    }
+    TraceResult nearHit = (TraceResult)0;
+    if (gate.x > tMin)
+        nearHit = TraceSegment(origin,dir,tMin,gate.x,rng,mip,skipWater);
+    if (nearHit.hit || gate.y >= tMax) return nearHit;
+    gRemoteSide = !gRemoteSide;
+    return TraceSegment(origin,dir,max(gate.y,tMin),tMax,rng,mip,skipWater);
+}
+
+float ShadowSegment(float3 origin, float3 dir, float tMin, float tMax, bool remote)
 {
     RayDesc ray;
-    ray.Origin = origin; ray.Direction = dir; ray.TMin = 1e-3f; ray.TMax = tMax;
+    ray.Origin = origin; ray.Direction = dir; ray.TMin = tMin; ray.TMax = tMax;
 
     // [remake] ACCEPT_FIRST_HIT не мешает кандидатам приходить: альфа-тест живёт здесь,
     // иначе водопад/трава целиком экранируют солнце.
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
-    q.TraceRayInline(Scene, RAY_FLAG_NONE, 0xFF, ray);
+    q.TraceRayInline(Scene, RAY_FLAG_NONE, WorldMask(remote), ray);
 
     [loop]
     while (q.Proceed())
@@ -184,7 +307,8 @@ float TraceShadow(float3 origin, float3 dir, float tMax)
                 q.CandidatePrimitiveIndex(),
                 q.CandidateTriangleBarycentrics(),
                 0.0f,
-                true))
+                true,
+                0.5f)) // [remake] fixed threshold: shadow rays must be temporally stable
             {
                 q.CommitNonOpaqueTriangleHit();
             }
@@ -192,6 +316,21 @@ float TraceShadow(float3 origin, float3 dir, float tMax)
     }
 
     return (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) ? 0.0f : 1.0f;
+}
+
+float TraceShadow(float3 origin, float3 dir, float tMax)
+{
+    float2 gate = WindowInterval(origin,dir,tMax);
+    // A directional ray must end outdoors, even if a closed shell has cracks.
+    if (Atmosphere.WindowSide >= 3u && tMax >= 1e5 && !CaveSky(origin,dir))
+        return 0.0;
+    if (Atmosphere.WindowSide > 0u && Atmosphere.WindowSide < 3u && tMax >= 1e5 && (OutsideWindow() == (gate.y > 0.0)))
+        return 0.0;
+    if (gate.y <= 0.0)
+        return ShadowSegment(origin,dir,0.001,tMax,gRemoteSide);
+    if (gate.x > 0.001 && ShadowSegment(origin,dir,0.001,gate.x,gRemoteSide) == 0.0)
+        return 0.0;
+    return gate.y < tMax ? ShadowSegment(origin,dir,gate.y,tMax,!gRemoteSide) : 1.0;
 }
 
 // [remake] NaN/Inf в канале превращают пиксель в белое пятно после тонмапа.
@@ -222,10 +361,52 @@ float3 EvalDirectionalIrradiance(Light l)
 }
 
 // [remake] 32-bit float copy of the sanitized directional light (rgb=color, w=fade).
-float3 EvalDirectionalIrradianceIdx(uint li)
+float3 LightDirection(uint li, float3 nativeDir)
 {
+    if (Atmosphere.WindowSide == 0u || Atmosphere.WindowSide == 2u) return nativeDir;
+    if (Atmosphere.SunDirection.z > 0) return Atmosphere.SunDirection;
+    return li == 0 ? Atmosphere.MasserDirection : Atmosphere.SecundaDirection;
+}
+
+// [remake] Project to the common datum along the sun ray. Fade the
+// outer footprint and blend optical depths across the cascade boundary.
+float CloudSunVisibility(float3 position)
+{
+    float3 sun=Atmosphere.SunDirection;
+    if (sun.z<=0.01 || Atmosphere.Realm!=0 || !Atmosphere.OpenSky || gRemoteSide) return 1.0;
+    float2 xy=(position.xy-position.z*sun.xy/sun.z)/70000.0-Atmosphere.WeatherOriginKm;
+    float radius=max(abs(xy.x),abs(xy.y));
+    if (radius>=6.0) return 1.0;
+    float2 coarse=float2(0.75,0.5)+xy*float2(0.5,1.0)/12.0;
+    float tau=SolarOpticalDepth.SampleLevel(ClampSampler,coarse,0);
+    if (radius<1.17)
+    {
+        float2 fine=float2(0.25,0.5)+xy*float2(0.5,1.0)/2.4;
+        float inner=SolarOpticalDepth.SampleLevel(ClampSampler,fine,0);
+        tau=lerp(inner,tau,smoothstep(0.96,1.17,radius));
+    }
+    return exp(-tau*smoothstep(0.01,0.08,sun.z)*(1.0-smoothstep(5.3,5.95,radius)));
+}
+
+float3 EvalDirectionalIrradianceIdx(uint li,float3 position)
+{
+    // Closed cells have no engine sun. Evaluate the linked sky once in the
+    // common coordinate system. TraceShadow gates the interior contribution.
+    if ((Atmosphere.WindowSide == 1u || Atmosphere.WindowSide >= 3u))
+    {
+        if (Atmosphere.SunDirection.z > 0)
+        {
+            if (li != 0u) return 0.0;
+            float3 T = AtmoDirectTransmission(AtmosphereTransmittance,ClampSampler,
+                float3(0,0,kPlanetRadiusKm+Atmosphere.CameraHeightKm),Atmosphere.SunDirection);
+            return ToWorkingSpace(T,Atmosphere.EnableACEScg)*Raytracing.Directional*(0.32*Atmosphere.SunIlluminance);
+        }
+        float3 moon = li == 0 ? Atmosphere.MasserColor*Atmosphere.MasserIntensity :
+                                 Atmosphere.SecundaColor*Atmosphere.SecundaIntensity;
+        return ToWorkingSpace(moon,Atmosphere.EnableACEScg)*Raytracing.Directional*0.045;
+    }
     const float4 cf = (li == 0u) ? Raytracing.RemakeDirLight0ColorFade : Raytracing.RemakeDirLight1ColorFade;
-    return cf.rgb * cf.w * PI;
+    return cf.rgb * cf.w * PI * (li==0u ? CloudSunVisibility(position) : 1.0); // [remake]
 }
 
 // Offset a ray from the surface along the face normal (self-intersection guard).
@@ -236,10 +417,18 @@ float3 OffsetRay(float3 p, float3 gn, float3 dir)
     return p + gn * (dot(dir, gn) >= 0.0f ? offset : -offset);
 }
 
+float3 OffsetRayOut(float3 p, float3 gn)
+{
+    const float offset = max(0.05f, length(p) * 1e-5f);
+    return p + gn * offset;
+}
+
 #include "pathtracer/RemakeLights.hlsli"
 
+#if !SHARC_UPDATE
+// [remake] E2 - reference frame renderer (every NRD signal and the probe live here).
 [numthreads(8, 8, 1)]
-void Main(uint3 dtid : SV_DispatchThreadID)
+void MainRender(uint3 dtid : SV_DispatchThreadID)
 {
     const uint2 size = Camera.RenderSize;
     if (any(dtid.xy >= size))
@@ -259,6 +448,7 @@ void Main(uint3 dtid : SV_DispatchThreadID)
     const float3 dir = normalize(mul((float3x3)Camera.ViewInverse, view.xyz / view.w));
     const float3 origin = Camera.Position.xyz;
 
+    gRemoteSide = false;
     TraceResult primary = TraceAlphaTested(origin, dir, 0.1f, 1e10f, rng, 0.0f);
 
     // ---- промах: небо (ФИКС §3.16) ----
@@ -266,8 +456,16 @@ void Main(uint3 dtid : SV_DispatchThreadID)
     {
         // [remake] EvalSky уже умножает на Raytracing.Sky — повторное умножение
         // завышало небо в Sky^2 раз; множитель применяем только к дискам.
-        const float3 sky = EvalSky(dir) +
-            EvalCelestialBodies(dir, Atmosphere, AtmosphereTransmittance, ClampSampler) * Raytracing.Sky;
+        // [remake] Keep celestial bodies at native resolution behind the volume.
+        float3 sky;
+        if (Atmosphere.OpenSky && !gRemoteSide && Atmosphere.Realm == 0u)
+        {
+            const float4 cloud = CameraClouds.SampleLevel(ClampSampler,uv,0);
+            const float3 background = ClearBackground.SampleLevel(AtmosphereSkyViewSampler,DirToSkyViewUV(dir),0).rgb;
+            const float3 bodies = EvalCelestialBodies(dir,Atmosphere,AtmosphereTransmittance,ClampSampler);
+            sky = (cloud.rgb+saturate(cloud.a)*(background+bodies))*Raytracing.Sky;
+        }
+        else sky = EvalSky(dir)+VisibleBodies(dir);
         Output[idx]           = float4(sky, 1.0f);
         // [remake] формат неба как в old: albedo=0, normal=0, оба NRD-сигнала пустые
         // (небо целиком в Output; иначе NRD «денойзит» небо и плодит мигание)
@@ -299,7 +497,37 @@ void Main(uint3 dtid : SV_DispatchThreadID)
     }
 
     HitInfo h = primary.info;
-    Surface s = DecodeSurface(h);
+    // [remake] Approximate the partial integral with the front and absorption centroid.
+    // Nearby geometry sees no background cloud. Apply transmittance to NRD factors once.
+    float4 volume = float4(0,0,0,1);
+    if (Atmosphere.OpenSky && !gRemoteSide && Atmosphere.Realm == 0u && h.hitT > 35.0)
+    {
+        const float2 depth = CloudDepthKm.SampleLevel(ClampSampler,uv,0).xy;
+        const float travel = h.hitT/70000.0-depth.x;
+        if (travel > 0.0)
+        {
+            const float4 cloud = CloudFront.SampleLevel(ClampSampler,uv,0); // [remake]
+            const float fraction = 1.0-exp(-travel/max(depth.y-depth.x,0.025));
+            volume = float4(cloud.rgb*(fraction*Raytracing.Sky),lerp(1.0,saturate(cloud.a),fraction));
+        }
+    }
+    // [remake] Integrate the weather aerosol profile to the opaque hit.
+    // Cloud and precipitation extinction already reside in the foreground integral.
+    if (Atmosphere.OpenSky && !gRemoteSide && h.hitT>35.0 && !Camera.IsUnderwater)
+    {
+        float distanceKm=max(0.0,h.hitT/70000.0-Atmosphere.FogStartKm);
+        float H=lerp(0.64,0.24,saturate(Atmosphere.LocalHumidity));
+        float z0=max(0.0,Atmosphere.CameraHeightKm+dir.z*Atmosphere.FogStartKm-0.1);
+        float z1=max(0.0,z0+distanceKm*dir.z);
+        float dz=(z1-z0)/H;
+        float column=abs(dz)<0.001 ? exp(-z0/H) : (exp(-z0/H)-exp(-z1/H))/dz;
+        float trans=exp(-Atmosphere.HazeExtinction*distanceKm*column);
+        float3 horizon=normalize(float3(dir.xy,0.06));
+        float3 air=EvalSky(horizon);
+        volume.rgb=lerp(air,volume.rgb,trans);
+        volume.a*=trans;
+    }
+    Surface s = DecodeSurface(h, NextFloat(rng), false);
     if (HasFlag(s, SurfaceFlag::TwoSided) && dot(s.Normal, dir) > 0.0f)
         FlipNormal(s);
     if (dot(s.FaceNormal, dir) > 0.0f)
@@ -315,54 +543,80 @@ void Main(uint3 dtid : SV_DispatchThreadID)
     // пересвет直射 (белые здания) при недосвеченном небе.
     float3 directDiff = 0, directSpec = 0;
     float specVis = 0.0f;  // [probe] sun shadow-ray visibility
-    const float3 sunDir = Raytracing.DirectionalLight.Direction;
+    const float3 sunDir = LightDirection(0,Raytracing.DirectionalLight.Direction);
     // [probe] Сырое значение ДО любой защиты: по нему видно, пропали ли inf / 0.0.
-    const float3 sunIrradiance = EvalDirectionalIrradianceIdx(0u);
+    const float3 sunIrradiance = EvalDirectionalIrradianceIdx(0u,s.Position);
     const float sunNoL = dot(s.Normal, sunDir);
 
     // [remake][2light] Прямой свет: DirectionalLight + (если есть) DirectionalLight2.
-    const uint numDir = max(Raytracing.NumDirectionalLights, 1u);
+    const uint numDir = (Atmosphere.WindowSide == 1u || Atmosphere.WindowSide >= 3u) && Atmosphere.SunDirection.z <= 0 ? 2u : max(Raytracing.NumDirectionalLights, 1u);
     const float3 kd = s.DiffuseAlbedo * (1.0f - s.Metallic);
     [loop]
     for (uint li = 0u; li < numDir && li < 2u; ++li)
     {
         Light l;
         if (li == 0u) l = Raytracing.DirectionalLight; else l = Raytracing.DirectionalLight2;
-        const float3 lDir = l.Direction;
-        const float3 lIrr = EvalDirectionalIrradianceIdx(li);
+        const float3 lDir = LightDirection(li,l.Direction);
+        const float3 lIrr = EvalDirectionalIrradianceIdx(li,s.Position);
         const float lNoL = dot(s.Normal, lDir);
-        if (lNoL <= 0.0f || !any(lIrr > 0.0f))
+        if (!any(lIrr > 0.0f))
             continue;
 
-        const float3 P = OffsetRay(s.Position, s.FaceNormal, lDir);
+        // [remake] E2 back-lit foliage: light through the leaf is a separate lobe,
+        // sampled with its own shadow ray (single-sided translucency term).
+        if (lNoL < 0.0f)
+        {
+            if (!HasFlag(s, SurfaceFlag::Foliage) || s.FoliageTranslucency <= 0.0f)
+                continue;
+
+            const float3 Pt = OffsetRay(s.Position, s.FaceNormal, lDir);
+            const float visT = TraceShadow(Pt, lDir, 1e5f);
+            if (visT <= 0.0f)
+                continue;
+            // [remake] Pine needles and woody twigs are thick: attenuate direct-sun backlit transmission
+            // and apply pigment filtering so sunlit outer branches do not glow pale tan.
+            const float3 transTint = kd * saturate(kd * 3.5f + 0.25f);
+            directDiff += (transTint / PI) * lIrr * (-lNoL) * visT * (s.FoliageTranslucency * 0.35f);
+            continue;
+        }
+        if (lNoL <= 0.0f)
+            continue;
+
+        const float3 P = OffsetRayOut(s.Position, s.FaceNormal);
         const float vis = TraceShadow(P, lDir, 1e5f);
         if (li == 0u)
             specVis = vis;  // [probe] видимость главного направленного света
         if (vis <= 0.0f)
             continue;
 
-        const float3 H = normalize(V + lDir);
-        const float NoH = max(dot(s.Normal, H), 0.0f);
-        const float VoH = max(dot(V, H), 0.0f);
+        // [remake] E2 one BSDF entry point for diffuse + GGX + fuzz + coat.
+        float3 fDiff, fSpec;
+        EvalSurfaceDirect(s, V, lDir, fDiff, fSpec);
+        directDiff += fDiff * lIrr * lNoL * vis;
+        directSpec += fSpec * lIrr * lNoL * vis;
+    }
 
-        directDiff += kd / PI * lIrr * lNoL * vis;
-
-        float3 fs = SpecularGGX(NoV, lNoL, NoH, VoH, s.F0, s.Roughness);
-        // Multiscatter-компенсация (Kulla–Conty): возвращаем потерянную энергию
-        fs = MultiscatterCompensation(fs, s.F0, NoV, lNoL, s.Roughness);
-        directSpec += fs * lIrr * lNoL * vis;
+    if (OutsideWindow() && HasFlag(s, SurfaceFlag::Foliage) && s.FoliageTranslucency > 0.0f)
+    {
+        // [remake] Sample zenith + sun-side sky so underside needles get natural warm-green canopy fill.
+        const float3 skyDirSunSide = normalize(float3(sunDir.x, sunDir.y, 0.35f));
+        const float3 canopySky = 0.50f * SafeRadiance(EvalSky(float3(0.0f, 0.0f, 1.0f)))
+                               + 0.50f * SafeRadiance(EvalSky(skyDirSunSide));
+        const float downWeight = saturate(-s.Normal.z) * 0.45f + 0.25f;
+        directDiff += kd * canopySky * s.FoliageTranslucency * downWeight * Features.LinearLighting.ambientMult;
     }
 
     // ---- [remake] E2: local lights (point/spot/ISL) via RIS, 1 shadow ray ----
     float3 localDiff = 0, localSpec = 0;
     float localHitDist = 1e-6f;
     SampleLocalLightsRIS(s, h.instance, V, rng, localDiff, localSpec, localHitDist);
+    const bool waterSide = gRemoteSide;
 
     // ---- [remake] Water: reflect + refract + Beer-Lambert absorption ----
     if (HasFlag(s, SurfaceFlag::Water))
     {
         const float NoV_w = max(dot(s.Normal, V), 1e-3f);
-        const float F = FresnelSchlick(s.F0.x, NoV_w);
+        const float F = FresnelSchlick(s.F0.xxx, NoV_w).x;
 
         // Reflected ray above the surface; lift it off the plane if rough waves
         // pushed it below the geometric normal.
@@ -382,35 +636,40 @@ void Main(uint3 dtid : SV_DispatchThreadID)
             if (bounce.hit)
             {
                 bounceHitDist = bounce.info.hitT;
-                Surface sR = DecodeSurface(bounce.info);
-                if (HasFlag(sR, SurfaceFlag::TwoSided) && dot(sR.Normal, R) > 0.0f)
-                    FlipNormal(sR);
-                if (dot(sR.FaceNormal, R) > 0.0f)
-                    sR.FaceNormal = -sR.FaceNormal;
-                reflRadiance = sR.DiffuseAlbedo * (1.0f - sR.Metallic) * (EvalSky(sR.Normal) * Features.LinearLighting.ambientMult) + sR.Emissive;
-                [loop]
-                for (uint li = 0u; li < numDir && li < 2u; ++li)
+
                 {
-                    Light l;
-                    if (li == 0u) l = Raytracing.DirectionalLight; else l = Raytracing.DirectionalLight2;
-                    const float3 lDir = l.Direction;
-                    const float3 lIrr = EvalDirectionalIrradianceIdx(li);
-                    const float lNoL = dot(sR.Normal, lDir);
-                    if (lNoL <= 0.0f || !any(lIrr > 0.0f))
-                        continue;
-                    const float3 P = OffsetRay(sR.Position, sR.FaceNormal, lDir);
-                    reflRadiance += sR.DiffuseAlbedo * (lIrr * lNoL * TraceShadow(P, lDir, 1e5f) / PI);
+                    Surface sR = DecodeSurface(bounce.info, NextFloat(rng), true);
+                    if (HasFlag(sR, SurfaceFlag::TwoSided) && dot(sR.Normal, R) > 0.0f)
+                        FlipNormal(sR);
+                    if (dot(sR.FaceNormal, R) > 0.0f)
+                        sR.FaceNormal = -sR.FaceNormal;
+                    const float3 reflDiffuse = sR.DiffuseAlbedo * (1.0f - sR.Metallic);
+                    float3 reflBounce = reflDiffuse * (EvalSky(sR.Normal) * Features.LinearLighting.ambientMult);
+                    [loop]
+                    for (uint li = 0u; li < numDir && li < 2u; ++li)
+                    {
+                        Light l;
+                        if (li == 0u) l = Raytracing.DirectionalLight; else l = Raytracing.DirectionalLight2;
+                        const float3 lDir = LightDirection(li,l.Direction);
+                        const float3 lIrr = EvalDirectionalIrradianceIdx(li,sR.Position);
+                        const float lNoL = dot(sR.Normal, lDir);
+                        if (lNoL <= 0.0f || !any(lIrr > 0.0f))
+                            continue;
+                        const float3 P = OffsetRayOut(sR.Position, sR.FaceNormal);
+                        reflBounce += sR.DiffuseAlbedo * (lIrr * lNoL * TraceShadow(P, lDir, 1e5f) / PI);
+                    }
+                    // [remake] E2: local lights on the reflected surface.
+                    reflBounce += reflDiffuse * EvalBounceLocalLightsRIS(sR, bounce.info.instance, rng);
+                    reflRadiance = reflBounce + sR.Emissive;
                 }
-                // [remake] E2: local lights on the reflected surface.
-                reflRadiance += sR.DiffuseAlbedo * (1.0f - sR.Metallic) *
-                    EvalBounceLocalLightsRIS(sR, bounce.info.instance, rng);
             }
             else
             {
-                reflRadiance = EvalSky(R);
+                reflRadiance = EvalSky(R) + VisibleBodies(R);
             }
         }
 
+        gRemoteSide = waterSide;
         // Refracted ray: degenerate (TIR) fallback slides along the surface; the
         // direction is forced below FaceNormal so it cannot re-hit the sheet.
         float3 T_dir = refract(dir, s.Normal, 1.0f / max(s.IOR, 1.0001f));
@@ -432,28 +691,36 @@ void Main(uint3 dtid : SV_DispatchThreadID)
             if (underHit.hit)
             {
                 waterDist = underHit.info.hitT;
-                Surface sU = DecodeSurface(underHit.info);
-                if (HasFlag(sU, SurfaceFlag::TwoSided) && dot(sU.Normal, T_dir) > 0.0f)
-                    FlipNormal(sU);
-                if (dot(sU.FaceNormal, T_dir) > 0.0f)
-                    sU.FaceNormal = -sU.FaceNormal;
-                underRadiance = sU.DiffuseAlbedo * (1.0f - sU.Metallic) * (EvalSky(sU.Normal) * Features.LinearLighting.ambientMult) + sU.Emissive;
-                [loop]
-                for (uint liU = 0u; liU < numDir && liU < 2u; ++liU)
+
                 {
-                    Light l;
-                    if (liU == 0u) l = Raytracing.DirectionalLight; else l = Raytracing.DirectionalLight2;
-                    const float3 lDir = l.Direction;
-                    const float3 lIrr = EvalDirectionalIrradianceIdx(liU);
-                    const float lNoL = dot(sU.Normal, lDir);
-                    if (lNoL <= 0.0f || !any(lIrr > 0.0f))
-                        continue;
-                    const float3 P = OffsetRay(sU.Position, sU.FaceNormal, lDir);
-                    underRadiance += sU.DiffuseAlbedo * (lIrr * lNoL * TraceShadow(P, lDir, 1e5f) / PI);
+                    // [remake] Deterministic decode (isBounce = false): with the stochastic
+                    // single-layer landscape pick the un-denoised Output selected a random
+                    // of the 6 riverbed layers per pixel per frame, which shimmered as
+                    // underwater jitter. Blending all active layers is stable here.
+                    Surface sU = DecodeSurface(underHit.info, 0.5f, false);
+                    if (HasFlag(sU, SurfaceFlag::TwoSided) && dot(sU.Normal, T_dir) > 0.0f)
+                        FlipNormal(sU);
+                    if (dot(sU.FaceNormal, T_dir) > 0.0f)
+                        sU.FaceNormal = -sU.FaceNormal;
+                    const float3 underDiffuse = sU.DiffuseAlbedo * (1.0f - sU.Metallic);
+                    float3 underBounce = underDiffuse * (EvalSky(sU.Normal) * Features.LinearLighting.ambientMult);
+                    [loop]
+                    for (uint liU = 0u; liU < numDir && liU < 2u; ++liU)
+                    {
+                        Light l;
+                        if (liU == 0u) l = Raytracing.DirectionalLight; else l = Raytracing.DirectionalLight2;
+                        const float3 lDir = LightDirection(liU,l.Direction);
+                        const float3 lIrr = EvalDirectionalIrradianceIdx(liU,sU.Position);
+                        const float lNoL = dot(sU.Normal, lDir);
+                        if (lNoL <= 0.0f || !any(lIrr > 0.0f))
+                            continue;
+                        const float3 P = OffsetRayOut(sU.Position, sU.FaceNormal);
+                        underBounce += sU.DiffuseAlbedo * (lIrr * lNoL * TraceShadow(P, lDir, 1e5f) / PI);
+                    }
+                    // [remake] E2: local lights on the underwater bed.
+                    underBounce += underDiffuse * EvalBounceLocalLightsRIS(sU, underHit.info.instance, rng);
+                    underRadiance = underBounce + sU.Emissive;
                 }
-                // [remake] E2: local lights on the underwater bed.
-                underRadiance += sU.DiffuseAlbedo * (1.0f - sU.Metallic) *
-                    EvalBounceLocalLightsRIS(sU, underHit.info.instance, rng);
             }
         }
 
@@ -462,20 +729,21 @@ void Main(uint3 dtid : SV_DispatchThreadID)
         const float3 shallowTint = clamp(s.TransmissionColor, 0.02f, 0.95f);
         const float3 sigmaA = (-log(shallowTint) / 600.0f) * max(Raytracing.WaterAbsorptionScale, 0.0f);
         const float3 transmittance = exp(-sigmaA * waterDist);
+        gRemoteSide = waterSide;
         const float3 waterAmbient = shallowTint * (EvalSky(float3(0.0f, 0.0f, 1.0f)) * Features.LinearLighting.ambientMult * 0.25f);
         const float3 refractedRadiance = (1.0f - F) * (underRadiance * transmittance + waterAmbient * (1.0f - transmittance));
 
         // Depth / viewZ / motion vectors come from the water surface position.
-        const float4 currClip = mul(Camera.ViewProj, float4(s.Position - Camera.Position, 1.0f));
+        const float4 currClip = mul(Camera.ViewProj, float4(s.Position - Camera.Position.xyz, 1.0f));
         const float clipDepth = currClip.z / max(currClip.w, 1e-4f);
         const float viewZ = Camera.CameraData.w / (-clipDepth * Camera.CameraData.z + Camera.CameraData.x);
 
-        Output[idx]          = float4(SafeRadiance(directSpec) + SafeRadiance(refractedRadiance) + SafeRadiance(s.Emissive), 1.0f);
-        NormalRoughness[idx] = NRD_FrontEnd_PackNormalAndRoughness(s.Normal, s.Roughness, 0.0f);
+        Output[idx]          = float4(volume.rgb + volume.a*(SafeRadiance(directSpec) + SafeRadiance(refractedRadiance) + SafeRadiance(s.Emissive)), 1.0f); // [remake]
+        NormalRoughness[idx] = NRD_FrontEnd_PackNormalAndRoughness(normalize(lerp(s.FaceNormal, s.Normal, 0.30f)), 0.06f, 0.0f);
         DiffuseAlbedo[idx]   = 0;
         DiffuseFactor[idx]   = 0;
         DiffuseRadiance[idx] = PackNRD(0, 1e-6f, true);
-        SpecularFactor[idx]  = float3(F, F, F);
+        SpecularFactor[idx]  = float3(F, F, F) * volume.a; // [remake]
         const float normHitDist = (Raytracing.UseReblur != 0)
             ? REBLUR_FrontEnd_GetNormHitDist(bounceHitDist, viewZ, Raytracing.HitDistSettings.xyz, s.Roughness)
             : NRD_FrontEnd_TrimHitDistance(bounceHitDist, 0.05f);
@@ -486,7 +754,7 @@ void Main(uint3 dtid : SV_DispatchThreadID)
         const float3 wLocalPos = Interp3(h.v0.Position, h.v1.Position, h.v2.Position, h.bary);
         const float3 wPrevRoot = mul(h.xform.PrevTransform, float4(wLocalPos, 1.0f));
         const float3 wPrevWorld = mul(h.instance.PrevTransform, float4(wPrevRoot, 1.0f));
-        const float4 wPrevClip = mul(Camera.PrevViewProj, float4(wPrevWorld - Camera.PositionPrev, 1.0f));
+        const float4 wPrevClip = mul(Camera.PrevViewProj, float4(wPrevWorld - Camera.PositionPrev.xyz, 1.0f));
         const float3 wCurrNDC = currClip.xyz / max(currClip.w, 1e-4f);
         const float3 wPrevNDC = wPrevClip.xyz / max(wPrevClip.w, 1e-4f);
         const float2 wMotionUV = (wPrevNDC.xy - wCurrNDC.xy) * float2(0.5f, -0.5f);
@@ -549,6 +817,10 @@ void Main(uint3 dtid : SV_DispatchThreadID)
     float bounceHitDist = NRD_FP16_MAX;
     {
         BsdfSample bs = SampleSurface(s, V, rng);
+        const float3 rayFaceNormal = bs.isTransmission ? -s.FaceNormal : s.FaceNormal;
+        const float fDot = dot(bs.L, rayFaceNormal);
+        if (fDot < 0.02f)
+            bs.L = normalize(bs.L + rayFaceNormal * (0.02f - fDot));
         bounceIsSpecular = bs.isSpecular;
         if (any(bs.weight > 0.0f))
         {
@@ -557,39 +829,79 @@ void Main(uint3 dtid : SV_DispatchThreadID)
             // экономит лучи (больше одного не будет), но для воды с pSurvive=0.05 резала
             // 95% specular-отражений неба -> чёрная дрожащая вода.
             {
-                const float3 P = OffsetRay(s.Position, s.FaceNormal, bs.L);
+                const float3 P = OffsetRayOut(s.Position, rayFaceNormal);
                 TraceResult bounce = TraceAlphaTested(P, bs.L, 1e-3f, 1e10f, rng, 0.0f);
                 if (bounce.hit)
                 {
                     bounceHitDist = bounce.info.hitT;
-                    Surface s2 = DecodeSurface(bounce.info);
-                    if (HasFlag(s2, SurfaceFlag::TwoSided) && dot(s2.Normal, bs.L) > 0.0f)
-                        FlipNormal(s2);
-                    // Face-нормаль разворачиваем к лучу, иначе OffsetRay уходит внутрь
-                    // второй поверхности -> самоэкранирование и чёрные пятна.
-                    if (dot(s2.FaceNormal, bs.L) > 0.0f)
-                        s2.FaceNormal = -s2.FaceNormal;
-                    // Освещение второй поверхности: NEE солнца + небо + эмиссия.
-                    // Без солнца непрямой свет был ~26x тусклее直射 → контраст «белое/синее».
-                    const float3 skyIrr = EvalSky(s2.Normal) * Features.LinearLighting.ambientMult;
-                    // [remake][2light] NEE обеих направленных ламп на второй поверхности.
-                    float3 bounceSun = 0;
-                    [loop]
-                    for (uint li2 = 0u; li2 < numDir && li2 < 2u; ++li2)
+
+                    // [remake] E2 early SHaRC query: resolve the secondary hit straight from
+                    // the cache and skip DecodeSurface, the shadow rays and the local-light
+                    // RIS whenever the voxel is already warm. On a miss the 1-bounce estimate
+                    // below runs unchanged, so a cold cache is never worse than before.
+                    bool bounceCached = false;
+#if SHARC_QUERY
+                    float3 bounceFaceN = FaceNormal(bounce.info);
+                    if (dot(bounceFaceN, bs.L) > 0.0f)
+                        bounceFaceN = -bounceFaceN;
                     {
-                        Light l2;
-                        if (li2 == 0u) l2 = Raytracing.DirectionalLight; else l2 = Raytracing.DirectionalLight2;
-                        const float3 l2Dir = l2.Direction;
-                        const float3 l2Irr = EvalDirectionalIrradianceIdx(li2);
-                        const float l2NoL = dot(s2.Normal, l2Dir);
-                        if (l2NoL <= 0.0f || !any(l2Irr > 0.0f))
-                            continue;
-                        const float3 P2 = OffsetRay(s2.Position, s2.FaceNormal, l2Dir);
-                        bounceSun += l2Irr * l2NoL * TraceShadow(P2, l2Dir, 1e5f) / PI;
+                        const MaterialBaseData bBase = Materials[0].Load<MaterialBaseData>(bounce.info.mesh.GetMaterialOffset());
+                        // Water is handled by the explicit mirror path above.
+                        if (bBase.Type != Type::Water)
+                        {
+                            SharcHitData qHit = (SharcHitData)0;
+                            qHit.positionWorld = bounce.info.positionWS;
+                            qHit.normalWorld = bounceFaceN;
+                            qHit.emissive = SafeRadiance(DecodeEmissiveFast(bounce.info));
+                            float3 cachedRad = 0;
+                            if (SharcGetCachedRadiance(GetRemakeSharcParameters(), qHit, cachedRad, false))
+                            {
+                                indirect = throughput * min(SafeRadiance(cachedRad), 50.0f);
+                                bounceCached = true;
+                            }
+                        }
                     }
-                    // [remake] E2: local lights on the secondary hit.
-                    const float3 bounceLocal = EvalBounceLocalLightsRIS(s2, bounce.info.instance, rng);
-                    indirect = throughput * (s2.DiffuseAlbedo * (skyIrr + bounceSun + bounceLocal) + s2.Emissive);
+#endif
+                    if (!bounceCached)
+                    {
+                        Surface s2 = DecodeSurface(bounce.info, NextFloat(rng), true);
+                        if (HasFlag(s2, SurfaceFlag::TwoSided) && dot(s2.Normal, bs.L) > 0.0f)
+                            FlipNormal(s2);
+                        // Face-normal back to the ray side, otherwise the offset walks into
+                        // the second surface -> self-shadowing and black patches.
+                        if (dot(s2.FaceNormal, bs.L) > 0.0f)
+                            s2.FaceNormal = -s2.FaceNormal;
+                        // Secondary surface: sun NEE + sky + emissive.
+                        // [remake] Two-tap sky hemisphere estimate: prevents horizontal ground/bark bounces
+                        // from seeing only the dark zenith pixel.
+                        const float3 skySampleDir2 = normalize(float3(s2.Normal.xy * 0.40f + sunDir.xy * 0.60f, 0.35f));
+                        const float3 skyIrr = (0.50f * SafeRadiance(EvalSky(s2.Normal)) + 0.50f * SafeRadiance(EvalSky(skySampleDir2))) * Features.LinearLighting.ambientMult;
+                        float3 bounceSun = 0;
+                        [loop]
+                        for (uint li2 = 0u; li2 < numDir && li2 < 2u; ++li2)
+                        {
+                            Light l2;
+                            if (li2 == 0u) l2 = Raytracing.DirectionalLight; else l2 = Raytracing.DirectionalLight2;
+                            const float3 l2Dir = LightDirection(li2,l2.Direction);
+                            const float3 l2Irr = EvalDirectionalIrradianceIdx(li2,s2.Position);
+                            const float l2NoL = dot(s2.Normal, l2Dir);
+                            if (l2NoL <= 0.0f || !any(l2Irr > 0.0f))
+                                continue;
+                            const float3 P2 = OffsetRayOut(s2.Position, s2.FaceNormal);
+                            bounceSun += l2Irr * l2NoL * TraceShadow(P2, l2Dir, 1e5f) / PI;
+                        }
+                        // [remake] E2: local lights on the secondary hit.
+                        const float3 bounceLocal = EvalBounceLocalLightsRIS(s2, bounce.info.instance, rng);
+                        indirect = throughput * (s2.DiffuseAlbedo * (skyIrr + bounceSun + bounceLocal) + s2.Emissive);
+                        if (OutsideWindow() && HasFlag(s2, SurfaceFlag::Foliage) && s2.FoliageTranslucency > 0.0f)
+                        {
+                            // [remake] Foliage bounce fill from the weighted canopy sky, not the zenith only.
+                            const float3 skyDirSunSide2 = normalize(float3(sunDir.x, sunDir.y, 0.35f));
+                            const float3 canopySky2 = 0.45f * SafeRadiance(EvalSky(float3(0.0f, 0.0f, 1.0f)))
+                                                    + 0.55f * SafeRadiance(EvalSky(skyDirSunSide2));
+                            indirect += throughput * s2.DiffuseAlbedo * (1.0f - s2.Metallic) * canopySky2 * s2.FoliageTranslucency * 0.6f * Features.LinearLighting.ambientMult;
+                        }
+                    }
                 }
                 else
                 {
@@ -641,13 +953,13 @@ void Main(uint3 dtid : SV_DispatchThreadID)
         demodSpec += ls;
     }
 
-    const float4 currClip = mul(Camera.ViewProj, float4(s.Position - Camera.Position, 1.0f));
+    const float4 currClip = mul(Camera.ViewProj, float4(s.Position - Camera.Position.xyz, 1.0f));
     const float clipDepth = currClip.z / max(currClip.w, 1e-4f);
     const float viewZ = Camera.CameraData.w / (-clipDepth * Camera.CameraData.z + Camera.CameraData.x);
 
     // [remake] Output = прямой свет + эмиссия (PTComposite добавляет к нему
     // денойзенные Diffuse/Specular). Непрямое НЕ пишем в Output — иначе удвоение.
-    Output[idx]           = float4(SafeRadiance(directDiff + directSpec + s.Emissive), 1.0f);
+    Output[idx]           = float4(volume.rgb + volume.a*SafeRadiance(directDiff + directSpec + s.Emissive), 1.0f); // [remake]
     NormalRoughness[idx]  = NRD_FrontEnd_PackNormalAndRoughness(s.Normal, s.Roughness, 0.0f);
     DiffuseAlbedo[idx]    = s.DiffuseAlbedo * (1.0f - s.Metallic);
     // В NRD-сигналы — только НЕПРЯМОЕ (прямое идёт через Output), разнесённое по
@@ -684,8 +996,8 @@ void Main(uint3 dtid : SV_DispatchThreadID)
     }
     DiffuseRadiance[idx]  = PackNRD(demodDiff, max(diffNormHitDist, 1e-6f), true);
     SpecularRadiance[idx] = PackNRD(demodSpec, max(specNormHitDist, 1e-6f), true);
-    DiffuseFactor[idx]    = diffFactor;
-    SpecularFactor[idx]   = specFactor;
+    DiffuseFactor[idx]    = diffFactor * volume.a; // [remake]
+    SpecularFactor[idx]   = specFactor * volume.a; // [remake]
     Depth[idx]            = clipDepth;
     // [remake] ViewDepth — линейная view-Z через ScreenToViewDepth (формат NRD),
     // а не clip.w: неверная глубина ломает репроекцию/accumulate → шум и мигание.
@@ -695,10 +1007,11 @@ void Main(uint3 dtid : SV_DispatchThreadID)
     // плюс дельты глубины в .zw (репроекция NRD).
     // [remake] предыдущая позиция — по обеим матрицам цепочки (mesh + instance),
     // иначе motion vector у инстансов с неединичным трансформом неверен.
-    const float3 localPos = Interp3(h.v0.Position, h.v1.Position, h.v2.Position, h.bary);
-    const float3 prevRoot = mul(h.xform.PrevTransform, float4(localPos, 1.0f));
+    // [remake] use prevLocalPos resolved by ResolveHit (dynamic meshes read the
+    // previous-frame block of their position buffer, not the live vertices).
+    const float3 prevRoot = mul(h.xform.PrevTransform, float4(h.prevLocalPos, 1.0f));
     const float3 prevWorld = mul(h.instance.PrevTransform, float4(prevRoot, 1.0f));
-    const float4 prevClip = mul(Camera.PrevViewProj, float4(prevWorld - Camera.PositionPrev, 1.0f));
+    const float4 prevClip = mul(Camera.PrevViewProj, float4(prevWorld - Camera.PositionPrev.xyz, 1.0f));
     const float3 currNDC = currClip.xyz / max(currClip.w, 1e-4f);
     const float3 prevNDC = prevClip.xyz / max(prevClip.w, 1e-4f);
     const float2 motionUV = (prevNDC.xy - currNDC.xy) * float2(0.5f, -0.5f);
@@ -757,4 +1070,159 @@ void Main(uint3 dtid : SV_DispatchThreadID)
         FillProbeRawBits(pr);
         PixelProbe[0] = pr;
     }
+}
+
+#endif // !SHARC_UPDATE
+
+#if SHARC_UPDATE
+// [remake] E2 - SHaRC update pass. One probe path per 5x5 screen block; the pixel inside the
+// block rotates with the frame index so consecutive frames cover the whole cache volume.
+// Only the cache write happens here: NRD signals and the probe belong to the query permutation.
+void RunSharcUpdate(uint2 sharcIdx)
+{
+    const uint2 sharcSize = (Camera.RenderSize + 4u) / 5u;
+    if (any(sharcIdx >= sharcSize))
+        return;
+
+    const uint phase = (Camera.FrameIndex + sharcIdx.x * 7u + sharcIdx.y * 13u) % 25u;
+    const uint2 fullIdx = min(sharcIdx * 5u + uint2(phase % 5u, phase / 5u), Camera.RenderSize - 1u);
+
+    Rng rng = MakeRng(fullIdx, Camera.FrameIndex);
+
+    const float2 uv = (float2(fullIdx) + 0.5f) / float2(Camera.RenderSize);
+    float2 ndc = uv * 2.0f - 1.0f;
+    ndc.y = -ndc.y;
+    const float4 view = mul(Camera.ProjInverse, float4(ndc, 1.0f, 1.0f));
+    float3 dir = normalize(mul((float3x3)Camera.ViewInverse, view.xyz / view.w));
+    float3 origin = Camera.Position.xyz;
+
+    gRemoteSide = false;
+    SharcParameters sp = GetRemakeSharcParameters();
+    SharcState state = (SharcState)0;
+    SharcInit(state);
+
+    // [remake] 3 bounces on open sky: real inter-canopy and shadow-side trunk light transport.
+    const uint maxDepth = (Atmosphere.OpenSky != 0u) ? 3u : clamp(max(Raytracing.MaxBounces, 4u), 4u, 6u);
+    const uint numDir = (Atmosphere.WindowSide == 1u || Atmosphere.WindowSide >= 3u) && Atmosphere.SunDirection.z <= 0 ? 2u : max(Raytracing.NumDirectionalLights, 1u);
+
+    [loop]
+    for (uint depth = 0u; depth < maxDepth; ++depth)
+    {
+        const float tMin = (depth == 0u) ? 0.1f : 1e-3f;
+        TraceResult tr = TraceAlphaTested(origin, dir, tMin, 1e10f, rng, 0.0f, false);
+        if (!tr.hit)
+        {
+            SharcUpdateMiss(sp, state, SafeRadiance(EvalSky(dir)));
+            break;
+        }
+
+        const HitInfo h = tr.info;
+        Surface s = DecodeSurface(h, NextFloat(rng), depth > 0u);
+        if (HasFlag(s, SurfaceFlag::TwoSided) && dot(s.Normal, dir) > 0.0f)
+            FlipNormal(s);
+        if (dot(s.FaceNormal, dir) > 0.0f)
+            s.FaceNormal = -s.FaceNormal;
+
+        // Mirror water would smear its specular lobe over the diffuse voxel grid.
+        if (HasFlag(s, SurfaceFlag::Water))
+            break;
+
+        const float3 V = -dir;
+        float3 directDiff = 0, directSpec = 0;
+
+        [loop]
+        for (uint li = 0u; li < numDir && li < 2u; ++li)
+        {
+            Light l;
+            if (li == 0u) l = Raytracing.DirectionalLight; else l = Raytracing.DirectionalLight2;
+            const float3 lDir = LightDirection(li,l.Direction);
+            const float3 lIrr = EvalDirectionalIrradianceIdx(li,s.Position);
+            const float lNoL = dot(s.Normal, lDir);
+            if (!any(lIrr > 0.0f))
+                continue;
+
+            if (lNoL < 0.0f)
+            {
+                if (!HasFlag(s, SurfaceFlag::Foliage) || s.FoliageTranslucency <= 0.0f)
+                    continue;
+
+                const float3 Pt = OffsetRay(s.Position, s.FaceNormal, lDir);
+                const float visT = TraceShadow(Pt, lDir, 1e5f);
+                if (visT <= 0.0f)
+                    continue;
+                // [remake] Same pigment-filtered, attenuated direct-sun transmission as MainRender.
+                const float3 sharcKd = s.DiffuseAlbedo * (1.0f - s.Metallic);
+                const float3 sharcTransTint = sharcKd * saturate(sharcKd * 3.5f + 0.25f);
+                directDiff += (sharcTransTint / PI) * lIrr * (-lNoL) * visT * (s.FoliageTranslucency * 0.35f);
+                continue;
+            }
+            if (lNoL <= 0.0f)
+                continue;
+
+            float3 lobeDiff = 0, lobeSpec = 0;
+            EvalSurfaceDirect(s, V, lDir, lobeDiff, lobeSpec);
+            const float3 P = OffsetRayOut(s.Position, s.FaceNormal);
+            const float vis = TraceShadow(P, lDir, 1e5f);
+            directDiff += lobeDiff * lIrr * lNoL * vis;
+            directSpec += lobeSpec * lIrr * lNoL * vis;
+        }
+
+        // Local lights use the same RIS estimator as the reference pass.
+        float3 localDiff = 0, localSpec = 0;
+        float localHitDist = 1e-6f;
+        SampleLocalLightsRIS(s, h.instance, V, rng, localDiff, localSpec, localHitDist);
+
+        float3 directNonEmissive = SafeRadiance(directDiff + directSpec + localDiff + localSpec);
+        if (OutsideWindow() && depth == 1u)
+        {
+            float3 skyT, skyB;
+            MakeONB(s.Normal, skyT, skyB);
+            const float3 skyDir = LocalToWorld(SampleCosineHemisphere(NextFloat2(rng)), skyT, skyB, s.Normal);
+            if (TraceShadow(OffsetRayOut(s.Position, s.FaceNormal), skyDir, 1e5f) > 0.5f)
+                directNonEmissive += s.DiffuseAlbedo * (1.0f - s.Metallic) * SafeRadiance(EvalSky(skyDir)) * Features.LinearLighting.ambientMult;
+            if (HasFlag(s, SurfaceFlag::Foliage) && s.FoliageTranslucency > 0.0f)
+            {
+                // [remake] Same weighted canopy sky as MainRender.
+                const float3 sharcSunDir = LightDirection(0,Raytracing.DirectionalLight.Direction);
+                const float3 sharcSkyDirSunSide = normalize(float3(sharcSunDir.x, sharcSunDir.y, 0.35f));
+                const float3 sharcCanopySky = 0.45f * SafeRadiance(EvalSky(float3(0.0f, 0.0f, 1.0f)))
+                                           + 0.55f * SafeRadiance(EvalSky(sharcSkyDirSunSide));
+                directNonEmissive += s.DiffuseAlbedo * (1.0f - s.Metallic) * sharcCanopySky * s.FoliageTranslucency * 0.6f * Features.LinearLighting.ambientMult;
+            }
+        }
+
+        SharcHitData hd = (SharcHitData)0;
+        hd.positionWorld = s.Position;
+        hd.normalWorld = s.FaceNormal;
+        hd.emissive = SafeRadiance(s.Emissive);
+
+        if (!SharcUpdateHit(sp, state, hd, directNonEmissive, NextFloat(rng)))
+            break;
+
+        if (depth + 1u == maxDepth)
+            break;
+
+        BsdfSample bs = SampleSurface(s, V, rng);
+        const float3 rayFaceNormal = bs.isTransmission ? -s.FaceNormal : s.FaceNormal;
+        const float fDot = dot(bs.L, rayFaceNormal);
+        if (fDot < 0.02f)
+            bs.L = normalize(bs.L + rayFaceNormal * (0.02f - fDot));
+        if (all(bs.weight <= 0.0f) || any(!isfinite(bs.weight)))
+            break;
+        SharcSetThroughput(state, bs.weight);
+        origin = OffsetRayOut(s.Position, rayFaceNormal);
+        dir = bs.L;
+    }
+}
+#endif // SHARC_UPDATE
+
+// [remake] E2 - single entry point shared by the query and update permutations.
+[numthreads(8, 8, 1)]
+void Main(uint3 dtid : SV_DispatchThreadID)
+{
+#if SHARC_UPDATE
+    RunSharcUpdate(dtid.xy);
+#else
+    MainRender(dtid);
+#endif
 }

@@ -136,11 +136,41 @@ namespace Pass::Raytracing
 
 		// Compile Libraries
 		auto rayGenLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/GlobalIllumination/RayGeneration.hlsl", defines);
+		if (!rayGenLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GlobalIllumination::CreatePipeline - failed to compile 'rayGenLib'");
+			return;
+		}
 		auto missLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/Miss.hlsl", commonDefines);
+		if (!missLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GlobalIllumination::CreatePipeline - failed to compile 'missLib'");
+			return;
+		}
 		auto hitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ClosestHit.hlsl", commonDefines);
+		if (!hitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GlobalIllumination::CreatePipeline - failed to compile 'hitLib'");
+			return;
+		}
 		auto anyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/AnyHit.hlsl", defines);
+		if (!anyHitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GlobalIllumination::CreatePipeline - failed to compile 'anyHitLib'");
+			return;
+		}
 		auto shadowMissLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowMiss.hlsl", commonDefines);
+		if (!shadowMissLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GlobalIllumination::CreatePipeline - failed to compile 'shadowMissLib'");
+			return;
+		}
 		auto shadowAnyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowAnyHit.hlsl", defines);
+		if (!shadowAnyHitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GlobalIllumination::CreatePipeline - failed to compile 'shadowAnyHitLib'");
+			return;
+		}
 
 		nvrhi::rt::PipelineDesc pipelineDesc;
 
@@ -188,6 +218,10 @@ namespace Pass::Raytracing
 #endif
 
 		m_RayPipeline = device->createRayTracingPipeline(pipelineDesc);
+
+		if (!m_RayPipeline)
+
+			logger::error("GlobalIllumination::CreatePipeline - failed to create the ray tracing pipeline");  // [remake]
 		if (!m_RayPipeline)
 			return;
 
@@ -233,6 +267,8 @@ namespace Pass::Raytracing
 			.addBindingLayout(sceneGraph->GetDynamicVertexDescriptors()->m_Layout);
 
 		m_ComputePipeline = device->createComputePipeline(pipelineDesc);
+		if (!m_ComputePipeline)
+			logger::error("GlobalIllumination::CreatePipeline - failed to create the compute pipeline");  // [remake]
 	}
 
 	void GlobalIllumination::CheckBindings()
@@ -320,6 +356,10 @@ namespace Pass::Raytracing
 
 	void GlobalIllumination::Execute(nvrhi::ICommandList* commandList)
 	{	
+
+		// [remake] CreatePipeline() logs and bails out when the pipeline is missing.
+		if (!m_ComputePipeline)
+			return;
 		CheckBindings();
 
 		uint32_t currentSlot = GetRenderer()->GetCurrentSlot();

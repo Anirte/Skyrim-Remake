@@ -114,10 +114,17 @@ void InstancedMesh::Update([[maybe_unused]] nvrhi::ICommandList* commandList)
 
 	m_WorldBound = m_BSTriShape->worldBound;
 
-	if (m_InstancedData && m_InstancedData->changed)
+	// [remake] The engine's group callbacks mutate the shared InstancedData from another thread;
+	// hold SceneGraph's mutex while reading it (RebuildInstances copies the instances out).
+	if (m_InstancedData)
 	{
-		RebuildInstances();
-		m_InstancedData->changed = false;
+		auto* sceneGraph = Scene::GetSingleton()->GetSceneGraph();
+		std::scoped_lock lock(sceneGraph->GetInstancedDataMutex());
+		if (m_InstancedData->changed)
+		{
+			RebuildInstances();
+			m_InstancedData->changed = false;
+		}
 	}
 
 	// Template mesh local transform: match first instance's transform so GPU TransformComposition

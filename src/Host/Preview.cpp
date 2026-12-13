@@ -604,10 +604,12 @@ namespace Host::Preview
 			a_commandList->copyTexture(g_backbuffers[index], nvrhi::TextureSlice(), g_tonemapTarget, nvrhi::TextureSlice());
 		}
 
-		// The D3D11 side reads this texture through a D3D11On12 wrapped resource (see
-		// Host::D3D11On12::CompositePathTracedToEngine), so leave it in a state both sides agree on:
-		// nvrhi declares it as an unordered-access target again when the next frame's dispatch runs.
-		a_commandList->beginTrackingTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::PixelShaderResource);
+		// [remake] The D3D11 side reads this texture through a D3D11On12 wrapped resource (see
+		// Host::D3D11On12::CompositePathTracedToEngine) on another queue, so leave a real barrier:
+		// beginTrackingTextureState only records a state for nvrhi's own tracking and emits no
+		// transition here, which let the copy and the D3D11 read race.
+		a_commandList->setTextureState(g_tonemapTarget, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+		a_commandList->commitBarriers();
 
 		// Optional PT frame dump: capture the image the preview is about to show.
 		const int dumpInterval = DeveloperSettings::Get().dumpFrames;

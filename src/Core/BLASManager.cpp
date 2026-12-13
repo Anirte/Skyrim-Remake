@@ -23,6 +23,24 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		return p ? p : buffer;
 	}
 
+	void BLASResource::SetGeometries(const std::vector<nvrhi::rt::GeometryDesc>& descs)
+	{
+		m_GeometryDescs = descs;
+		for (auto& geometry : m_GeometryDescs) {
+			if (geometry.geometryType != nvrhi::rt::GeometryType::Triangles)
+				continue;
+			auto& tris = geometry.geometryData.triangles;
+			if (!tris.opacityMicromap)
+				continue;
+			m_OmmRefs.emplace_back(tris.opacityMicromap);
+			if (tris.numOmmUsageCounts && tris.pOmmUsageCounts) {
+				auto& usage = m_OmmUsages.emplace_back(tris.pOmmUsageCounts,
+					tris.pOmmUsageCounts + tris.numOmmUsageCounts);
+				tris.pOmmUsageCounts = usage.data();
+			}
+		}
+	}
+
 	BLASManager::BLASManager(nvrhi::IDevice* device)
 		: m_Device(device)
 	{
@@ -73,7 +91,7 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 
 		auto resource = eastl::make_shared<BLASResource>();
 		resource->m_Key = key;
-		resource->m_GeometryDescs = descs;
+		resource->SetGeometries(descs);
 		resource->m_BuildFlags = buildFlags;
 		resource->m_BufferRefs = bufferRefs;
 		resource->m_DebugName = debugName;
@@ -127,7 +145,7 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		const auto frameIndex = Renderer::GetSingleton()->GetFrameIndex();
 
 		auto resource = eastl::make_shared<BLASResource>();
-		resource->m_GeometryDescs = descs;
+		resource->SetGeometries(descs);
 		resource->m_BuildFlags = buildFlags;
 		resource->m_BufferRefs = bufferRefs;
 		resource->m_DebugName = debugName;
@@ -311,6 +329,17 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		m_PendingGeometries.clear();
 	}
 
+	void BLASManager::QueueDeferredRelease(const eastl::shared_ptr<BLASResource>& resource)
+	{
+		// [remake] Defer the release until the GPU finishes everything submitted so far: in-flight
+		// TLAS builds or traces may still reference the structure.
+		if (!resource || !resource->m_BLAS)
+			return;
+
+		std::scoped_lock lock(m_ReleaseMutex);
+		m_PendingReleases.push_back({ resource, Renderer::GetSingleton()->GetLastSubmittedFence() });
+	}
+
 	void BLASManager::ProcessPendingReleases(uint64_t completedFence, uint64_t currentFrame)
 	{
 		// 1. Evict unreferenced shared BLASes older than 1200 frames (~20s at 60fps)
@@ -326,7 +355,7 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 					
 					if (it->second->m_BLAS) {
 						std::scoped_lock rLock(m_ReleaseMutex);
-						m_PendingReleases.push_back({ eastl::move(it->second->m_BLAS), Renderer::GetSingleton()->GetLastSubmittedFence() });
+						m_PendingReleases.push_back({ it->second, Renderer::GetSingleton()->GetLastSubmittedFence() });
 					}
 
 					// Only the cache references this resource (use_count == 1), so no cluster - and
@@ -389,8 +418,8 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		outPendingCount = static_cast<uint32_t>(m_PendingReleases.size());
 		outPendingBytes = 0;
 		for (const auto& p : m_PendingReleases) {
-			if (p.blas) {
-				outPendingBytes += p.blas->getBufferSize();
+			if (p.resource->m_BLAS) {
+				outPendingBytes += p.resource->m_BLAS->getBufferSize();
 			}
 		}
 	}

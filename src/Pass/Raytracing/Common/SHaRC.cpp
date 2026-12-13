@@ -2,13 +2,14 @@
 #include "Renderer.h"
 #include "Scene.h"
 #include "ShaderCache.h"
+#include "Pass/Utility/Atmosphere.h" // [remake] E2
 
 #include "Interop/SharcTypes.h"
 
 namespace Pass
 {
-	SHaRC::SHaRC(Renderer* renderer, SceneTLAS* sceneTLAS)
-		: RenderPass(renderer), m_SceneTLAS(sceneTLAS)
+	SHaRC::SHaRC(Renderer* renderer, SceneTLAS* sceneTLAS, Utility::Atmosphere* atmosphere)
+		: RenderPass(renderer), m_SceneTLAS(sceneTLAS), m_Atmosphere(atmosphere)
 	{
 		auto device = renderer->GetDevice();
 
@@ -65,8 +66,12 @@ namespace Pass
 
 		auto defines = Util::Shader::GetPathTracingDefines(settings, true, true);
 		const bool definesChanged = defines != m_Defines;
+		// [remake] E2: the update pass compiles a different entry point per pipeline flavour,
+		// so switching it rebuilds the layout and both pipelines.
+		const bool remakeChanged = (settings.GeneralSettings.RemakePipeline != m_RemakePipeline);
 
 		m_Defines = defines;
+		m_RemakePipeline = settings.GeneralSettings.RemakePipeline;
 		m_UseRayQuery = GetRenderer()->UseRayQuery(settings);
 
 		if (!m_Enabled) {
@@ -92,13 +97,13 @@ namespace Pass
 			logger::info("[VRAM] SHaRC cache: {:.1f} MiB", bytes / 1048576.0);
 		}
 
-		if (m_Enabled && (!wasEnabled || definesChanged)) {
+		if (m_Enabled && (!wasEnabled || definesChanged || remakeChanged)) {
 			SetupUpdate();
 			SetupResolve();
 			m_BindingSetDirty.fill(true);
 		}
 
-		if (m_Enabled && (!wasEnabled || cacheSettingsChanged || definesChanged))
+		if (m_Enabled && (!wasEnabled || cacheSettingsChanged || definesChanged || remakeChanged))
 			m_ResetCache = true;
 	}
 
@@ -111,7 +116,7 @@ namespace Pass
 		m_UpdatePass.m_ShaderTable = nullptr;
 
 		nvrhi::BindingLayoutDesc globalBindingLayoutDesc;
-		globalBindingLayoutDesc.visibility = m_UseRayQuery ? nvrhi::ShaderType::Compute : nvrhi::ShaderType::AllRayTracing;
+		globalBindingLayoutDesc.visibility = (m_UseRayQuery || m_RemakePipeline) ? nvrhi::ShaderType::Compute : nvrhi::ShaderType::AllRayTracing; // [remake] E2
 		globalBindingLayoutDesc.bindings = {
 			nvrhi::BindingLayoutItem::Sampler(0),
 			nvrhi::BindingLayoutItem::Sampler(1),
@@ -146,9 +151,19 @@ namespace Pass
 			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::TypedBuffer_UAV(127));
 #endif
 
+		// [remake] E2: the remake update shader shades through the same atmosphere LUTs as the
+		// path tracer, so the layout has to carry them.
+		if (m_Atmosphere) {
+			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::Sampler(3));
+			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::VolatileConstantBuffer(4));
+			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(14));
+			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(28)); // [remake]
+			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(15));
+		}
+
 		m_UpdatePass.m_BindingLayout = device->createBindingLayout(globalBindingLayoutDesc);
 
-		if (m_UseRayQuery) {
+		if (m_UseRayQuery || m_RemakePipeline) { // [remake] E2
 			CreateUpdateComputePipeline();
 		} else {
 			CreateUpdateRayTracingPipeline();
@@ -160,10 +175,23 @@ namespace Pass
 		auto device = GetRenderer()->GetDevice();
 		auto* scene = Scene::GetSingleton();
 
-		auto defines = Util::Shader::GetDXCDefines(m_Defines);
-		defines.emplace_back(L"USE_RAY_QUERY", L"1");
+		const wchar_t* shaderPath = L"data/shaders/old/raytracing/PathTracing/RayGeneration.hlsl";
+		eastl::vector<DxcDefine> defines;
+		if (m_RemakePipeline) {
+			// [remake] E2: the SHaRC update pass is the remake path tracer compiled in cache-fill
+			// mode. SKYRIM/FALLOUT4 is appended once by ShaderUtils, so it is not repeated here.
+			shaderPath = L"data/shaders/pathtracer/RemakePathTracing.hlsl";
+			defines = {
+				{ L"SHARC", L"1" },
+				{ L"SHARC_UPDATE", L"1" },
+				{ L"SHARC_QUERY", L"0" }
+			};
+		} else {
+			defines = Util::Shader::GetDXCDefines(m_Defines);
+			defines.emplace_back(L"USE_RAY_QUERY", L"1");
+		}
 
-		auto rayGenBlob = ShaderCache::GetShader(L"data/shaders/old/raytracing/PathTracing/RayGeneration.hlsl", defines, ShaderStage::Compute);
+		auto rayGenBlob = ShaderCache::GetShader(shaderPath, defines, ShaderStage::Compute, L"Main");
 		if (!rayGenBlob) {
 			logger::error("SHaRC::CreateUpdateComputePipeline - Failed to compile update shader.");
 			return;
@@ -391,6 +419,15 @@ namespace Pass
 			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::TypedBuffer_UAV(127, nullptr));
 #endif
 
+		if (m_Atmosphere) {
+			// [remake] E2: sky LUTs consumed by the remake update shader.
+			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::Sampler(3, m_Atmosphere->GetSkyViewSampler()));
+			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::ConstantBuffer(4, m_Atmosphere->GetAtmosphereBuffer()));
+			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(14, m_Atmosphere->GetSkyViewLUT()));
+			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(28, m_Atmosphere->GetBeerMap())); // [remake]
+			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(15, m_Atmosphere->GetTransmittanceLUT()));
+		}
+
 		m_UpdatePass.m_BindingSets[currentSlot] = GetRenderer()->GetDevice()->createBindingSet(bindingSetDesc, m_UpdatePass.m_BindingLayout);
 		if (!m_UpdatePass.m_BindingSets[currentSlot]) {
 			for (const auto& binding : bindingSetDesc.bindings) {
@@ -448,7 +485,9 @@ namespace Pass
 				sceneGraph->GetDynamicVertexDescriptors()->m_DescriptorTable
 			};
 
-			uint2 resolution = Renderer::GetSingleton()->GetResolution();
+			// [remake] E2: Camera.RenderSize is the dynamic-resolution grid the shader clamps to,
+			// so the 5x5 dispatch has to use the same size.
+			uint2 resolution = Renderer::GetSingleton()->GetDynamicResolution();
 
 			uint2 sharcRes = {
 				Util::Math::DivideRoundUp(resolution.x, 5u),

@@ -44,6 +44,7 @@ namespace Remake
     }
 
     // Данные одного слоя материала для height-blend (Э8).
+    // [remake] kept out of live Surface until E8 height-blend to reduce register pressure
     struct MaterialLayer
     {
         float3 Albedo;     // базовый цвет слоя (линейный, ACEScg)
@@ -101,6 +102,17 @@ namespace Remake
         float  FoliageTranslucency;
         float3 TransmissionColor; // tint of light passing through (water, glass)
 
+        // [remake] E2 OpenPBR layered slabs: a clearcoat film above the base BSDF
+        // (wet look, lacquer) and a fuzz/sheen layer (cloth, snow, peach-fuzz skin).
+        // Both are additive layers, energy-budgeted in EvalSurfaceDirect.
+        float  CoatWeight;        // [0,1] presence of the clearcoat layer
+        float  CoatRoughness;     // micro-roughness of the coat film itself
+        float  CoatIOR;           // coat IOR (1.5 lacquer, 1.33 water film)
+        float3 CoatNormal;        // coat is geometrically flat -> usually the geom normal
+        float  FuzzWeight;        // [0,1] presence of the sheen layer
+        float3 FuzzColor;         // sheen tint (linear, working space)
+        float  FuzzRoughness;     // Charlie sheen roughness [0,1]
+
         // --- расширение Remake ---
         float  Porosity;          // [0,1] пористость активного материала (Э6)
         uint   Flags;             // маска SurfaceFlag
@@ -109,9 +121,9 @@ namespace Remake
         // --- слои для height-blend (Э8) ---
         // Заполняются только при Flags & HasVertexPaint. Вес каждого слоя
         // (BlendWeights) приходит из vertex color движка через RemakeExtract.
-        MaterialLayer Layers[REMAKE_MAX_MATERIAL_LAYERS];
-        float BlendWeights[REMAKE_MAX_MATERIAL_LAYERS];
-        uint  LayerCount;
+        // [remake] E2 live state reduction: the height-blend slab (6x MaterialLayer +
+        // weights + count) is out of the live Surface until E8. It is always zero today and
+        // only cost register/stack pressure in every shading path.
 
         // --- состояние поверхности (Э6+) ---
         SurfaceState State;
@@ -132,7 +144,14 @@ namespace Remake
         s.AO          = 1.0;
         s.IOR         = 1.5;
         s.TransmissionColor = float3(1.0f, 1.0f, 1.0f);
-        s.LayerCount  = 0;
+        // [remake] E2 defaults: no coat, no fuzz; a lacquer-like IOR if a coat is enabled.
+        s.CoatWeight    = 0.0f;
+        s.CoatRoughness = 0.04f;
+        s.CoatIOR       = 1.5f;
+        s.CoatNormal    = float3(0.0f, 0.0f, 1.0f);
+        s.FuzzWeight    = 0.0f;
+        s.FuzzColor     = float3(1.0f, 1.0f, 1.0f);
+        s.FuzzRoughness = 0.5f;
         s.State       = MakeEmptyState();
         return s;
     }
@@ -162,6 +181,8 @@ namespace Remake
         s.Normal     = -s.Normal;
         s.GeomNormal = -s.GeomNormal;
         s.FaceNormal = -s.FaceNormal;
+        // [remake] E2 the coat layer rides on the same face, so it flips too.
+        s.CoatNormal = -s.CoatNormal;
     }
 }
 

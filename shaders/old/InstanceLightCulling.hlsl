@@ -47,7 +47,8 @@ bool LightAffectsInstance(Light light, float4 bound)
 
     // Sphere vs spot cone (conservative): the bound must reach the cone frustum.
     // CosOuterAngle is the half-angle cosine, matching the shader's smoothstep.
-    if (light.Type == LightType::Spot)
+    // A window receives diffuse sky outside the narrow direct beam.
+    if (light.Type == LightType::Spot && (light.Flags & LightFlags::SkyPortal) == 0u)
     {
         const float distAlong = dot(toCenter, light.Direction);
 

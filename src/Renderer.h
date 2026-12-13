@@ -69,6 +69,7 @@ class Renderer
 		nvrhi::CommandListHandle commandList = nullptr;
 		nvrhi::EventQueryHandle eventQuery = nullptr;
 		uint64_t fenceValue = 0;
+		uint64_t frameIndex = 0; // [remake] frame recorded into this slot (OMM bake completion tracking)
 		bool inFlight = false;
 	};
 	eastl::array<FrameSlot, Constants::MAX_FRAMES_IN_FLIGHT> m_FrameSlots;
@@ -85,6 +86,10 @@ class Renderer
 	nvrhi::TextureHandle m_WaterDisplacementTexture;
 
 	uint64_t m_FrameIndex = 0;
+
+	// [remake] Highest frame index whose command list finished on the GPU. Async GPU OMM bakes
+	// read back their results only once the dispatching frame is known to be complete.
+	uint64_t m_CompletedFrameIndex = 0;
 
 	uint2 m_RenderSize;
 	uint2 m_PendingRenderSize;
@@ -265,6 +270,9 @@ public:
 	inline auto GetMainTexture() { return m_RenderTargetManager.GetTexture(RenderTarget::Main); }
 
 	inline auto GetFrameIndex() const { return m_FrameIndex; }
+
+	// [remake] Last frame index whose GPU work finished; safe to read back resources it wrote.
+	[[nodiscard]] uint64_t GetCompletedFrameIndex() const noexcept { return m_CompletedFrameIndex; }
 
 	inline auto GetCurrentSlot() const { return m_CurrentSlot; }
 

@@ -131,6 +131,26 @@ void TreeAnimMesh::Update(nvrhi::ICommandList* commandList)
 	MarkDirty(DirtyFlags::Vertex);
 }
 
+void TreeAnimMesh::SetAnimationBufferStates(nvrhi::ICommandList* commandList, bool writing)
+{
+	// [remake] Mirrors SkinnedMesh::SetSkinningBufferStates: the rest-pose vertex buffer stays
+	// readable for the copy path while the live buffer is written.
+	if (writing)
+		commandList->setBufferState(m_VertexBuffer.m_Buffer, nvrhi::ResourceStates::ShaderResource);
+
+	if (m_LiveVertexBuffer) {
+		commandList->setBufferState(m_LiveVertexBuffer, writing
+			? nvrhi::ResourceStates::UnorderedAccess
+			: nvrhi::ResourceStates::ShaderResource | nvrhi::ResourceStates::AccelStructBuildInput);
+	}
+
+	if (m_PrevPositionBuffer) {
+		commandList->setBufferState(m_PrevPositionBuffer, writing
+			? nvrhi::ResourceStates::UnorderedAccess
+			: nvrhi::ResourceStates::ShaderResource);
+	}
+}
+
 void TreeAnimMesh::CollectOwnedBuffers(OwnedBufferStats& stats) const
 {
 	stats.treeAnimMeshCount++;

@@ -10,6 +10,7 @@ namespace Util
 		{
 			float3 Direction = { 0.0f, 0.0f, 1.0f };  // Unit vector from the scene towards the moon
 			float3 Color = { 0.0f, 0.0f, 0.0f };      // Base colour of the moon
+			float PhaseAngle = 0.0f;                 // Radians from full, increasing towards waning
 			float Intensity = 0.0f;                   // Base intensity * phase * visibility * horizon fade
 
 			bool IsLit() const { return Intensity > 0.0f; }
@@ -25,7 +26,7 @@ namespace Util
 
 		// Evaluates sun/moon state from RE::Sky, following Community Shaders' SkySync moon model.
 		// Returns false when the sky is unavailable (interiors, menus).
-		bool GetNightLights(NightLights& out);
+		bool GetNightLights(NightLights& out, bool linkedExterior = false);
 
 		// Converts an sRGB-encoded colour (e.g. MoonLight::Color) to the space DirLightToLinear expects for Light.Color:
 		// sRGB-encoded with linear lighting off, linear working space (sRGB or ACEScg/AP1) with it on.

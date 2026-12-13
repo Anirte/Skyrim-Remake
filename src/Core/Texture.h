@@ -25,8 +25,12 @@ struct Texture
 
 		if (locked)
 			return static_cast<uint16_t>(locked->Get());
-		else
+
+		// [remake] guard against a null defaultTexture: return the invalid index instead of dereferencing
+		if (defaultTexture != nullptr)
 			return static_cast<uint16_t>(defaultTexture->Get());
+
+		return UINT16_MAX;
 	}
 
 	float GetLODBias() const

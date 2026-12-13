@@ -4,8 +4,10 @@
 #include "Constants.h"
 
 #include <mutex>
+#include <type_traits>
 
 class MaterialManager;
+struct MaterialTexture; // [remake] declared in Core/MaterialTexture.h
 
 struct MaterialBase
 {
@@ -23,11 +25,71 @@ struct MaterialBase
 		TruePBR = 7
 	};
 
+	// [remake] Type-erased owning pointer for the material payload. The concrete payload structs
+	// derive from Data (MaterialBaseData, an interop struct shared with HLSL, so it cannot carry a
+	// virtual destructor) and are created as make_unique<Derived>. Deleting them through a Data*
+	// would be undefined behaviour; this wrapper records the real deleter at assignment time and
+	// stays move-only, so existing `m_Data = eastl::make_unique<Derived>()` sites keep working.
+	class DataPtr
+	{
+	public:
+		DataPtr() = default;
+		~DataPtr() { Reset(); }
+
+		DataPtr(const DataPtr&) = delete;
+		DataPtr& operator=(const DataPtr&) = delete;
+
+		DataPtr(DataPtr&& a_other) noexcept { Adopt(a_other); }
+
+		DataPtr& operator=(DataPtr&& a_other) noexcept
+		{
+			if (this != &a_other) {
+				Reset();
+				Adopt(a_other);
+			}
+			return *this;
+		}
+
+		template <class T>
+		DataPtr& operator=(eastl::unique_ptr<T>&& a_ptr)
+		{
+			static_assert(std::is_base_of_v<Data, T>, "material payload must derive from MaterialBase::Data");
+			Reset();
+			m_Data = a_ptr.release();
+			m_Destroy = [](Data* a_data) { delete static_cast<T*>(a_data); };
+			return *this;
+		}
+
+		[[nodiscard]] Data* get() const noexcept { return m_Data; }
+		explicit operator bool() const noexcept { return m_Data != nullptr; }
+
+		void Reset() noexcept
+		{
+			if (m_Data && m_Destroy)
+				m_Destroy(m_Data);
+			m_Data = nullptr;
+			m_Destroy = nullptr;
+		}
+
+	private:
+		void Adopt(DataPtr& a_other) noexcept
+		{
+			m_Data = a_other.m_Data;
+			m_Destroy = a_other.m_Destroy;
+			a_other.m_Data = nullptr;
+			a_other.m_Destroy = nullptr;
+		}
+
+		Data* m_Data = nullptr;
+		void (*m_Destroy)(Data*) = nullptr;
+	};
+
 	MaterialBase() = default;
 
 	MaterialBase(RE::BSShaderMaterial* shaderMaterial, uint64_t offset);
 
-	~MaterialBase();
+	// [remake] Virtual: materials are owned and deleted through MaterialBase*.
+	virtual ~MaterialBase();
 
 	void SetManager(const eastl::shared_ptr<MaterialManager>& managerPtr);
 
@@ -36,6 +98,10 @@ struct MaterialBase
 	virtual void UpdateTextures(RE::BSShaderMaterial* shaderMaterial);
 
 	virtual Data* GetData() { return m_Data.get(); }
+
+	// [remake] Diffuse/alpha texture that drives alpha testing on the GPU OMM baker.
+	// Returns nullptr for materials whose alpha does not come from a plain texture sample.
+	virtual const MaterialTexture* GetPrimaryAlphaTexture() const { return nullptr; }
 
 	virtual size_t GetDataSize() { return sizeof(Data); }
 
@@ -75,7 +141,7 @@ struct MaterialBase
 	size_t m_AllocatedSize = 0;
 
 	// Material data sent to the GPU
-	eastl::unique_ptr<Data> m_Data;
+	DataPtr m_Data;  // [remake] see DataPtr above
 
 	uint32_t m_HashKey = std::numeric_limits<uint32_t>::max();
 

@@ -88,7 +88,13 @@ public:
 			m_Queues[idx]->Push(std::move(task));
 		}
 
-		m_WakeCV.notify_one();
+		// [remake] Notify while holding m_WakeMutex. A worker evaluates its predicate and parks
+		// under the same mutex, so the wakeup can no longer slip into the check->park window
+		// (lost wakeup => WaitAll() hang) when an outside thread pushes a task.
+		{
+			std::scoped_lock lock(m_WakeMutex);
+			m_WakeCV.notify_one();
+		}
 	}
 
 	void WaitAll()

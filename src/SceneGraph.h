@@ -85,12 +85,28 @@ class SceneGraph
 
 	// LOD
 	eastl::unordered_map<LandLODMesh*, LandLODUpdate> m_LandLODMeshUpdates;
+	// [remake] LandLODMesh::UpdateOcclusion runs from ParallelFor (Phase B) while the render thread
+	// iterates the scene, so every access to m_LandLODMeshUpdates goes through this mutex.
+	mutable std::mutex m_LandLODUpdateMutex;
 
 	eastl::unordered_set<RE::BSLight*> m_TempActiveLights;
 	eastl::map<RE::BSLight*, Light> m_Lights;
 
 	eastl::array<LightData, Constants::LIGHTS_MAX> m_LightData;
 	RingBuffer m_LightBuffer;
+	// Only independent static shape clones survive a cell transition.
+	struct WindowScene {
+		std::vector<RE::NiPointer<RE::BSTriShape>> shapes;
+		std::vector<LightData> lights;
+	};
+	WindowScene m_WindowScenes[2];
+	eastl::unordered_set<RE::BSTriShape*> m_WindowCopies;
+	std::uint32_t m_WindowRegion = 0;
+	std::uint32_t m_WindowFrames = 0;
+	std::uint32_t m_WindowSide = 0;
+	void CaptureWindowScene();
+	float3 m_PortalSun = { 0.0f, 0.0f, -1.0f };
+	std::uint32_t m_PortalCount = 0;
 
 	// Synthetic candle lights: vanilla candles/sconces often have a mesh and flame particles but no
 	// TESObjectLIGH, so the path tracer never sees them. Scanned once per cell, then packed into the
@@ -207,6 +223,9 @@ class SceneGraph
 	};
 
 	eastl::unordered_map<RE::BSTriShape*, eastl::unique_ptr<InstancedData>> m_InstancedData;
+	// [remake] Guards m_InstancedData and the InstancedData payloads it owns: engine group callbacks
+	// write while mesh updates (and ParallelFor workers) read.
+	mutable std::mutex m_InstancedDataMutex;
 
 	// Captured grass groups, keyed by the shared BSMultiStreamInstanceTriShape. Records are read
 	// from InstanceGroup::vertexBuffer->m_data when BSMultiStreamInstanceTriShape::AttachQueuedGroups
@@ -292,13 +311,25 @@ public:
 	// Diagnostics: how many distinct materials/textures the scene graph has gathered.
 	std::uint32_t GetMaterialCount() const { return m_MaterialManager ? static_cast<std::uint32_t>(m_MaterialManager->GetMaterialCount()) : 0u; }
 
-	inline auto& GetLandLODMeshUpdates() { return m_LandLODMeshUpdates; }
+	// [remake] Thread-safe write side of m_LandLODMeshUpdates (called from worker threads).
+	void QueueLandLODUpdate(LandLODMesh* mesh, const LandLODUpdate& update);
+
+	// [remake] Thread-safe read side: moves every pending LandLOD update into a_out and clears
+	// the map. The occluder pass runs on the render thread while Phase B may still be writing.
+	void ConsumeLandLODUpdates(eastl::vector<LandLODUpdate>& a_out);
+
+	// [remake] Guards m_InstancedData / InstancedData payload access outside SceneGraph.
+	std::mutex& GetInstancedDataMutex() const { return m_InstancedDataMutex; }
 
 	inline auto& GetLights() { return m_Lights; }
 
 	// LightData entries written this frame (tracked lights + synthetic candles). Published to the GPU
 	// as RaytracingData.NumLights.
 	inline std::uint32_t GetNumWrittenLights() const { return m_NumWrittenLights; }
+	std::uint32_t GetWindowSide() const { return m_WindowSide; }
+	bool IsWindowCopy(RE::BSTriShape* shape) const { return !m_WindowCopies.empty() && m_WindowCopies.contains(shape); }
+	float3 GetPortalSun() const { return m_PortalSun; }
+	std::uint32_t GetPortalCount() const { return m_PortalCount; }
 	inline auto& GetLightData() { return m_LightData; }
 
 	// Diagnostics: per-frame light pipeline counters and a one-shot light dump request.
@@ -359,4 +390,7 @@ private:
 		uint64_t fenceValue;
 	};
 	eastl::vector<PendingDestroy> m_PendingMeshDestroy;
+
+	// [remake] TreeDiag: drives the pine live-vertex-buffer readbacks queued by BLAS clusters.
+	void ProcessTreeDiagReadbacks(nvrhi::ICommandList* commandList);
 };

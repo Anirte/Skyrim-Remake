@@ -20,6 +20,26 @@ struct Light;
 // The owner pointer is used only as a grouping key (never dereferenced). Transforms are captured in
 // the traversal (while alive): the per-member local-to-owner is baked into each mesh's geometry descs,
 // and the instance (owner-world) transform is cached here via SetInstanceTransform.
+// [remake] TreeDiag: two-phase GPU readback of a pine live vertex buffer.
+// Phase 1 copies live -> staging, phase 2 maps the staging buffer (which blocks on the copy
+// fence) and decodes the first few vertex positions on the CPU.
+struct TreeDiagReadback {
+enum class Stage : uint8_t { Copy, Read };
+std::string name;
+uint16_t meshIndex = UINT16_MAX;
+uint32_t vertexCount = 0;
+uint32_t geometryEntries = 0;
+uint32_t triangles = 0;
+uint64_t vertexDescRaw = 0;
+size_t copyBytes = 0;
+// [remake] TreeSteady: 0 = interleaved live vertices, 1 = float4 animated positions, 2 = uint16 indices.
+uint32_t kind = 0;
+uint64_t srcOffset = 0;
+Stage stage = Stage::Copy;
+nvrhi::BufferHandle live;
+nvrhi::BufferHandle staging;
+};
+
 class BLASCluster
 {
 protected:
@@ -43,6 +63,9 @@ protected:
 	};
 
 	RE::TESObjectREFR* m_Owner = nullptr; // null for orphan (no-owner) clusters; comparison key only
+
+	eastl::vector<TreeDiagReadback> m_TreeDiagReadbacks;      // [remake] TreeDiag
+	eastl::vector<std::string> m_TreeDiagReadbackKeys;        // [remake] TreeDiag
 
 	eastl::vector<BaseMesh*> m_Members;
 	eastl::hash_set<BaseMesh*> m_MemberSet;
@@ -70,7 +93,11 @@ protected:
 	uint64_t m_LastBuildFrame = Constants::INVALID_FRAME_INDEX;
 
 	// TLAS instance slot, assigned during SceneGraph::Update population
-	uint32_t m_InstanceIndex = 0; 
+	uint32_t m_InstanceIndex = 0;
+public:
+	// [remake] TreeSteady: TLAS instance slot assigned during population.
+	uint32_t GetInstanceIndex() const { return m_InstanceIndex; }
+protected: 
 
 	CESEAdapter::REX::EnumSet<Flags> m_Flags = Flags::None;
 
@@ -84,11 +111,25 @@ protected:
 
 	void PromoteToDynamic(SceneGraph* sceneGraph);
 
+	// [remake] Routes the dedicated BLAS that is about to be replaced or destroyed through the
+	// BLASManager deferred-release queue (GPU fence), instead of dropping the handle immediately
+	// while in-flight TLAS builds / traces may still reference it.
+	void DeferReleaseDedicatedBLAS();
+
 	nvrhi::rt::AccelStructDesc MakeDesc(BuildMode mode) const;
 
 	void SetValid(bool valid) { m_IsValid = valid; }
 public:
 	explicit BLASCluster(RE::TESObjectREFR* owner);
+	~BLASCluster();  // [remake] defers release of a dedicated BLAS behind the GPU fence
+
+	// [remake] TreeDiag: two-phase readback driver, called once per SceneGraph::Update.
+	void UpdateTreeDiagReadbacks(nvrhi::ICommandList* commandList);
+
+	// [remake] TreeSteady: enqueue a one-shot GPU readback (copy now, map on a later frame).
+	void QueueTreeDiagReadback(const char* name, uint16_t meshIndex, uint32_t vertexCount,
+		uint64_t vertexDescRaw, uint32_t entries, uint32_t triangles,
+		nvrhi::IBuffer* src, uint32_t kind, uint64_t srcOffset);
 
 	void AddMember(BaseMesh* mesh);
 	void RemoveMember(BaseMesh* mesh);

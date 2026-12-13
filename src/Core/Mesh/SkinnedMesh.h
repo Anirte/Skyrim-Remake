@@ -54,6 +54,15 @@ public:
 	// instead of the native rest-pose positions.
 	bool HasAnimatedPositions() const { return m_AnimatedPositionBuffer != nullptr; }
 
+	// [remake] TreeDiag: live (skinned) vertex buffer, read by the raytracing BLAS.
+	nvrhi::IBuffer* GetLiveVertexBuffer() const { return m_LiveVertexBuffer; }
+
+	// [remake] TreeSteady: pre-skin float4 position buffer (VertexAnimation output, Skinning input).
+	nvrhi::IBuffer* GetAnimatedPositionBuffer() const { return m_AnimatedPositionBuffer.Get(); }
+
+	// [remake] TreeDiag: geometry entries that survived dismember partition culling.
+	size_t GetVisibleGeometryEntryCount() const { return m_VisibleGeometryEntries.size(); }
+
 	uint16_t GetIndexID(size_t geometryIndex) const override { 
 		if (m_Flags.none(Flags::DismemberSkinInstance))
 			return static_cast<uint16_t>(m_IndexBuffers[geometryIndex].m_Descriptor.Get());
@@ -65,6 +74,19 @@ public:
 	}
 
 	uint16_t GetVertexID() const override { return static_cast<uint16_t>(m_VertexBuffer.m_Descriptor.Get()); }
+
+	// [remake] Rest-pose vertex buffer the GPU OMM baker samples Texcoord0 from (live buffer has
+	// the same UVs, but the rest pose is never written while the bake runs).
+	bool GetRestVertexBuffer(nvrhi::IBuffer*& outBuffer, uint64_t& outOffset) const override
+	{
+		outBuffer = m_VertexBuffer.m_Buffer;
+		outOffset = m_VertexBuffer.m_Offset;
+		return m_VertexBuffer.m_Buffer != nullptr;
+	}
+
+	// [remake] An attached OMM changes the per-partition geometry descs; the visible cache used by
+	// dismember skins must be rebuilt from them.
+	void OnOmmAttached() override;
 
 	uint16_t GetGeometryIndex(size_t i) const override {
 		const auto& entries = m_Flags.all(Flags::DismemberSkinInstance)
@@ -96,7 +118,7 @@ protected:
 
 	// Creates the pre-skin float4 position buffer written by VertexAnimation and read by Skinning,
 	// registered at the shared slot.
-	bool CreateAnimatedPositionBuffer();
+	bool CreateAnimatedPositionBuffer(nvrhi::ICommandList* commandList);
 
 	// Refreshes the vertex animation source (e.g. uploads dynamic morphs); returns true when it changed.
 	virtual bool UpdateAnimationSource([[maybe_unused]] nvrhi::ICommandList* commandList) { return false; }

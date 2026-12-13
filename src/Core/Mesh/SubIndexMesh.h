@@ -41,6 +41,11 @@ class SubIndexMesh : public BaseMesh
 
 	void CreateSegment(uint32_t start, uint32_t numTris);
 
+	// [remake] Removes every segment from its BLASCluster but keeps the SubIndexSegmentMesh
+	// objects alive. Their bindless descriptor slots (geometryIndex) are released later, in
+	// ~SubIndexMesh, once the SceneGraph deferred-destroy fence has resolved.
+	void DetachSegments();
+
 public:
 	SubIndexMesh(RE::BSSubIndexTriShape* triShape);
 
@@ -77,6 +82,10 @@ public:
 	void Update(nvrhi::ICommandList* commandList) override;
 
 	void CommitDirtyFlags() override;
+
+	// [remake] Releases the segments; only runs after the SceneGraph deferred-destroy fence
+	// resolved, so segment descriptor slots (geometryIndex) are never freed under the GPU.
+	~SubIndexMesh() override;
 
 	// Destroy all K SubIndexSegmentMesh children. Used when the manager is hidden
 	// (parent not visited this frame) and when OnDestroy is called.

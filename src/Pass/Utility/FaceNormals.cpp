@@ -40,6 +40,11 @@ namespace Pass::Utility
 
 			winrt::com_ptr<IDxcBlob> blob;
 			ShaderUtils::CompileShader(blob, L"data/shaders/old/FaceNormals.hlsl", {}, ShaderStage::Compute, L"Main");
+			if (!blob) {
+				// [remake] pipeline creation used to fail silently
+				logger::error("FaceNormals::CreatePipeline - failed to compile 'blob'");
+				return;
+			}
 			m_ComputeShader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, blob->GetBufferPointer(), blob->GetBufferSize());
 
 			auto pipelineDesc = nvrhi::ComputePipelineDesc()
@@ -47,6 +52,8 @@ namespace Pass::Utility
 				.addBindingLayout(m_BindingLayout);
 
 			m_ComputePipeline = device->createComputePipeline(pipelineDesc);
+			if (!m_ComputePipeline)
+				logger::error("FaceNormals::CreatePipeline - failed to create the compute pipeline");  // [remake]
 		}
 	}
 

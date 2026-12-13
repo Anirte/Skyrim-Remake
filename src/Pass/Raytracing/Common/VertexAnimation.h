@@ -54,6 +54,10 @@ namespace Pass
 
 		virtual void CreatePipeline() override;
 
+		// [remake] Mesh pointers prepared for the current frame, used to transition their
+		// [remake] skinning buffers around the dispatch (the data alone carries no handles).
+		eastl::vector<BaseMesh*> m_PreparedMeshes;
+
 		void QueueUpdate(BaseMesh* mesh, const VertexAnimationData& data);
 		void QueueGrassUpdate(BaseMesh* mesh, const GrassWindData& data);
 

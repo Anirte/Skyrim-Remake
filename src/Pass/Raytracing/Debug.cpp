@@ -106,11 +106,41 @@ namespace Pass
 		auto device = GetRenderer()->GetDevice();
 
 		auto rayGenLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Debug/RayGeneration.hlsl", defines);
+		if (!rayGenLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("Debug::CreatePipeline - failed to compile 'rayGenLib'");
+			return;
+		}
 		auto missLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/Miss.hlsl", defines);
+		if (!missLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("Debug::CreatePipeline - failed to compile 'missLib'");
+			return;
+		}
 		auto hitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ClosestHit.hlsl", defines);
+		if (!hitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("Debug::CreatePipeline - failed to compile 'hitLib'");
+			return;
+		}
 		auto anyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/AnyHit.hlsl", defines);
+		if (!anyHitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("Debug::CreatePipeline - failed to compile 'anyHitLib'");
+			return;
+		}
 		auto shadowMissLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowMiss.hlsl", defines);
+		if (!shadowMissLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("Debug::CreatePipeline - failed to compile 'shadowMissLib'");
+			return;
+		}
 		auto shadowAnyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowAnyHit.hlsl", defines);
+		if (!shadowAnyHitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("Debug::CreatePipeline - failed to compile 'shadowAnyHitLib'");
+			return;
+		}
 
 		nvrhi::rt::PipelineDesc pipelineDesc;
 		pipelineDesc.shaders = {
@@ -151,6 +181,10 @@ namespace Pass
 #endif
 
 		m_RayPipeline = device->createRayTracingPipeline(pipelineDesc);
+
+		if (!m_RayPipeline)
+
+			logger::error("Debug::CreatePipeline - failed to create the ray tracing pipeline");  // [remake]
 		if (!m_RayPipeline)
 			return;
 
@@ -194,6 +228,8 @@ namespace Pass
 			.addBindingLayout(sceneGraph->GetDynamicVertexDescriptors()->m_Layout);
 
 		m_ComputePipeline = device->createComputePipeline(pipelineDesc);
+		if (!m_ComputePipeline)
+			logger::error("Debug::CreatePipeline - failed to create the compute pipeline");  // [remake]
 	}
 
 	void Debug::CheckBindings()
@@ -248,6 +284,10 @@ namespace Pass
 
 	void Debug::Execute(nvrhi::ICommandList* commandList)
 	{
+
+		// [remake] CreatePipeline() logs and bails out when the pipeline is missing.
+		if (!m_ComputePipeline)
+			return;
 		CheckBindings();
 
 		auto* sceneGraph = Scene::GetSingleton()->GetSceneGraph();

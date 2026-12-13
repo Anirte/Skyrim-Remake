@@ -105,7 +105,7 @@ namespace Pass
 			QueuedMesh(updateFlags, mesh->GetName()));
 	}
 
-	bool Skinning::PrepareResources(nvrhi::ICommandList* commandList, uint32_t& numMeshes, uint32_t& numVertices)
+	bool Skinning::PrepareResources(nvrhi::ICommandList* commandList, uint32_t& numMeshes, uint32_t& numVertices, uint32_t& maxBonesPerMesh)
 	{
 		if (queuedMeshes.empty())
 			return false;
@@ -126,6 +126,11 @@ namespace Pass
 			numVertices = std::max(numVertices, vertexCount);
 
 			const uint32_t boneCount = skinUpdate ? mesh->GetBoneCount() : 0;
+
+		// [remake] zero the header up front so meshes without a skin update get a clean
+		// (BoneCount = 0) header instead of stale data from a previous frame.
+		m_MeshBoneHeaderData[meshIndex] = {};
+		maxBonesPerMesh = std::max(maxBonesPerMesh, boneCount);  // [remake]
 
 			if (skinUpdate && boneCount > MAX_BONE_MATRICES - boneIndex) {
 				logger::critical(
@@ -256,10 +261,19 @@ namespace Pass
 		CheckBoneBindings();
 		CheckBindings();
 
+		// [remake] Always drain the queue, even on an early return, so a skipped frame cannot
+		// [remake] accumulate stale mesh pointers (some of which may already be destroyed).
+		struct QueueGuard
+		{
+			Skinning& self;
+			~QueueGuard() { self.ClearQueue(); }
+		} queueGuard { *this };
+
 		uint32_t numMeshes = 0;
 		uint32_t vertexCount = 0;
+		uint32_t maxBonesPerMesh = 0;  // [remake] largest per-mesh bone count this frame
 
-		if (!PrepareResources(commandList, numMeshes, vertexCount))
+		if (!PrepareResources(commandList, numMeshes, vertexCount, maxBonesPerMesh))
 			return;
 
 		uint32_t currentSlot = GetRenderer()->GetCurrentSlot();
@@ -272,18 +286,25 @@ namespace Pass
 		boneState.bindings = { m_BoneBindingSets[currentSlot] };
 		commandList->setComputeState(boneState);
 
-		uint32_t totalBones = 0;
-		for (auto& [mesh, qm] : queuedMeshes)
-			if ((qm.updateFlags & DirtyFlags::Skin) != DirtyFlags::None)
-				totalBones += mesh->GetBoneCount();
+		// [remake] The X extent must cover the largest per-mesh bone count, not the total across
+		// [remake] meshes: BoneCompute reads DTid.x as a bone index inside one mesh (bounded by
+		// [remake] header.BoneCount), so the previous total-based value under-dispatched frames
+		// [remake] holding several skinned meshes.
 
-		if (totalBones > 0) {
-			auto boneGroups = Util::Math::DivideRoundUp(totalBones, 64u);
+		if (maxBonesPerMesh > 0) {
+			auto boneGroups = Util::Math::DivideRoundUp(maxBonesPerMesh, 64u);
 			commandList->dispatch(boneGroups, numMeshes);
 			commandList->commitBarriers();
 		}
 
 		// --- Pass 1: Vertex Skinning ---
+		// [remake] Transition the skinning outputs to UnorderedAccess before the dispatch; the same
+		// [remake] buffers are read as ShaderResource / AccelStructBuildInput elsewhere in the frame.
+		for (auto& [mesh, qm] : queuedMeshes) {
+			if (mesh)
+				mesh->SetSkinningBufferStates(commandList, true);
+		}
+		commandList->commitBarriers();  // [remake]
 		{
 			nvrhi::BindingSetVector bindings = {
 				m_BindingSets[currentSlot],
@@ -302,6 +323,13 @@ namespace Pass
 			auto vertexGroups = Util::Math::DivideRoundUp(vertexCount, 32u);
 			commandList->dispatch(numMeshes, vertexGroups);
 		}
+
+		// [remake] Transition the skinning outputs back to ShaderResource / AccelStructBuildInput.
+		for (auto& [mesh, qm] : queuedMeshes) {
+			if (mesh)
+				mesh->SetSkinningBufferStates(commandList, false);
+		}
+		commandList->commitBarriers();  // [remake]
 
 		ClearQueue();
 	}

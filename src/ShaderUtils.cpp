@@ -77,10 +77,22 @@ namespace ShaderUtils
 
 		compilerArgs->AddArguments(args.data(), static_cast<uint>(args.size()));
 
+		// [remake] Supply the game define only when the caller did not: the remake pipeline passes
+		// SKYRIM=1 itself, and appending a second SKYRIM here produced the DXC warning
+		// "'SKYRIM' macro redefined".
+		auto hasGameDefine = [&defines](const wchar_t* a_name) {
+			for (const auto& define : defines) {
+				if (define.Name && std::wcscmp(define.Name, a_name) == 0)
+					return true;
+			}
+			return false;
+		};
 #if defined(SKYRIM)
-		defines.emplace_back(L"SKYRIM", L"");
+		if (!hasGameDefine(L"SKYRIM"))
+			defines.emplace_back(L"SKYRIM", L"");
 #elif defined(FALLOUT4)
-		defines.emplace_back(L"FALLOUT4", L"");
+		if (!hasGameDefine(L"FALLOUT4"))
+			defines.emplace_back(L"FALLOUT4", L"");
 #endif
 
 		defines.emplace_back(L"GAME_DEF", L"");
@@ -193,10 +205,22 @@ namespace ShaderUtils
 
 		compilerArgs->AddArguments(args.data(), static_cast<uint>(args.size()));
 
+		// [remake] Supply the game define only when the caller did not: the remake pipeline passes
+		// SKYRIM=1 itself, and appending a second SKYRIM here produced the DXC warning
+		// "'SKYRIM' macro redefined".
+		auto hasGameDefine = [&defines](const wchar_t* a_name) {
+			for (const auto& define : defines) {
+				if (define.Name && std::wcscmp(define.Name, a_name) == 0)
+					return true;
+			}
+			return false;
+		};
 #if defined(SKYRIM)
-		defines.emplace_back(L"SKYRIM", L"");
+		if (!hasGameDefine(L"SKYRIM"))
+			defines.emplace_back(L"SKYRIM", L"");
 #elif defined(FALLOUT4)
-		defines.emplace_back(L"FALLOUT4", L"");
+		if (!hasGameDefine(L"FALLOUT4"))
+			defines.emplace_back(L"FALLOUT4", L"");
 #endif
 
 		// Means the game version has been defined

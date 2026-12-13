@@ -81,6 +81,11 @@ namespace Pass::Utility
 
 		winrt::com_ptr<IDxcBlob> blob;
 		ShaderUtils::CompileShader(blob, L"data/shaders/old/PostProcess.hlsl", defines, ShaderStage::Compute, L"main");
+		if (!blob) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("PostProcess::CreatePipeline - failed to compile 'blob'");
+			return;
+		}
 		m_ComputeShader = device->createShader({ nvrhi::ShaderType::Compute, "", "main" }, blob->GetBufferPointer(), blob->GetBufferSize());
 
 		auto pipelineDesc = nvrhi::ComputePipelineDesc()
@@ -88,6 +93,8 @@ namespace Pass::Utility
 			.addBindingLayout(m_BindingLayout);
 
 		m_ComputePipeline = device->createComputePipeline(pipelineDesc);
+		if (!m_ComputePipeline)
+			logger::error("PostProcess::CreatePipeline - failed to create the compute pipeline");  // [remake]
 	}
 
 	void PostProcess::ResolutionChanged([[maybe_unused]] uint2 resolution)
@@ -150,6 +157,10 @@ namespace Pass::Utility
 
 	void PostProcess::Execute(nvrhi::ICommandList* commandList)
 	{
+
+		// [remake] CreatePipeline() logs and bails out when the pipeline is missing.
+		if (!m_ComputePipeline)
+			return;
 		if (!m_Enabled)
 			return;
 

@@ -1,4 +1,5 @@
 #include "PerfMenu.h"
+#include "Pass/Utility/Atmosphere.h" // [remake]
 
 #include "Bootstrap.h"
 #include "D3D11On12.h"
@@ -1025,6 +1026,12 @@ namespace Host
 			const bool b = a_value != 0.0;
 			const int i = static_cast<int>(std::lround(a_value));
 
+			// [remake] Temporary cloud genus isolation, never written to user settings.
+			if (key == "cloudtype") {
+				if (i < 0 || i > 10) return false;
+				::Pass::Utility::Atmosphere::CloudOverride.store(i);
+				return true;
+			}
 			// Tone mapping / overlays are independent of Settings and take effect immediately.
 			if (key == "tonemap" || key == "tonemapper" || key == "tonemapmode") {
 				auto tm = Host::D3D11On12::GetToneMapSettings();
@@ -1177,6 +1184,7 @@ namespace Host
 			lines.push_back(std::format("restirgi={}", s.ReSTIRGI.Enabled ? 1 : 0));
 			lines.push_back(std::format("sharc={}", s.SHaRCSettings.Enabled ? 1 : 0));
 			lines.push_back(std::format("stableplanes={}", s.AdvancedSettings.StablePlanes ? 1 : 0));
+			lines.push_back(std::format("cloudtype={}", ::Pass::Utility::Atmosphere::CloudOverride.load())); // [remake]
 			lines.push_back(std::format("skymult={:.2f}", s.LightingSettings.Sky));
 			lines.push_back(std::format("pointmult={:.2f}", s.LightingSettings.Point));
 			lines.push_back(std::format("directionalmult={:.2f}", s.LightingSettings.Directional));

@@ -108,11 +108,41 @@ namespace Pass::Raytracing
 
 		// Compile Libraries
 		auto rayGenLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/GBuffer/RayGeneration.hlsl", defines);
+		if (!rayGenLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GBuffer::CreatePipeline - failed to compile 'rayGenLib'");
+			return false;
+		}
 		auto missLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/Miss.hlsl", defines);
+		if (!missLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GBuffer::CreatePipeline - failed to compile 'missLib'");
+			return false;
+		}
 		auto hitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ClosestHit.hlsl", defines);
+		if (!hitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GBuffer::CreatePipeline - failed to compile 'hitLib'");
+			return false;
+		}
 		auto anyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/AnyHit.hlsl", defines);
+		if (!anyHitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GBuffer::CreatePipeline - failed to compile 'anyHitLib'");
+			return false;
+		}
 		auto shadowMissLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowMiss.hlsl", defines);
+		if (!shadowMissLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GBuffer::CreatePipeline - failed to compile 'shadowMissLib'");
+			return false;
+		}
 		auto shadowAnyHitLib = ShaderUtils::CompileShaderLibrary(device, L"data/shaders/old/raytracing/Common/ShadowAnyHit.hlsl", defines);
+		if (!shadowAnyHitLib) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GBuffer::CreatePipeline - failed to compile 'shadowAnyHitLib'");
+			return false;
+		}
 
 		nvrhi::rt::PipelineDesc pipelineDesc;
 
@@ -158,6 +188,10 @@ namespace Pass::Raytracing
 #endif
 
 		m_RayPipeline = device->createRayTracingPipeline(pipelineDesc);
+
+		if (!m_RayPipeline)
+
+			logger::error("GBuffer::CreatePipeline - failed to create the ray tracing pipeline");  // [remake]
 		if (!m_RayPipeline)
 			return false;
 
@@ -186,6 +220,11 @@ namespace Pass::Raytracing
 
 		winrt::com_ptr<IDxcBlob> rayGenBlob;
 		ShaderUtils::CompileShader(rayGenBlob, L"data/shaders/old/raytracing/GBuffer/RayGeneration.hlsl", defines, ShaderStage::Compute);
+		if (!rayGenBlob) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("GBuffer::CreatePipeline - failed to compile 'rayGenBlob'");
+			return false;
+		}
 		m_ComputeShader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, rayGenBlob->GetBufferPointer(), rayGenBlob->GetBufferSize());
 
 		if (!m_ComputeShader)
@@ -276,6 +315,10 @@ namespace Pass::Raytracing
 
 	void GBuffer::Execute(nvrhi::ICommandList* commandList)
 	{
+
+		// [remake] CreatePipeline() logs and bails out when the pipeline is missing.
+		if (!m_ComputePipeline)
+			return;
 		CheckBindings();
 
 		uint32_t currentSlot = GetRenderer()->GetCurrentSlot();

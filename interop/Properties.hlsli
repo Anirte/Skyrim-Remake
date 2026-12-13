@@ -33,6 +33,8 @@ namespace ShaderFlags
     static const uint kOwnEmit = (1 << 25);
     static const uint kEffectLighting = (1 << 26);
     static const uint kWeaponBlood = (1 << 27);
+    // [remake] Kynareth sky-portal window glass (lattice vs clear pane split in the shaders).
+    static const uint kPortalWindowGlass = (1 << 28);
 }
 
 namespace AlphaFlags

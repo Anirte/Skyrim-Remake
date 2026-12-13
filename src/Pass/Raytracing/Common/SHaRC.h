@@ -17,6 +17,8 @@
 
 namespace Pass
 {
+	namespace Utility { class Atmosphere; } // [remake] E2
+
 	class SHaRC : public RenderPass, ITLASUpdateListener
 	{		
 		static constexpr uint RESOLVE_LINEAR_BLOCK_SIZE = 256;
@@ -51,6 +53,8 @@ namespace Pass
 		nvrhi::BufferHandle m_ResolveBuffer;
 
 		SceneTLAS* m_SceneTLAS;
+		Utility::Atmosphere* m_Atmosphere = nullptr; // [remake] E2: atmosphere LUTs, same as PathTracing
+		bool m_RemakePipeline = false;                // [remake] E2: update pass runs RemakePathTracing.hlsl
 
 		eastl::vector<ShaderDefine> m_Defines;
 		bool m_UseRayQuery = true;  // Backend snapshot used by the current layout/pipeline (see Renderer::UseRayQuery)
@@ -68,7 +72,7 @@ namespace Pass
 
 	public:
 		void SceneTexturesChanged() override { m_BindingSetDirty.fill(true); }
-		SHaRC(Renderer* renderer, SceneTLAS* sceneTLAS);
+		SHaRC(Renderer* renderer, SceneTLAS* sceneTLAS, Utility::Atmosphere* atmosphere = nullptr);
 
 		void OnTLASResized([[maybe_unused]] TopLevelAS& tlas) override
 		{

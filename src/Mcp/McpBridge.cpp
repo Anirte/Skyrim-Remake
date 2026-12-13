@@ -1,4 +1,5 @@
 #include "Mcp/McpBridge.h"
+#include "Mcp/McpNpcTools.h"
 
 #include "DeveloperSettings.h"
 #include "Scene.h"
@@ -14,6 +15,8 @@
 #include "Pass/Raytracing/PathTracing.h"
 
 #include "Types/RE/RE.h"
+#include "Core/Mesh/BaseMesh.h"
+#include "Core/Material/Skyrim/LightingMaterial.h"
 
 #if defined(SKYRIM)
 
@@ -27,6 +30,10 @@
 
 namespace
 {
+
+	// [remake] Shared camera / Havok / string helpers now live in McpNpc (McpNpcTools.cpp).
+	using namespace McpNpc;
+
 	std::string JoinArgs(const std::vector<std::string>& a_args, std::size_t a_from = 0)
 	{
 		std::string result;
@@ -39,16 +46,10 @@ namespace
 		return result;
 	}
 
-	std::string SafeCString(const char* a_text)
-	{
-		return a_text ? std::string(a_text) : std::string();
-	}
-
 	// MCP-side gameplay pause (bridge "pause" command). Independent of PerfMenu's own pause: the
 	// engine keeps rendering frames, only the simulation freezes, so the idle/vanity camera cannot
 	// kick in while an automated session is not testing anything.
 	bool g_mcpPaused = false;
-
 	// Telemetry for the survival-prompt auto-answer, so an automated run can tell whether the dialog
 	// ever appeared and how it was resolved.
 	std::string g_lastSurvivalAnswer;
@@ -77,176 +78,12 @@ namespace
 		g_mcpPaused = false;
 	}
 
-	// The engine counts PlayerCamera::idleTimer down while the player stands still and then switches
-	// to the orbiting vanity camera. Resetting the countdown every bridge tick keeps the normal view.
-	void ResetIdleCameraTimer()
-	{
-		if (auto* camera = RE::PlayerCamera::GetSingleton()) {
-			camera->GetRuntimeData2().idleTimer = 0.0f;
-			camera->GetRuntimeData2().allowAutoVanityMode = false;
-		}
-	}
-
 	// ---------------------------------------------------------------------------
 	// Camera aiming helpers (scan_refs / look_at).
 	//
 	// Convention (matches the render adapter, see Utils/Adapter.cpp): the columns of
 	// NiCamera::world.rotate are [forward, up, right], so forward = column0.
 	// yawDeg is the compass heading of the view: 0 = +Y (north), +90 = +X (east);
-	// pitchDeg > 0 looks up.
-	constexpr float kPi = 3.14159265358979f;
-
-	float WrapDeg180(float a_deg)
-	{
-		while (a_deg > 180.0f) a_deg -= 360.0f;
-		while (a_deg < -180.0f) a_deg += 360.0f;
-		return a_deg;
-	}
-
-	RE::NiPoint3 CameraForward()
-	{
-		if (auto* camera = RE::Main::WorldRootCamera()) {
-			const auto& r = camera->world.rotate;
-			return RE::NiPoint3(r.entry[0][0], r.entry[1][0], r.entry[2][0]);
-		}
-		return RE::NiPoint3(0.0f, 1.0f, 0.0f);
-	}
-
-	RE::NiPoint3 CameraPosition()
-	{
-		if (auto* camera = RE::Main::WorldRootCamera()) {
-			return camera->world.translate;
-		}
-		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-			return player->GetPosition();
-		}
-		return RE::NiPoint3();
-	}
-
-	void AimAngles(const RE::NiPoint3& a_from, const RE::NiPoint3& a_to, float& a_yawDeg, float& a_pitchDeg)
-	{
-		const RE::NiPoint3 d = a_to - a_from;
-		const float horiz = std::sqrt(d.x * d.x + d.y * d.y);
-		a_yawDeg = std::atan2(d.x, d.y) * 180.0f / kPi;
-		a_pitchDeg = std::atan2(d.z, horiz) * 180.0f / kPi;
-	}
-
-	// CPU visibility helpers (scan_refs / scan_water): terrain height + Havok LOS pick.
-
-	bool IsUnderground(const RE::NiPoint3& a_point)
-	{
-		auto* tes = RE::TES::GetSingleton();
-		if (!tes) {
-			return false;
-		}
-		float landZ = 0.0f;
-		if (tes->GetLandHeight(a_point, landZ)) {
-			return a_point.z < landZ - 2.0f;
-		}
-		return false;
-	}
-
-	bool HasLineOfSightFromCamera(const RE::NiPoint3& a_camPos, const RE::NiPoint3& a_target)
-	{
-		auto* player = RE::PlayerCharacter::GetSingleton();
-		auto* cell = player ? player->GetParentCell() : nullptr;
-		auto* world = cell ? cell->GetbhkWorld() : nullptr;
-		if (!world) {
-			return true;
-		}
-
-		RE::NiPoint3 dir = a_target - a_camPos;
-		const float len = dir.Length();
-		if (len < 40.0f) {
-			return true;
-		}
-		dir *= 1.0f / len;
-
-		auto* hkp = world->GetWorld2();
-		if (!hkp) {
-			return true;
-		}
-
-		const float scale = RE::bhkWorld::GetWorldScale();
-		const RE::NiPoint3 from = a_camPos + dir * 20.0f;
-		const RE::NiPoint3 fromHk = from * scale;
-		const RE::NiPoint3 toHk = a_target * scale;
-
-		RE::bhkPickData pick;
-		pick.rayInput.from = RE::hkVector4(fromHk);
-		pick.rayInput.to = RE::hkVector4(toHk);
-		pick.ray = RE::hkVector4(toHk - fromHk);
-		pick.rayInput.enableShapeCollectionFilter = false;
-		{
-			RE::BSReadLockGuard lock(world->worldLock);
-			hkp->CastRay(pick.rayInput, pick.rayOutput);
-		}
-
-		return !pick.rayOutput.HasHit() || pick.rayOutput.hitFraction >= 0.94f;
-	}
-
-	// Native camera aiming: set actor heading/looking AND the active camera state.
-	// Do NOT overwrite WorldRootCamera->local.rotate here: the parent camera node already
-	// carries the actor/camera-state rotation, so writing local.rotate doubles the angles.
-	std::vector<std::string> LookAt(float a_yawDeg, float a_pitchDeg)
-	{
-		ResetIdleCameraTimer();
-		a_yawDeg = WrapDeg180(a_yawDeg);
-		a_pitchDeg = std::clamp(a_pitchDeg, -85.0f, 85.0f);
-
-		const float yawRad = a_yawDeg * kPi / 180.0f;
-		const float pitchRad = a_pitchDeg * kPi / 180.0f;
-
-		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
-			player->SetHeading(yawRad);
-			player->SetLooking(-pitchRad);
-		}
-		if (auto* cam = RE::PlayerCamera::GetSingleton()) {
-			cam->GetRuntimeData2().yaw = yawRad;
-			if (cam->currentState) {
-				if (cam->currentState->id == RE::CameraState::kFirstPerson) {
-					auto* fps = static_cast<RE::FirstPersonState*>(cam->currentState.get());
-					fps->sittingRotation = 0.0f;
-				} else if (cam->currentState->id == RE::CameraState::kThirdPerson) {
-					auto* tps = static_cast<RE::ThirdPersonState*>(cam->currentState.get());
-					tps->targetYaw = yawRad;
-					tps->currentYaw = yawRad;
-					tps->freeRotation = RE::NiPoint2(0.0f, -pitchRad);
-				}
-			}
-		}
-
-		return {
-			std::format("yawDeg={:.2f}", a_yawDeg),
-			std::format("pitchDeg={:.2f}", a_pitchDeg),
-			std::format("yawRad={:.4f}", yawRad),
-			std::format("pitchRad={:.4f}", pitchRad),
-			"method=native (actor+PlayerCamera)",
-		};
-	}
-
-	// ---------------------------------------------------------------------------
-	// Message-box auto-answer (the "Survival Mode?" prompt blocks unattended save loads).
-	//
-	// Skyrim consumes the keyboard in DirectInput/raw input, so the WM_KEYDOWN messages posted by the
-	// `key`/`dismiss_popups` commands never reach the game — only the Scaleform menu sees its own
-	// input. So answer the dialog from the inside instead: CommonLibSSE-NG exposes the engine's
-	// message-box queue, and MessageBoxMenu::SelectOption pops the current message, hides the menu
-	// and runs the dialog's own IMessageBoxCallback — exactly what a click on the button does.
-	//
-	// Encoding caveat: the dialog strings come back in the ANSI codepage of the game's UI language
-	// (CP1251 for the Russian localisation), while this source file is UTF-8 and the project compiles
-	// without /utf-8. A literal Cyrillic string here is therefore not guaranteed to be in either
-	// encoding, so every pattern below is spelled out as explicit bytes for both encodings.
-	std::string ToLowerCopy(std::string_view a_text)
-	{
-		std::string result;
-		result.reserve(a_text.size());
-		for (const char ch : a_text) {
-			result.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + 32) : ch);
-		}
-		return result;
-	}
 
 	// "survival" in English, plus "выживан" in the two encodings the dialog can arrive in.
 	bool IsSurvivalPrompt(const std::string& a_lowerBody)
@@ -285,40 +122,76 @@ namespace
 		return false;
 	}
 
-	// Answers the survival-mode prompt with "No". Returns what happened, or an empty string when the
-	// dialog on screen is not the survival prompt (never auto-click a foreign message box). The
-	// vanilla prompt is [Yes, No], so if the decline label is not recognised (another UI language)
-	// the last button is taken — for this dialog the right-hand button is always the refusal.
-	std::string AutoAnswerSurvivalPrompt()
+	// "ok" / "yes" in English and in the two encodings the Russian UI can deliver.
+	bool IsAcknowledgeLabel(const std::string& a_lowerLabel)
+	{
+		static constexpr std::string_view kLabels[] = {
+			"ok"sv,
+			"okay"sv,
+			"yes"sv,
+			"accept"sv,
+			"continue"sv,
+			"\xee\xea"sv,                                   // CP1251 "ок"
+			"\xd0\xbe\xd0\xba"sv,                           // UTF-8 "ок"
+			"\xe4\xe0"sv,                                   // CP1251 "да"
+			"\xd0\xb4\xd0\xb0"sv,                           // UTF-8 "да"
+		};
+		for (const auto& label : kLabels) {
+			if (a_lowerLabel == label) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	// Answers whatever message box is currently on screen: decline first ("No"), then an
+	// acknowledge button ("OK"), then the last (right-hand) button. An open modal dialog blocks every
+	// automated probe and screenshot, so the bridge never leaves one unanswered. Returns what was
+	// done, or an empty string when no message box is open.
+	std::string AutoAnswerAnyMessageBox()
 	{
 		auto* data = RE::MessageBoxMenu::GetCurrentMessageBoxData();
 		if (!data) {
 			return {};
 		}
 
-		const std::string lowerBody = ToLowerCopy(SafeCString(data->bodyText.c_str()));
-		if (!IsSurvivalPrompt(lowerBody)) {
-			return {};
-		}
-
 		const auto count = static_cast<std::int32_t>(data->buttonText.size());
 		if (count <= 0) {
-			return std::format("survival prompt has no buttons");
+			RE::MessageBoxMenu::SelectOption(0);
+			return std::format("message box without buttons, forced option 0");
 		}
 
-		std::int32_t chosen = count - 1;  // fallback: right-hand button
-		const char* how = "last button";
+		std::int32_t chosen = -1;
+		const char* how = "";
 		for (std::int32_t index = 0; index < count; ++index) {
 			const auto& button = data->buttonText[static_cast<std::size_t>(index)];
 			if (IsDeclineLabel(ToLowerCopy(SafeCString(button.c_str())))) {
 				chosen = index;
-				how = "decline label";
+				how = "decline";
 				break;
 			}
 		}
+		if (chosen < 0) {
+			for (std::int32_t index = 0; index < count; ++index) {
+				const auto& button = data->buttonText[static_cast<std::size_t>(index)];
+				if (IsAcknowledgeLabel(ToLowerCopy(SafeCString(button.c_str())))) {
+					chosen = index;
+					how = "acknowledge";
+					break;
+				}
+			}
+		}
+		if (chosen < 0) {
+			chosen = count - 1;  // fallback: right-hand button
+			how = "last button";
+		}
 
+		std::string body = SafeCString(data->bodyText.c_str());
+		if (body.size() > 60) {
+			body.resize(60);
+		}
 		RE::MessageBoxMenu::SelectOption(chosen);
-		return std::format("answered button {} of {} as {}", chosen, count, how);
+		return std::format("answered button {} of {} as {} body='{}'", chosen, count, how, body);
 	}
 }
 
@@ -326,6 +199,14 @@ McpBridge& McpBridge::Get()
 {
 	static McpBridge instance;
 	return instance;
+}
+
+McpBridge::~McpBridge()
+{
+	// [remake] Stop and join the polling thread before the static instance dies.
+	m_Stop = true;
+	if (m_Worker.joinable())
+		m_Worker.join();
 }
 
 void McpBridge::Initialize()
@@ -413,16 +294,19 @@ void McpBridge::TickOnMainThread()
 
 	ResetIdleCameraTimer();
 
+	// [remake] Finish an npc_* shot whose teleport moved the camera this tick.
+	McpNpc::TickDeferredAim();
+
 	// Never hold the MCP pause across a loading screen or the main menu (same rule as PerfMenu).
 	if (g_mcpPaused && IsInMenuOrLoading()) {
 		ReleaseMcpPause();
 	}
 
-	// The survival-mode dialog appears while a save is loading and blocks the game for unattended
-	// runs, so refuse it as soon as the bridge sees it.
+	// Any modal message box (survival mode, missing plugins, script warnings) blocks the game for
+	// unattended runs, so answer it as soon as the bridge sees it.
 	if (DeveloperSettings::Get().mcpAutoAnswerSurvival) {
-		if (const auto answer = AutoAnswerSurvivalPrompt(); !answer.empty()) {
-			logger::info("[MCP] survival prompt: {}", answer);
+		if (const auto answer = AutoAnswerAnyMessageBox(); !answer.empty()) {
+			logger::info("[MCP] message box: {}", answer);
 			g_lastSurvivalAnswer = answer;
 			g_survivalAnswers++;
 		}
@@ -917,6 +801,16 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 		WriteResponse(a_commandPath, true, lines);
 		return;
 	}
+	// [remake] All npc_* commands live in McpNpcTools.cpp. The dispatcher answers only for the names
+	// it owns, so this table stays free of appearance code and the key=value output contract is kept.
+	{
+		bool npcOk = false;
+		std::vector<std::string> npcLines;
+		if (McpNpc::HandleNpcCommand(a_name, a_args, npcOk, npcLines)) {
+			WriteResponse(a_commandPath, npcOk, npcLines);
+			return;
+		}
+	}
 
 	if (a_name == "scan_water") {
 		const float radius = a_args.empty() ? 3000.0f : static_cast<float>(std::atof(a_args.front().c_str()));
@@ -1200,21 +1094,9 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 		// Scaleform menus. Answer a message box through its own button callback instead (decline
 		// label first, else the last/right button — Enter would activate the *default* button, which
 		// for the survival prompt is "Yes"). Non-message-box dialogs still get the posted Enter.
-		if (auto* messageData = RE::MessageBoxMenu::GetCurrentMessageBoxData()) {
-			const auto count = static_cast<std::int32_t>(messageData->buttonText.size());
-			std::int32_t chosen = count > 0 ? count - 1 : 0;
-			for (std::int32_t index = 0; index < count; ++index) {
-				const auto& button = messageData->buttonText[static_cast<std::size_t>(index)];
-				if (IsDeclineLabel(ToLowerCopy(SafeCString(button.c_str())))) {
-					chosen = index;
-					break;
-				}
-			}
-			if (count > 0) {
-				RE::MessageBoxMenu::SelectOption(chosen);
-				WriteResponse(a_commandPath, true, { std::format("dismissed=messagebox button {} of {}", chosen, count) });
-				return;
-			}
+		if (const auto answer = AutoAnswerAnyMessageBox(); !answer.empty()) {
+			WriteResponse(a_commandPath, true, { "dismissed=messagebox", answer });
+			return;
 		}
 		postKey(VK_RETURN);
 		WriteResponse(a_commandPath, true, { "dismissed=enter" });
@@ -1369,6 +1251,14 @@ McpBridge& McpBridge::Get()
 {
 	static McpBridge instance;
 	return instance;
+}
+
+McpBridge::~McpBridge()
+{
+	// [remake] The stub never starts m_Worker, but keep the join guard for symmetry.
+	m_Stop = true;
+	if (m_Worker.joinable())
+		m_Worker.join();
 }
 
 void McpBridge::Initialize()

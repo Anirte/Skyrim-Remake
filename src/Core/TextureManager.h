@@ -39,6 +39,8 @@ struct TextureManager
 	TextureManager();
 	uint64_t GetFakeDoubledVRAMUsage();
 	eastl::shared_ptr<DescriptorHandle> GetDescriptor(RE::BSGraphics::Texture* texture, TextureType textureType = TextureType::Standard);
+	// [remake] Reverse lookup used by the GPU OMM baker (alpha source of a material texture).
+	nvrhi::ITexture* GetTextureByDescriptor(DescriptorIndex index);
 	void ReleaseTexture(RE::BSGraphics::Texture* texture);
 	void ProcessPendingReleases(uint64_t completedFence, uint64_t lastSubmittedFence);
 

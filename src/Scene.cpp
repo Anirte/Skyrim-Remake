@@ -208,11 +208,10 @@ void Scene::UpdateMode(Mode mode)
 		auto instanceLightCulling = eastl::make_unique<Pass::InstanceLightCulling>(renderer);
 
 		auto atmosphere = eastl::make_unique<Pass::Utility::Atmosphere>(renderer);
-		auto sharc = eastl::make_unique<Pass::SHaRC>(renderer, tlasPtr);
+		auto sharc = eastl::make_unique<Pass::SHaRC>(renderer, tlasPtr, atmosphere.get()); // [remake] E2: sky LUTs for the SHaRC update pass
 		auto* sharcPtr = sharc.get();
 
 		auto ptPass = eastl::make_unique<Pass::PathTracing>(renderer, tlasPtr, sharcPtr, atmosphere.get());
-		auto restirGI = eastl::make_unique<Pass::Raytracing::ReSTIRGIPass>(renderer, tlasPtr);
 		auto postProcess = eastl::make_unique<Pass::Utility::PostProcess>(renderer, Mode::PathTracing, tlasPtr);
 		auto nrdReblurPass = eastl::make_unique<Pass::NRD::NRDIntegration>(renderer, nrd::Denoiser::REBLUR_DIFFUSE_SPECULAR, Mode::PathTracing);
 		auto nrdRelaxPass = eastl::make_unique<Pass::NRD::NRDIntegration>(renderer, nrd::Denoiser::RELAX_DIFFUSE_SPECULAR, Mode::PathTracing);
@@ -228,7 +227,11 @@ void Scene::UpdateMode(Mode mode)
 		renderGraph->AddNode({ true, "Atmosphere", eastl::move(atmosphere) });
 		renderGraph->AddNode({ true, "SHaRC", eastl::move(sharc) });
 		renderGraph->AddNode({ true, "PathTracing", eastl::move(ptPass) });
-		renderGraph->AddNode({ true, "ReSTIRGI", eastl::move(restirGI) });
+		// [remake] The legacy graph owns ReSTIRGI regardless of its Enabled setting.
+		if (!m_Settings.GeneralSettings.RemakePipeline) { // [remake]
+			auto restirGI = eastl::make_unique<Pass::Raytracing::ReSTIRGIPass>(renderer, tlasPtr);
+			renderGraph->AddNode({ true, "ReSTIRGI", eastl::move(restirGI) });
+		}
 		renderGraph->AddNode({ true, "Post Process", eastl::move(postProcess) });
 		renderGraph->AddNode({ true, "NRD Reblur Radiance", eastl::move(nrdReblurPass) });
 		renderGraph->AddNode({ true, "NRD Relax Radiance", eastl::move(nrdRelaxPass) });
@@ -536,9 +539,23 @@ void Scene::UpdateCameraData() const
 	m_CameraData->RenderSize = renderer->GetDynamicResolution();
 
 #if defined(SKYRIM)
-	// Used by water FlowMap
-	if (g_Time)
-		m_CameraData->Time = *g_Time;
+	// [remake] Report the engine clock once while using the monotonic clock below.
+	static bool s_loggedCameraTime = false;
+	if (!s_loggedCameraTime) {
+		logger::info("[CameraTime] using monotonic steady_clock (g_Time={} val={:.3f})", fmt::ptr(g_Time), g_Time ? *g_Time : -1.0f);
+		s_loggedCameraTime = true;
+	}
+	// [remake] Use one monotonic, unpaused clock; engine time can stall or jump backwards.
+	static auto s_lastTick = std::chrono::steady_clock::now();
+	static double s_simTime = 0.0;
+	const auto now = std::chrono::steady_clock::now();
+	// [remake] Limit animation time jumps after a long frame or pause.
+	const double dt = std::min(std::chrono::duration<double>(now - s_lastTick).count(), static_cast<double>(0.033f));
+	s_lastTick = now;
+	const auto* ui = RE::UI::GetSingleton();
+	if (!(ui && ui->numPausesGame > 0))
+		s_simTime += dt;
+	m_CameraData->Time = static_cast<float>(s_simTime);
 #elif defined(FALLOUT4)
 	const auto& shaderState = Util::Adapter::GetShaderManagerState();
 	m_CameraData->Time = *reinterpret_cast<const float*>(reinterpret_cast<const std::uint8_t*>(&shaderState) + 0x28);
@@ -956,7 +973,8 @@ void Scene::ApplyPendingSettings()
 	// alive and pipeline/layout handles are reference counted by nvrhi, so there is
 	// nothing to wait for. Waiting there only added a full GPU stall to every
 	// Reblur <-> Relax switch.
-	const bool gpuResourcesChanged = modeChanged ||
+	const bool remakeChanged = settings.GeneralSettings.RemakePipeline != previousSettings.GeneralSettings.RemakePipeline; // [remake]
+	const bool gpuResourcesChanged = modeChanged || remakeChanged || // [remake]
 		settings.AdvancedSettings.StablePlanes != previousSettings.AdvancedSettings.StablePlanes ||
 		settings.ReSTIRGI.Enabled != previousSettings.ReSTIRGI.Enabled ||
 		settings.SHaRCSettings.Enabled != previousSettings.SHaRCSettings.Enabled ||
@@ -977,7 +995,8 @@ void Scene::ApplyPendingSettings()
 			magic_enum::enum_name(settings.GeneralSettings.Denoiser));
 	}
 
-	if (modeChanged) {
+	const bool remakeGraphChanged = currentMode == Mode::PathTracing && remakeChanged; // [remake]
+	if (modeChanged || remakeGraphChanged) { // [remake]
 		ScopedTimer timer{ "Scene::UpdateMode", 50.0f };
 		UpdateMode(currentMode);
 	}

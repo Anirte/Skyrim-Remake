@@ -23,6 +23,13 @@ public:
 
 	bool IsUpdatable() const override { return true; }
 
+	TreeAnimMesh* AsTreeAnimMesh() override { return this; }
+
 	void Update(nvrhi::ICommandList* commandList) override;
 	void CollectOwnedBuffers(OwnedBufferStats& stats) const override;
+
+	// [remake] VertexAnimation writes m_LiveVertexBuffer and m_PrevPositionBuffer as UAVs; the
+	// pass brackets its dispatch with these transitions because both buffers are read as
+	// ShaderResource / AccelStructBuildInput elsewhere in the frame.
+	void SetAnimationBufferStates(nvrhi::ICommandList* commandList, bool writing);
 };

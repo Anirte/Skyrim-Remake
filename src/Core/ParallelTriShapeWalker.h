@@ -9,9 +9,24 @@
 #include <eastl/unordered_map.h>
 #include <eastl/utility.h>
 #include <memory>
+#include <atomic>
 
 class BaseMesh;
 class SceneGraph;
+
+// [remake] TreeDiag: shared, budgeted log counter for bare pine tri-shapes.
+// Defined in ParallelTriShapeWalker.cpp and reused by SceneGraph phases B/C.
+extern std::atomic<int> g_treeDiagCount;
+extern std::atomic<int> g_treeDiagSkinned;
+extern std::atomic<int> g_treeDiagUpdate;
+extern std::atomic<int> g_treeDiagTlas;
+// [remake] TreeSteady: master gate for the load-time TreeDiag stages; armed by the steady-state probe capture.
+extern std::atomic<bool> g_treeDiagEnabled;
+
+// [remake] TreeDiag: true when the shape belongs to a vanilla pine master
+// (editor id / nif path / shape name contains "TreePine", case-insensitive).
+bool IsTreePineDiagTarget(RE::TESObjectREFR* a_refr, RE::BSTriShape* a_bsTriShape);
+bool IsTreePineDiagName(const char* a_name);
 
 class ParallelTriShapeWalker
 {

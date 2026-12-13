@@ -15,6 +15,8 @@ namespace LightFlags
 	static const uint16_t ISL = (1 << 0);
 	static const uint16_t LinearLight = (1 << 1);
 	static const uint16_t Active = (1 << 2);
+	static const uint16_t Remote = (1 << 4);
+	static const uint16_t SkyPortal = (1 << 3); // Pad stores outward azimuth, or 4 for a skylight.
 }
 
 INTEROP_DATA_STRUCT(Light, 16)

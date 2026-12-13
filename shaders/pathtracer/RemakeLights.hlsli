@@ -3,7 +3,7 @@
 
 // [remake] E2 - local lights (point, spot, ISL, RIS sampling)
 // Requires: Lights (t3), InstanceLightList (t12), Raytracing, Features,
-// TraceShadow / OffsetRay / Surface / TraceShadow from the parent shader,
+// TraceShadow / OffsetRayOut / Surface from the parent shader,
 // SpecularGGX / MultiscatterCompensation from RemakeBSDF.hlsli.
 
 // ISLCommon::ScaledUnitsSq = Scale(0.8) * MetresToUnits(70)^2
@@ -11,7 +11,7 @@ static const float kISLScaledUnitsSq = 3920.0f;
 
 // Irradiance (already includes NoL-free light emission; caller multiplies NoL).
 // Returns 0 for inactive/out-of-range/backfacing lights.
-float3 LocalLightIrradiance(Light l, float3 posWS, float3 N, out float3 L, out float dist)
+float3 LocalLightIrradiance(Light l, float3 posWS, float3 N, inout Rng rng, out float3 L, out float dist)
 {
     L = float3(0.0f, 0.0f, 1.0f);
     dist = 0.0f;
@@ -19,7 +19,25 @@ float3 LocalLightIrradiance(Light l, float3 posWS, float3 N, out float3 L, out f
     if ((l.Flags & LightFlags::Active) == 0u)
         return 0.0f;
 
-    const float3 toLight = l.Position - posWS;
+    float3 toLight = l.Position - posWS;
+    const bool portal = Atmosphere.PortalCount > 0u && (l.Flags & LightFlags::SkyPortal) != 0u;
+    float3 outward = 0.0;
+    float aperture = 0.0;
+    if (portal)
+    {
+        // A window marker has no mesh extents. Approximate a one-sided disk
+        // in the wall plane. Both light paths reuse this visibility sample.
+        outward = l.Pad > 3.5 ? float3(0,0,1) : float3(cos(l.Pad),sin(l.Pad),0);
+        float planeDist = dot(toLight, outward);
+        if (planeDist <= 0.0) return 0.0;
+        aperture = clamp(float(l.Radius)*0.065, 24.0, 48.0);
+        float3 T, B;
+        MakeONB(outward,T,B);
+        float2 xi = NextFloat2(rng);
+        float sn, cs;
+        sincos(2.0*PI*xi.y,sn,cs);
+        toLight += aperture*sqrt(xi.x)*(T*cs+B*sn);
+    }
     const float distSq = dot(toLight, toLight);
     dist = sqrt(distSq);
     const float radius = max((float)l.Radius, 1e-3f);
@@ -30,12 +48,20 @@ float3 LocalLightIrradiance(Light l, float3 posWS, float3 N, out float3 L, out f
     if (dot(N, L) <= 0.0f)
         return 0.0f;
 
+    if (Atmosphere.WindowSide != 0u)
+    {
+        // A light in the other cell is reachable only through the aperture.
+        bool crosses = WindowInterval(posWS,L,dist).y > 0.0;
+        bool remoteLight = (l.Flags & LightFlags::Remote) != 0u;
+        if ((remoteLight != gRemoteSide) != crosses) return 0.0;
+    }
+
     // Cone falloff for spot lights.
     float spot = 1.0f;
     if (l.Type == LightType::Spot)
     {
         const float cosAngle = dot(-L, l.Direction);
-        if (cosAngle <= l.CosOuterAngle)
+        if (!portal && cosAngle <= l.CosOuterAngle)
             return 0.0f;
         spot = smoothstep(l.CosOuterAngle, max(l.CosInnerAngle, l.CosOuterAngle + 1e-4f), cosAngle);
     }
@@ -63,6 +89,17 @@ float3 LocalLightIrradiance(Light l, float3 posWS, float3 N, out float3 L, out f
     col = ToWorking(col);
 
     float3 irr = col * max(l.Fade, 0.0f) * Raytracing.Point * Features.LinearLighting.pointLightMult * atten * spot;
+    if (portal)
+    {
+        // The daylight fill is replaced by projected sky radiance. Keep the
+        // directional sun and lunar beams, with the same shadow ray as the sky.
+        if (Atmosphere.SunDirection.z > 0.0 && dot(outward,Atmosphere.SunDirection) <= 0.28)
+            irr = 0.0;
+        float window = smoothstep(0.0,1.0,(radius-dist)*l.FadeZone);
+        float solidAngle = min(2.0*PI, PI*aperture*aperture*max(dot(outward,L),0.0)/distSq);
+        float3 sky = AtmosphereSkyView.SampleLevel(AtmosphereSkyViewSampler,DirToSkyViewUV(L),0).rgb;
+        irr += sky * (Raytracing.Sky * solidAngle * window);
+    }
     if (any(!isfinite(irr)))
         return 0.0f;
     return irr;
@@ -82,8 +119,6 @@ void SampleLocalLightsRIS(in Surface s, in Instance inst, float3 V, inout Rng rn
         return;
 
     const uint base = (uint)inst.LightData.LightOffset;
-    const float NoV = max(dot(s.Normal, V), 1e-4f);
-    const float3 kd = s.DiffuseAlbedo * (1.0f - s.Metallic);
 
     float wSum = 0.0f;
     float chosenW = 0.0f;
@@ -101,7 +136,7 @@ void SampleLocalLightsRIS(in Surface s, in Instance inst, float3 V, inout Rng rn
         const Light l = Lights[NonUniformResourceIndex(lightIdx)];
         float3 L;
         float dist;
-        const float3 irr = LocalLightIrradiance(l, s.Position, s.Normal, L, dist);
+        const float3 irr = LocalLightIrradiance(l, s.Position, s.Normal, rng, L, dist);
         if (!any(irr > 0.0f))
             continue;
 
@@ -130,20 +165,19 @@ void SampleLocalLightsRIS(in Surface s, in Instance inst, float3 V, inout Rng rn
 
     // One shadow ray for the selected light only (1 ray per pixel budget).
     const float tMax = max(chosenDist - 2.0f, 0.1f);
-    const float vis = TraceShadow(OffsetRay(s.Position, s.FaceNormal, chosenDir), chosenDir, tMax);
+    const float vis = TraceShadow(OffsetRayOut(s.Position, s.FaceNormal), chosenDir, tMax);
     if (vis <= 0.0f)
         return;
 
     const float risWeight = wSum / max(chosenW, 1e-7f);
     const float NoL = max(dot(s.Normal, chosenDir), 0.0f);
-    const float3 H = normalize(V + chosenDir);
-    const float NoH = max(dot(s.Normal, H), 0.0f);
-    const float VoH = max(dot(V, H), 0.0f);
 
-    outDiff = (kd / PI) * chosenIrr * NoL * vis * risWeight;
-    float3 fs = SpecularGGX(NoV, NoL, NoH, VoH, s.F0, s.Roughness);
-    fs = MultiscatterCompensation(fs, s.F0, NoV, NoL, s.Roughness);
-    outSpec = fs * chosenIrr * NoL * vis * risWeight;
+    // [remake] E2 same BSDF entry point as the analytic lights, so coat/fuzz show
+    // up in lamp highlights too.
+    float3 fDiff, fSpec;
+    EvalSurfaceDirect(s, V, chosenDir, fDiff, fSpec);
+    outDiff = fDiff * chosenIrr * NoL * vis * risWeight;
+    outSpec = fSpec * chosenIrr * NoL * vis * risWeight;
     outHitDist = chosenDist;
 }
 
@@ -173,7 +207,7 @@ float3 EvalBounceLocalLightsRIS(in Surface s2, in Instance inst2, inout Rng rng)
         const Light l = Lights[NonUniformResourceIndex(lightIdx)];
         float3 L;
         float dist;
-        const float3 irr = LocalLightIrradiance(l, s2.Position, s2.Normal, L, dist);
+        const float3 irr = LocalLightIrradiance(l, s2.Position, s2.Normal, rng, L, dist);
         if (!any(irr > 0.0f))
             continue;
 
@@ -199,7 +233,7 @@ float3 EvalBounceLocalLightsRIS(in Surface s2, in Instance inst2, inout Rng rng)
         return 0.0f;
 
     const float tMax = max(chosenDist - 2.0f, 0.1f);
-    const float vis = TraceShadow(OffsetRay(s2.Position, s2.FaceNormal, chosenDir), chosenDir, tMax);
+    const float vis = TraceShadow(OffsetRayOut(s2.Position, s2.FaceNormal), chosenDir, tMax);
     if (vis <= 0.0f)
         return 0.0f;
 

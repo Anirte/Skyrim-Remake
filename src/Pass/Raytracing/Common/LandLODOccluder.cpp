@@ -35,6 +35,11 @@ namespace Pass
 
 		winrt::com_ptr<IDxcBlob> shaderBlob;
 		ShaderUtils::CompileShader(shaderBlob, L"data/shaders/old/LandLODOccluder.hlsl", {}, ShaderStage::Compute);
+		if (!shaderBlob) {
+			// [remake] pipeline creation used to fail silently
+			logger::error("LandLODOccluder::CreatePipeline - failed to compile 'shaderBlob'");
+			return;
+		}
 		m_ComputeShader = device->createShader({ nvrhi::ShaderType::Compute, "", "Main" }, shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize());
 
 		if (!m_ComputeShader)
@@ -49,12 +54,18 @@ namespace Pass
 			.addBindingLayout(sceneGraph->GetVertexWriteDescriptors()->m_Layout);
 
 		m_ComputePipeline = device->createComputePipeline(pipelineDesc);
+		if (!m_ComputePipeline)
+			logger::error("LandLODOccluder::CreatePipeline - failed to create the compute pipeline");  // [remake]
 	}
 
 	bool LandLODOccluder::PrepareResources(nvrhi::ICommandList* commandList, uint32_t& numMeshes, uint32_t& numVertices)
 	{
-		auto& updates = Scene::GetSingleton()->GetSceneGraph()->GetLandLODMeshUpdates();
-		for (auto& [mesh, update] : updates) {
+		// [remake] Drain the pending updates under SceneGraph's lock: the writers run inside the
+		// Phase B ParallelFor, this pass runs on the render thread.
+		eastl::vector<LandLODUpdate> updates;
+		Scene::GetSingleton()->GetSceneGraph()->ConsumeLandLODUpdates(updates);
+
+		for (const auto& update : updates) {
 			m_VertexUpdateData[numMeshes++] = update;
 
 			numVertices = std::max(numVertices, update.VertexCount);
@@ -64,7 +75,6 @@ namespace Pass
 				break;
 			}
 		}
-		updates.clear();
 
 		if (numMeshes == 0)
 			return false;
@@ -93,6 +103,10 @@ namespace Pass
 
 	void LandLODOccluder::Execute(nvrhi::ICommandList* commandList)
 	{
+
+		// [remake] CreatePipeline() logs and bails out when the pipeline is missing.
+		if (!m_ComputePipeline)
+			return;
 		CheckBindings();
 
 		uint32_t numMeshes = 0;

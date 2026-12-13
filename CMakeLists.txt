@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 4.1)
 cmake_policy(SET CMP0116 NEW)
 set(CMAKE_POLICY_WARNING_CMP0116 OFF)
 
@@ -109,6 +109,37 @@ include(NRD)
 
 # RTXDI library (ReSTIR DI / GI / PT)
 include(RTXDI)
+
+# NVIDIA OMM SDK: pinned by extern/OMM's git submodule revision. Initialize
+# its nested submodules too (git submodule update --init --recursive).
+# Embed DXIL for the GPU baker; ShaderMake supplies DXC during configuration.
+set(OMM_BUILD_BENCHMARK OFF)
+set(OMM_BUILD_VIEWER OFF)
+set(OMM_ENABLE_TESTS OFF)
+set(OMM_ENABLE_GPU_TESTS OFF)
+# [remake] Build the NVIDIA OMM <-> NVRHI integration layer so the GPU baker can
+# dispatch through our existing nvrhi_d3d12 device (Milestone 2B).
+set(OMM_INTEGRATION_LAYER_NVRHI ON)
+set(OMM_BUILD_OMM_GPU_NVRHI ON)
+set(OMM_STATIC_LIBRARY ON)
+set(OMM_ENABLE_PRECOMPILED_SHADERS_DXIL ON)
+set(OMM_ENABLE_PRECOMPILED_SHADERS_SPIRV OFF)
+set(OMM_LIB_INSTALL OFF)
+set(OMM_LIB_TARGET_NAME omm-lib)
+add_subdirectory(extern/OMM EXCLUDE_FROM_ALL)
+# The parent enables /W4 /WX globally; upstream OMM emits warnings at /W4.
+# Keep its warnings visible without treating them as errors for this target.
+if(MSVC)
+    target_compile_options(omm-lib PRIVATE /WX-)
+    # [remake] same reason as omm-lib: the integration layer is upstream code at /W4.
+    if(TARGET omm-gpu-nvrhi)
+        target_compile_options(omm-gpu-nvrhi PRIVATE /WX-)
+    endif()
+endif()
+target_link_libraries(${PROJECT_NAME} PRIVATE omm-lib)
+if(TARGET omm-gpu-nvrhi) # [remake] GPU OMM baker (omm::GpuBakeNvrhi)
+    target_link_libraries(${PROJECT_NAME} PRIVATE omm-gpu-nvrhi)
+endif()
 
 target_compile_definitions(
     ${PROJECT_NAME}

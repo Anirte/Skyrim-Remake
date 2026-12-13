@@ -20,5 +20,8 @@ struct DistantTreeMaterial : public MaterialBase
 
 	virtual size_t GetDataSize() override { return sizeof(Data); }
 
+	// [remake] Distant-tree billboards are cut out of the shared LOD atlas.
+	const MaterialTexture* GetPrimaryAlphaTexture() const override { return &m_TreeLODAtlasTexture; }
+
 	MaterialTexture m_TreeLODAtlasTexture;
 };

@@ -95,6 +95,7 @@ namespace Pass
 			nvrhi::BindingLayoutItem::Sampler(3),
 			nvrhi::BindingLayoutItem::VolatileConstantBuffer(4),
 			nvrhi::BindingLayoutItem::Texture_SRV(14),
+			nvrhi::BindingLayoutItem::Texture_SRV(28), // [remake]
 			nvrhi::BindingLayoutItem::Texture_SRV(15),
 			nvrhi::BindingLayoutItem::VolatileConstantBuffer(0),
 			nvrhi::BindingLayoutItem::VolatileConstantBuffer(1),
@@ -171,6 +172,11 @@ namespace Pass
 		if (m_RemakePipeline) {
 			// [remake] center-pixel probe record (u10 is free: StablePlanes/ReSTIR are off)
 			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(10));
+			// [remake] Camera-only cloud buffers. SHaRC keeps the omnidirectional sky.
+			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(24));
+			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(25));
+			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(26));
+			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(27)); // [remake]
 		}
 
 #if defined(NVAPI)
@@ -304,13 +310,16 @@ namespace Pass
 		if (m_RemakePipeline) {
 			shaderPath = L"data/shaders/pathtracer/RemakePathTracing.hlsl";
 			defines.clear();
-			// [remake] платформу оставляем: ColorConversions.hlsli и interop/*.hlsli ветвятся
-			// по SKYRIM/FALLOUT4, и без макроса шейдер компилируется по чужой ветке.
-#if defined(SKYRIM)
-			defines.emplace_back(L"SKYRIM", L"1");
-#elif defined(FALLOUT4)
-			defines.emplace_back(L"FALLOUT4", L"1");
-#endif
+			// [remake] E2 - SHaRC consumption is a compile-time permutation of the remake tracer.
+			// The platform define is appended once by ShaderUtils, so it is not repeated here.
+			if (Scene::GetSingleton()->m_Settings.SHaRCSettings.Enabled) {
+				defines.emplace_back(L"SHARC", L"1");
+				defines.emplace_back(L"SHARC_UPDATE", L"0");
+				defines.emplace_back(L"SHARC_QUERY", L"1");
+			} else {
+				defines.emplace_back(L"SHARC_UPDATE", L"0");
+				defines.emplace_back(L"SHARC_QUERY", L"0");
+			}
 		}
 		auto rayGenBlob = ShaderCache::GetShader(shaderPath, defines, ShaderStage::Compute, L"Main");
 		if (!rayGenBlob)
@@ -379,6 +388,7 @@ namespace Pass
 			nvrhi::BindingSetItem::Sampler(3, m_Atmosphere->GetSkyViewSampler()),
 			nvrhi::BindingSetItem::ConstantBuffer(4, m_Atmosphere->GetAtmosphereBuffer()),
 			nvrhi::BindingSetItem::Texture_SRV(14, m_Atmosphere->GetSkyViewLUT()),
+			nvrhi::BindingSetItem::Texture_SRV(28, m_Atmosphere->GetBeerMap()), // [remake]
 			nvrhi::BindingSetItem::Texture_SRV(15, m_Atmosphere->GetTransmittanceLUT()),
 			nvrhi::BindingSetItem::ConstantBuffer(0, scene->GetCameraBuffer()),
 			nvrhi::BindingSetItem::ConstantBuffer(1, m_SceneTLAS->GetRaytracingBuffer()),
@@ -455,6 +465,11 @@ namespace Pass
 		if (m_RemakePipeline) {
 			CreateProbeBuffers();
 			bindingSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(10, m_ProbeBuffer));
+			// [remake] Camera-only cloud buffers. SHaRC keeps the omnidirectional sky.
+			bindingSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(24, m_Atmosphere->GetCloudView()));
+			bindingSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(25, m_Atmosphere->GetCloudDepth()));
+			bindingSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(26, m_Atmosphere->GetClearSky()));
+			bindingSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(27, m_Atmosphere->GetCloudFront())); // [remake]
 		}
 
 #if defined(NVAPI)

@@ -2,11 +2,25 @@
 #include "Renderer.h"
 #include "Constants.h"
 #include "Utils/Adapter.h"
+#include "DeveloperSettings.h"
 #include <span>
+#include <omm.h> // [remake] NVIDIA OMM SDK API
+#include <omm-gpu-nvrhi.h> // [remake] NVIDIA OMM <-> NVRHI GPU baker
+
+OmmManager::~OmmManager() // [remake] GpuBakeNvrhi is an incomplete type in the header
+{
+	m_PendingQueue.clear();
+	m_InFlightBakes.clear();
+	m_GpuCache.clear();
+	m_GpuBaker.reset();
+}
 
 OmmManager::OmmManager()
 {
 	m_IsSupported = Renderer::GetSingleton()->SupportsFeature(nvrhi::Feature::RayTracingOpacityMicromap);
+	logger::info("[OMM] RayTracingOpacityMicromap supported={} (NVIDIA OMM SDK linked)", m_IsSupported ? 1 : 0); // [remake]
+	m_GpuBakeEnabled = DeveloperSettings::Get().enableGpuOmmBake;
+	logger::info("[OMM] GPU bake enabled={} validation=uv-budget-v1", m_GpuBakeEnabled);
 }
 
 std::shared_ptr<OmmResource> OmmManager::GetOrCreate(RE::BSTriShape* triShape, nvrhi::ICommandList* commandList)
@@ -43,12 +57,15 @@ std::shared_ptr<OmmResource> OmmManager::GetOrCreate(RE::BSTriShape* triShape, n
 		return nullptr;
 	}
 
-	// Fast cache check by 64-bit content hash
+	// [remake] Lock weak cache entries without extending their lifetime.
 	if (header.contentHash != 0) {
 		std::scoped_lock lock(m_CacheMutex);
 		auto it = m_Cache.find(header.contentHash);
 		if (it != m_Cache.end()) {
-			return it->second;
+			if (auto resource = it->second.lock()) {
+				return resource;
+			}
+			m_Cache.erase(it);
 		}
 	}
 
@@ -177,9 +194,21 @@ std::shared_ptr<OmmResource> OmmManager::GetOrCreate(RE::BSTriShape* triShape, n
 	res->opacityMicromap = opacityMicromap;
 	res->indexHistogram = std::move(indexHisto);
 	res->contentHash = header.contentHash;
+	res->indexFormat = nvrhi::Format::R16_UINT;
 
 	if (header.contentHash != 0) {
 		std::scoped_lock lock(m_CacheMutex);
+		// Periodically discard stale hashes without retaining unloaded GPU resources.
+		if (++m_CacheInsertionsSinceSweep >= 256) {
+			for (auto it = m_Cache.begin(); it != m_Cache.end();) {
+				if (it->second.expired()) {
+					it = m_Cache.erase(it);
+				} else {
+					++it;
+				}
+			}
+			m_CacheInsertionsSinceSweep = 0;
+		}
 		m_Cache[header.contentHash] = res;
 	}
 

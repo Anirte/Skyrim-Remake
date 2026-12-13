@@ -129,7 +129,12 @@ struct BLASGeometryKey
 		nvrhi::rt::AccelStructBuildFlags m_BuildFlags = nvrhi::rt::AccelStructBuildFlags::None;
 		std::vector<nvrhi::BufferHandle> m_BufferRefs;
 
-		// Shared transform buffer slots this resource holds a reference on (shared resources only).
+		// The driver consumes both the arrays and the per-geometry usage data.
+		// Copy once before publication, including on shared-cache misses.
+		std::vector<nvrhi::rt::OpacityMicromapHandle> m_OmmRefs;
+		std::vector<std::vector<nvrhi::rt::OpacityMicromapUsageCount>> m_OmmUsages;
+		void SetGeometries(const std::vector<nvrhi::rt::GeometryDesc>& descs);
+
 		// Owned by BLASManager: acquired on creation, released when the resource is evicted.
 		std::vector<uint32_t> m_TransformSlots;
 
@@ -187,6 +192,11 @@ struct BLASGeometryKey
 		// Periodic maintenance: releases unreferenced BLASes after GPU fence completion
 		void ProcessPendingReleases(uint64_t completedFence, uint64_t currentFrame);
 
+		// [remake] Defers release of an acceleration structure until the GPU fence recorded at
+		// call time completes. Used when a dedicated BLAS is replaced or its cluster dies while
+		// in-flight TLAS builds / traces may still reference it.
+		void QueueDeferredRelease(const eastl::shared_ptr<BLASResource>& resource);
+
 		[[nodiscard]] size_t GetCachedBLASCount() const;
 		[[nodiscard]] size_t GetDedicatedBLASCount() const;
 		void GetBLASMemoryStats(uint32_t& outSharedCount, uint64_t& outSharedBytes, uint64_t& outTransformBytes) const;
@@ -242,7 +252,7 @@ struct BLASGeometryKey
 
 		struct PendingRelease
 		{
-			nvrhi::rt::AccelStructHandle blas;
+			eastl::shared_ptr<BLASResource> resource;
 			uint64_t fence = UINT64_MAX;
 		};
 		mutable std::mutex m_ReleaseMutex;

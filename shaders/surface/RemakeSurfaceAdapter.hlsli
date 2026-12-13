@@ -141,20 +141,21 @@ namespace Remake
     // с последующей нормализацией. Написан с нуля, без кода Epic/Ubisoft.
     // Вызывается только при Flags & HasVertexPaint и LayerCount >= 2.
     // -----------------------------------------------------------------------
-    void BlendLayers(in Surface s, float blendWidth,
+    void BlendLayers(in MaterialLayer layers[REMAKE_MAX_MATERIAL_LAYERS],
+                     in float weights[REMAKE_MAX_MATERIAL_LAYERS], uint layerCount, float blendWidth,
                      out float3 albedo, out float3 normalTS,
                      out float roughness, out float metallic, out float porosity)
     {
-        // Веса уже лежат в s.BlendWeights (vertex paint из RemakeExtract).
+        // [remake] E2 weights live in a caller-owned array, not in the live Surface.
         float h[REMAKE_MAX_MATERIAL_LAYERS];
         float w = 1e-4; // эпсилон нормализации
         float hMax = -1e9;
 
-        uint n = min(s.LayerCount, REMAKE_MAX_MATERIAL_LAYERS);
+        uint n = min(layerCount, REMAKE_MAX_MATERIAL_LAYERS);
         [loop]
         for (uint i = 0; i < n; ++i)
         {
-            h[i] = s.Layers[i].Height + s.BlendWeights[i];
+            h[i] = layers[i].Height + weights[i];
             hMax = max(hMax, h[i]);
         }
 
@@ -170,11 +171,11 @@ namespace Remake
             float wj = saturate((h[j] - hMax) / max(blendWidth, 1e-5));
             w += wj;
 
-            albedo    += s.Layers[j].Albedo * wj;
-            normalTS  += s.Layers[j].Normal * wj;
-            roughness += s.Layers[j].Roughness * wj;
-            metallic  += s.Layers[j].Metallic * wj;
-            porosity  += s.Layers[j].Porosity * wj;
+            albedo    += layers[j].Albedo * wj;
+            normalTS  += layers[j].Normal * wj;
+            roughness += layers[j].Roughness * wj;
+            metallic  += layers[j].Metallic * wj;
+            porosity  += layers[j].Porosity * wj;
         }
 
         float invW = 1.0 / w;
@@ -186,14 +187,15 @@ namespace Remake
     }
 
     // Применение смешанных слоёв к активной поверхности (Э8).
-    void ApplyBlended(inout Surface s, float blendWidth)
+    void ApplyBlended(inout Surface s, in MaterialLayer layers[REMAKE_MAX_MATERIAL_LAYERS],
+                      in float weights[REMAKE_MAX_MATERIAL_LAYERS], uint layerCount, float blendWidth)
     {
-        if (!HasFlag(s, SurfaceFlag::HasVertexPaint) || s.LayerCount < 2)
+        if (!HasFlag(s, SurfaceFlag::HasVertexPaint) || layerCount < 2)
             return;
 
         float3 albedo, normalTS;
         float rough, metal, por;
-        BlendLayers(s, blendWidth, albedo, normalTS, rough, metal, por);
+        BlendLayers(layers, weights, layerCount, blendWidth, albedo, normalTS, rough, metal, por);
 
         s.DiffuseAlbedo = albedo;
         s.Roughness     = rough;

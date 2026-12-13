@@ -114,7 +114,8 @@ void LandLODMesh::UpdateOcclusion()
 		m_Transform);
 
 	auto* sceneGraph = Scene::GetSingleton()->GetSceneGraph();
-	sceneGraph->GetLandLODMeshUpdates()[this] = update;
+	// [remake] Serialized write: this runs from the Phase B ParallelFor, not the render thread.
+	sceneGraph->QueueLandLODUpdate(this, update);
 
 	MarkDirty(DirtyFlags::Vertex);
 }

@@ -1,4 +1,5 @@
 #include "D3D11On12.h"
+#include "Pass/Utility/Atmosphere.h" // [remake]
 
 #include <d3dcompiler.h>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace Host::D3D11On12
@@ -1278,6 +1280,29 @@ namespace Host::D3D11On12
 		int tonemapMode;
 		int convertAP1ToSRGB;
 		int applyGamma;
+		// [remake] local exposure parameters
+		float keyValue;
+		float shadowContrast;
+		float highlightContrast;
+		int localExposureEnabled;
+		float fullWidth;
+		float fullHeight;
+		float localWidth;
+		float localHeight;
+		// [remake] saturation control + explicit padding keeps the block a multiple of 16 bytes
+		float saturation;
+		float auroraActive; // [remake]
+		float pad1;
+		float pad2;
+	};
+
+	// [remake] sky-aware luminance metering parameters
+	struct alignas(16) LumaParamsCB
+	{
+		float skyMeterWeight;
+		int hasDepth;
+		float pad0;
+		float pad1;
 	};
 
 	constexpr UINT kLumaGridSize = 16;
@@ -1294,8 +1319,21 @@ namespace Host::D3D11On12
 	winrt::com_ptr<ID3D11PixelShader> g_depthPS;
 	winrt::com_ptr<ID3D11PixelShader> g_lumaPS;
 	winrt::com_ptr<ID3D11Buffer> g_compositeCB;
+	winrt::com_ptr<ID3D11Buffer> g_lumaCB;
 	winrt::com_ptr<ID3D11Texture2D> g_lumaRT;
 	winrt::com_ptr<ID3D11RenderTargetView> g_lumaRtv;
+	// [remake] local exposure: 1/8 resolution log-luminance targets and shaders
+	winrt::com_ptr<ID3D11PixelShader> g_localDownsamplePS;
+	winrt::com_ptr<ID3D11PixelShader> g_bilateralHPS;
+	winrt::com_ptr<ID3D11PixelShader> g_bilateralVPS;
+	winrt::com_ptr<ID3D11Texture2D> g_localLumaA;
+	winrt::com_ptr<ID3D11Texture2D> g_localLumaB;
+	winrt::com_ptr<ID3D11RenderTargetView> g_localLumaArtv;
+	winrt::com_ptr<ID3D11RenderTargetView> g_localLumaBrtv;
+	winrt::com_ptr<ID3D11ShaderResourceView> g_localLumaAsrv;
+	winrt::com_ptr<ID3D11ShaderResourceView> g_localLumaBsrv;
+	UINT g_localWidth = 0;
+	UINT g_localHeight = 0;
 	std::array<winrt::com_ptr<ID3D11Texture2D>, kLumaStagingSlots> g_lumaStaging{};
 	std::array<bool, kLumaStagingSlots> g_lumaSlotWritten{};
 	UINT g_lumaSlotIndex = 0;
@@ -1330,6 +1368,49 @@ namespace Host::D3D11On12
 		return g_tonemapTelemetry;
 	}
 
+	// [remake] 1/8 resolution log-luminance targets for the edge-preserving local exposure chain.
+	bool EnsureLocalExposureTargets(UINT a_fullWidth, UINT a_fullHeight)
+	{
+		const UINT localW = std::max(1u, a_fullWidth / 8u);
+		const UINT localH = std::max(1u, a_fullHeight / 8u);
+		if (!g_d3d11Device) {
+			return false;
+		}
+		if (g_localLumaA && g_localLumaB && g_localWidth == localW && g_localHeight == localH) {
+			return true;
+		}
+		g_localLumaAsrv = nullptr;
+		g_localLumaBsrv = nullptr;
+		g_localLumaArtv = nullptr;
+		g_localLumaBrtv = nullptr;
+		g_localLumaA = nullptr;
+		g_localLumaB = nullptr;
+		g_localWidth = 0;
+		g_localHeight = 0;
+
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = localW;
+		desc.Height = localH;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = DXGI_FORMAT_R32_FLOAT;
+		desc.SampleDesc.Count = 1;
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+		if (FAILED(g_d3d11Device->CreateTexture2D(&desc, nullptr, g_localLumaA.put())) ||
+			FAILED(g_d3d11Device->CreateTexture2D(&desc, nullptr, g_localLumaB.put())) ||
+			FAILED(g_d3d11Device->CreateRenderTargetView(g_localLumaA.get(), nullptr, g_localLumaArtv.put())) ||
+			FAILED(g_d3d11Device->CreateRenderTargetView(g_localLumaB.get(), nullptr, g_localLumaBrtv.put())) ||
+			FAILED(g_d3d11Device->CreateShaderResourceView(g_localLumaA.get(), nullptr, g_localLumaAsrv.put())) ||
+			FAILED(g_d3d11Device->CreateShaderResourceView(g_localLumaB.get(), nullptr, g_localLumaBsrv.put()))) {
+			logger::warn("[Host] D3D11On12: local exposure target creation failed ({}x{})", localW, localH);
+			return false;
+		}
+		g_localWidth = localW;
+		g_localHeight = localH;
+		return true;
+	}
+
 	bool EnsureCompositePipeline()
 	{
 		if (g_compositeReady) {
@@ -1354,8 +1435,22 @@ cbuffer CompositeParams : register(b0)
 	int TonemapMode;
 	int ConvertAP1ToSRGB;
 	int ApplyGamma;
+	float KeyValue;
+	float ShadowContrast;
+	float HighlightContrast;
+	int LocalExposureEnabled;
+	float FullWidth;
+	float FullHeight;
+	float LocalWidth;
+	float LocalHeight;
+	float Saturation;
+	float AuroraActive; // [remake]
+	float Pad1;
+	float Pad2;
 };
 Texture2D<float4> PathTraced : register(t0);
+Texture2D<float> LocalLuma : register(t1);
+Texture2D<float> SkyDepth : register(t2);
 
 float3 AP1ToLinearSRGB(float3 c)
 {
@@ -1408,10 +1503,69 @@ float4 main(float4 position : SV_Position) : SV_Target
 		return float4(color, 1.0f);
 	}
 	color = max(color, 0.0f);
+
+	// [remake] Edge-preserving local exposure (UE5 style) evaluated in AP1 log-luminance space,
+	// the same space the 1/8 downsampled base was built in.
+	float localGain = 1.0f;
+	float localAdjEV = 0.0f; // [remake] kept in scope for the saturation block below
+	if (LocalExposureEnabled != 0 && LocalWidth > 0.0f && LocalHeight > 0.0f) {
+		const float3 kLumaWeights = float3(0.2722287f, 0.6740818f, 0.0536895f);
+		const float sigmaRange2 = 1.35f * 1.35f;
+		float pixelLogL = log2(max(dot(color, kLumaWeights), 1e-4f));
+
+		float2 lc = (position.xy / float2(FullWidth, FullHeight)) * float2(LocalWidth, LocalHeight) - 0.5f;
+		int2 base = int2(floor(lc));
+		float2 f = frac(lc);
+		int2 maxCoord = int2(int(LocalWidth) - 1, int(LocalHeight) - 1);
+
+		int2 c00 = clamp(base + int2(0, 0), int2(0, 0), maxCoord);
+		int2 c10 = clamp(base + int2(1, 0), int2(0, 0), maxCoord);
+		int2 c01 = clamp(base + int2(0, 1), int2(0, 0), maxCoord);
+		int2 c11 = clamp(base + int2(1, 1), int2(0, 0), maxCoord);
+
+		float b00 = LocalLuma.Load(int3(c00, 0));
+		float b10 = LocalLuma.Load(int3(c10, 0));
+		float b01 = LocalLuma.Load(int3(c01, 0));
+		float b11 = LocalLuma.Load(int3(c11, 0));
+
+		float w00 = (1.0f - f.x) * (1.0f - f.y) * exp(-0.5f * (b00 - pixelLogL) * (b00 - pixelLogL) / sigmaRange2);
+		float w10 = f.x * (1.0f - f.y) * exp(-0.5f * (b10 - pixelLogL) * (b10 - pixelLogL) / sigmaRange2);
+		float w01 = (1.0f - f.x) * f.y * exp(-0.5f * (b01 - pixelLogL) * (b01 - pixelLogL) / sigmaRange2);
+		float w11 = f.x * f.y * exp(-0.5f * (b11 - pixelLogL) * (b11 - pixelLogL) / sigmaRange2);
+
+		float sumW = w00 + w10 + w01 + w11;
+		float localBase = pixelLogL;
+		// [remake] Weak bilateral support must not draw an exposure contour
+		// across dim auroral gradients. Preserve the normal path for geometry.
+		if (AuroraActive > 0.0f && SkyDepth.Load(int3(int2(position.xy),0)) == 1.0f && sumW < 0.0625f) {
+			float guide = (b00*w00 + b10*w10 + b01*w01 + b11*w11) / max(sumW,1e-12f);
+			float confidence = smoothstep(-22.0f,-4.0f,log2(max(sumW,1e-12f)));
+			localBase = lerp(pixelLogL,guide,confidence);
+		} else if (sumW > 1e-5f) {
+			localBase = (b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11) / sumW;
+		}
+
+		float targetMidLog = log2(max(KeyValue / max(Exposure, 1e-4f), 1e-4f));
+		float deltaEV = localBase - targetMidLog;
+		float compressedDelta = (deltaEV < 0.0f) ? (deltaEV * ShadowContrast) : (deltaEV * HighlightContrast);
+		// [remake] tighter positive ceiling: shadows must stay deep instead of turning grey-flat
+		localAdjEV = clamp(compressedDelta - deltaEV, -1.25f, 1.15f);
+		localGain = exp2(localAdjEV);
+	}
+
 	if (ConvertAP1ToSRGB != 0) {
 		color = max(AP1ToLinearSRGB(color), 0.0f);
 	}
-	color *= Exposure;
+	color *= Exposure * localGain;
+
+	// [remake] Natural saturation control + subtle shadow desaturation (human scotopic/mesopic response)
+	// so lifted dark wood and soil do not turn overly orange.
+	if (Saturation != 1.0f || localAdjEV > 0.0f) {
+		float lumaSRGB = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+		float shadowDesat = (localAdjEV > 0.0f) ? saturate(1.0f - localAdjEV * 0.18f) : 1.0f;
+		color = max(lerp(lumaSRGB.xxx, color, Saturation * shadowDesat), 0.0f);
+	}
+
 	if (TonemapMode == 0) {
 		color = TonemapACES(color);
 	} else if (TonemapMode == 1) {
@@ -1422,16 +1576,33 @@ float4 main(float4 position : SV_Position) : SV_Target
 	if (ApplyGamma != 0) {
 		color = pow(saturate(color), 1.0f / 2.2f);
 	}
+	// Static interleaved gradient noise, one display code peak-to-peak.
+	// Keep it out of HDR lighting, exposure, geometry and the raw debug path.
+	if (SkyDepth.Load(int3(int2(position.xy), 0)) == 1.0f) {
+		float noise = frac(52.9829189f * frac(dot(position.xy, float2(0.06711056f, 0.00583715f)))) - 0.5f;
+		float3 stepSize = 1.0f / 255.0f;
+		if (ApplyGamma == 0)
+			stepSize *= 2.2f * pow(max(saturate(color), 1e-6f), 1.2f / 2.2f);
+		color = saturate(color + noise * stepSize);
+	}
 	return float4(color, 1.0f);
 })";
 		static const char* kLumaPixelShader = R"(
+cbuffer LumaParams : register(b0)
+{
+	float SkyMeterWeight;
+	int HasDepth;
+	float2 Pad;
+};
 Texture2D<float4> PathTraced : register(t0);
-float main(float4 position : SV_Position) : SV_Target
+Texture2D<float> PathTracedDepth : register(t1);
+float2 main(float4 position : SV_Position) : SV_Target
 {
 	uint width, height;
 	PathTraced.GetDimensions(width, height);
 	int2 cell = int2(position.xy);
-	float sumLog = 0.0f;
+	float sumLogW = 0.0f;
+	float sumW = 0.0f;
 	[unroll]
 	for (int dy = 0; dy < 4; ++dy) {
 		[unroll]
@@ -1441,10 +1612,74 @@ float main(float4 position : SV_Position) : SV_Target
 			float3 rgb = max(PathTraced.Load(int3(px, 0)).rgb, 0.0f);
 			// ACEScg (AP1) luminance weights
 			float luma = dot(rgb, float3(0.2722287f, 0.6740818f, 0.0536895f));
+			float logL = log2(max(luma, 1e-4f));
+
+			// [remake] centre/foreground weighted metering
+			float2 d = (uv - float2(0.5f, 0.56f)) * float2(1.25f, 1.35f);
+			float w = lerp(1.0f, 0.35f, saturate(dot(d, d)));
+
+			if (HasDepth != 0) {
+				float depth = PathTracedDepth.Load(int3(px, 0));
+				if (depth <= 0.0f || depth >= 0.9999f) {
+					w *= SkyMeterWeight;
+				}
+			}
+
+			sumLogW += logL * w;
+			sumW += w;
+		}
+	}
+	return float2(sumLogW / max(sumW, 1e-5f), sumW);
+})";
+		static const char* kLocalDownsamplePS = R"(
+Texture2D<float4> PathTraced : register(t0);
+float main(float4 position : SV_Position) : SV_Target
+{
+	uint width, height;
+	PathTraced.GetDimensions(width, height);
+	int2 maxCoord = int2(int(width) - 1, int(height) - 1);
+	// [remake] each 1/8 texel averages an 8x8 block with a uniform 4x4 grid
+	float2 blockOrigin = position.xy * 8.0f;
+	float sumLog = 0.0f;
+	[unroll]
+	for (int dy = 0; dy < 4; ++dy) {
+		[unroll]
+		for (int dx = 0; dx < 4; ++dx) {
+			int2 px = clamp(int2(blockOrigin + (float2(dx, dy) + 0.5f) * 2.0f), int2(0, 0), maxCoord);
+			float3 rgb = max(PathTraced.Load(int3(px, 0)).rgb, 0.0f);
+			float luma = dot(rgb, float3(0.2722287f, 0.6740818f, 0.0536895f));
 			sumLog += log2(max(luma, 1e-4f));
 		}
 	}
 	return sumLog * (1.0f / 16.0f);
+})";
+		static const char* kLocalBilateralShader = R"(
+Texture2D<float> Source : register(t0);
+float main(float4 position : SV_Position) : SV_Target
+{
+	uint width, height;
+	Source.GetDimensions(width, height);
+	int2 p = int2(position.xy);
+	int2 maxCoord = int2(int(width) - 1, int(height) - 1);
+	float center = Source.Load(int3(p, 0));
+	const float sigmaSpatial = 3.0f;
+	const float sigmaRange2 = 1.35f * 1.35f;
+	float sum = 0.0f;
+	float wsum = 0.0f;
+	[unroll]
+	for (int k = -6; k <= 6; ++k) {
+		// OFFSET_X / OFFSET_Y are injected per pass (horizontal / vertical)
+		int2 offset = int2(k * 2 * OFFSET_X, k * 2 * OFFSET_Y);
+		int2 q = clamp(p + offset, int2(0, 0), maxCoord);
+		float v = Source.Load(int3(q, 0));
+		float d = float(k);
+		float ws = exp(-0.5f * d * d / (sigmaSpatial * sigmaSpatial));
+		float dr = v - center;
+		float wr = exp(-0.5f * dr * dr / sigmaRange2);
+		sum += v * ws * wr;
+		wsum += ws * wr;
+	}
+	return sum / max(wsum, 1e-5f);
 })";
 		static const char* kDepthPixelShader = R"(
 Texture2D<float> PathTracedDepth : register(t0);
@@ -1457,14 +1692,23 @@ float main(float4 position : SV_Position) : SV_Depth
 		winrt::com_ptr<ID3DBlob> psBlob;
 		winrt::com_ptr<ID3DBlob> lumaPsBlob;
 		winrt::com_ptr<ID3DBlob> depthPsBlob;
+		winrt::com_ptr<ID3DBlob> localDownsampleBlob;
+		winrt::com_ptr<ID3DBlob> bilateralHBlob;
+		winrt::com_ptr<ID3DBlob> bilateralVBlob;
 		winrt::com_ptr<ID3DBlob> errorBlob;
 		const auto compile = [](const char* a_source, const char* a_target, ID3DBlob** a_blob, ID3DBlob** a_error) {
 			return D3DCompile(a_source, std::strlen(a_source), "cert-engine-composite", nullptr, nullptr, "main",
 				a_target, 0, 0, a_blob, a_error);
 		};
+		// [remake] the bilateral kernel is compiled twice with an injected axis
+		const std::string bilateralHorizontal = std::string("#define OFFSET_X 1\n#define OFFSET_Y 0\n") + kLocalBilateralShader;
+		const std::string bilateralVertical = std::string("#define OFFSET_X 0\n#define OFFSET_Y 1\n") + kLocalBilateralShader;
 		if (FAILED(compile(kVertexShader, "vs_5_0", vsBlob.put(), errorBlob.put())) ||
 			FAILED(compile(kPixelShader, "ps_5_0", psBlob.put(), errorBlob.put())) ||
 			FAILED(compile(kLumaPixelShader, "ps_5_0", lumaPsBlob.put(), errorBlob.put())) ||
+			FAILED(compile(kLocalDownsamplePS, "ps_5_0", localDownsampleBlob.put(), errorBlob.put())) ||
+			FAILED(compile(bilateralHorizontal.c_str(), "ps_5_0", bilateralHBlob.put(), errorBlob.put())) ||
+			FAILED(compile(bilateralVertical.c_str(), "ps_5_0", bilateralVBlob.put(), errorBlob.put())) ||
 			FAILED(compile(kDepthPixelShader, "ps_5_0", depthPsBlob.put(), errorBlob.put()))) {
 			logger::warn("[Host] D3D11On12: engine composite shader compilation failed ({})",
 				errorBlob ? static_cast<const char*>(errorBlob->GetBufferPointer()) : "?");
@@ -1473,6 +1717,9 @@ float main(float4 position : SV_Position) : SV_Depth
 		if (FAILED(g_d3d11Device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, g_compositeVS.put())) ||
 			FAILED(g_d3d11Device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, g_compositePS.put())) ||
 			FAILED(g_d3d11Device->CreatePixelShader(lumaPsBlob->GetBufferPointer(), lumaPsBlob->GetBufferSize(), nullptr, g_lumaPS.put())) ||
+			FAILED(g_d3d11Device->CreatePixelShader(localDownsampleBlob->GetBufferPointer(), localDownsampleBlob->GetBufferSize(), nullptr, g_localDownsamplePS.put())) ||
+			FAILED(g_d3d11Device->CreatePixelShader(bilateralHBlob->GetBufferPointer(), bilateralHBlob->GetBufferSize(), nullptr, g_bilateralHPS.put())) ||
+			FAILED(g_d3d11Device->CreatePixelShader(bilateralVBlob->GetBufferPointer(), bilateralVBlob->GetBufferSize(), nullptr, g_bilateralVPS.put())) ||
 			FAILED(g_d3d11Device->CreatePixelShader(depthPsBlob->GetBufferPointer(), depthPsBlob->GetBufferSize(), nullptr, g_depthPS.put()))) {
 			logger::warn("[Host] D3D11On12: engine composite shader creation failed");
 			return false;
@@ -1486,13 +1733,19 @@ float main(float4 position : SV_Position) : SV_Depth
 		if (FAILED(g_d3d11Device->CreateBuffer(&cbDesc, nullptr, g_compositeCB.put()))) {
 			return false;
 		}
+		// [remake] sky-aware metering constant buffer
+		D3D11_BUFFER_DESC lumaCbDesc = cbDesc;
+		lumaCbDesc.ByteWidth = sizeof(LumaParamsCB);
+		if (FAILED(g_d3d11Device->CreateBuffer(&lumaCbDesc, nullptr, g_lumaCB.put()))) {
+			return false;
+		}
 
 		D3D11_TEXTURE2D_DESC lumaDesc{};
 		lumaDesc.Width = kLumaGridSize;
 		lumaDesc.Height = kLumaGridSize;
 		lumaDesc.MipLevels = 1;
 		lumaDesc.ArraySize = 1;
-		lumaDesc.Format = DXGI_FORMAT_R32_FLOAT;
+		lumaDesc.Format = DXGI_FORMAT_R32G32_FLOAT; // [remake] (weighted log2 luma, weight)
 		lumaDesc.SampleDesc.Count = 1;
 		lumaDesc.Usage = D3D11_USAGE_DEFAULT;
 		lumaDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
@@ -1713,6 +1966,23 @@ float main(float4 position : SV_Position) : SV_Depth
 		const bool convertAP1 = s_noCommunityShaders && (debugTarget <= 0) && tmSettings.convertAP1ToSRGB;
 		const bool applyGamma = s_noCommunityShaders && (debugTarget <= 0) && tmSettings.applyGamma;
 
+		// [remake] Wrap the path-traced depth once per frame: both the sky-aware metering (t1 of the
+		// luma pass) and the particle depth injection read it, so it is acquired before the luma pass
+		// and released once after both passes.
+		ID3D12Resource* ptDepth12 = nullptr;
+		bool depthInjectionReady = false;
+		if (debugTarget <= 0) {
+			auto* certRenderer = Renderer::GetSingleton();
+			auto* depthTexture = certRenderer ? certRenderer->RenderTargetManager().GetTexture(RenderTarget::ClipDepth) : nullptr;
+			ptDepth12 = depthTexture ? static_cast<ID3D12Resource*>(
+				depthTexture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)) : nullptr;
+			if (ptDepth12 && EnsureWrappedPathTracedDepth(ptDepth12) && g_ptDepthWrappedSrv) {
+				depthInjectionReady = true;
+				ID3D11Resource* wrappedDepthResource = g_ptDepthWrapped.get();
+				g_on12Device->AcquireWrappedResources(&wrappedDepthResource, 1);
+			}
+		}
+
 		if (debugTarget <= 0 && g_lumaRtv && g_lumaPS) {
 			D3D11_VIEWPORT lumaViewport{};
 			lumaViewport.Width = static_cast<float>(kLumaGridSize);
@@ -1730,8 +2000,24 @@ float main(float4 position : SV_Position) : SV_Depth
 			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 			context->VSSetShader(g_compositeVS.get(), nullptr, 0);
 			context->PSSetShader(g_lumaPS.get(), nullptr, 0);
+			if (g_lumaCB) {
+				LumaParamsCB lumaParams{};
+				lumaParams.skyMeterWeight = tmSettings.skyMeterWeight;
+				lumaParams.hasDepth = depthInjectionReady ? 1 : 0;
+				D3D11_MAPPED_SUBRESOURCE lumaMapped{};
+				if (SUCCEEDED(context->Map(g_lumaCB.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &lumaMapped))) {
+					std::memcpy(lumaMapped.pData, &lumaParams, sizeof(lumaParams));
+					context->Unmap(g_lumaCB.get(), 0);
+				}
+				ID3D11Buffer* lumaCbPtr = g_lumaCB.get();
+				context->PSSetConstantBuffers(0, 1, &lumaCbPtr);
+			}
 			context->PSSetShaderResources(0, 1, &source);
+			ID3D11ShaderResourceView* lumaDepthSrv = depthInjectionReady ? g_ptDepthWrappedSrv.get() : nullptr;
+			context->PSSetShaderResources(1, 1, &lumaDepthSrv);
 			context->Draw(3, 0);
+			ID3D11ShaderResourceView* nullLumaSrvs[2] = { nullptr, nullptr };
+			context->PSSetShaderResources(0, 2, nullLumaSrvs);
 
 			const UINT writeSlot = g_lumaSlotIndex;
 			const UINT readSlot = (g_lumaSlotIndex + 1) % kLumaStagingSlots;
@@ -1757,15 +2043,54 @@ float main(float4 position : SV_Position) : SV_Depth
 					s_lumaMapFailures = 0;
 				}
 				if (SUCCEEDED(mapResult)) {
-					double sumLog = 0.0;
+					// [remake] each cell is (weighted average log2 luma, total weight)
+					std::array<std::pair<float, float>, kLumaGridSize * kLumaGridSize> cells{};
+					size_t cellCount = 0;
 					for (UINT y = 0; y < kLumaGridSize; ++y) {
 						const auto* row = reinterpret_cast<const float*>(static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch);
 						for (UINT x = 0; x < kLumaGridSize; ++x) {
-							sumLog += static_cast<double>(row[x]);
+							cells[cellCount++] = { row[x * 2 + 0], std::max(row[x * 2 + 1], 0.0f) };
 						}
 					}
 					context->Unmap(g_lumaStaging[readSlot].get(), 0);
-					const double avgLog2 = sumLog / static_cast<double>(kLumaGridSize * kLumaGridSize);
+
+					std::sort(cells.begin(), cells.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+					double totalWeight = 0.0;
+					double totalLogWeighted = 0.0;
+					for (const auto& cell : cells) {
+						totalWeight += static_cast<double>(cell.second);
+						totalLogWeighted += static_cast<double>(cell.first) * static_cast<double>(cell.second);
+					}
+
+					// Trim the darkest and brightest tails by accumulated weight.
+					const double lowPct = std::clamp(static_cast<double>(tmSettings.histLowPercent), 0.0, 0.95);
+					const double highPct = std::clamp(static_cast<double>(tmSettings.histHighPercent), lowPct + 0.01, 1.0);
+					const double lowWeight = totalWeight * lowPct;
+					const double highWeight = totalWeight * highPct;
+
+					double acc = 0.0;
+					double accLogWeighted = 0.0;
+					double accWeight = 0.0;
+					for (const auto& cell : cells) {
+						const double weight = static_cast<double>(cell.second);
+						const double start = acc;
+						const double end = acc + weight;
+						acc = end;
+						const double overlap = std::min(end, highWeight) - std::max(start, lowWeight);
+						if (overlap > 0.0) {
+							accLogWeighted += static_cast<double>(cell.first) * overlap;
+							accWeight += overlap;
+						}
+						if (end >= highWeight) {
+							break;
+						}
+					}
+
+					double avgLog2 = (accWeight > 1e-6) ? (accLogWeighted / accWeight) : 0.0;
+					if (accWeight <= 1e-6) {
+						avgLog2 = (totalWeight > 1e-6) ? (totalLogWeighted / totalWeight) : std::log2(1e-4);
+					}
 					g_lastAvgLuma = static_cast<float>(std::exp2(avgLog2));
 					const float rawExposure = tmSettings.keyValue / std::max(g_lastAvgLuma, 1e-4f);
 					g_lastTargetEV = std::clamp(std::log2(std::max(rawExposure, 1e-4f)), tmSettings.minEV, tmSettings.maxEV);
@@ -1776,7 +2101,10 @@ float main(float4 position : SV_Position) : SV_Depth
 						g_hasAdaptedEV = true;
 					} else {
 						const float dt = std::clamp(std::chrono::duration<float>(now - g_lastAdaptTime).count(), 0.0f, 0.25f);
-						const float alpha = 1.0f - std::exp(-dt * std::max(tmSettings.adaptSpeed, 0.1f));
+						// [remake] asymmetric adaptation: closing the iris (brighter scene) is faster than opening
+						const float baseSpeed = std::max(tmSettings.adaptSpeed, 0.1f);
+						const float speed = (g_lastTargetEV < g_adaptedEV) ? (baseSpeed * 1.5f) : baseSpeed;
+						const float alpha = 1.0f - std::exp(-dt * speed);
 						g_adaptedEV += (g_lastTargetEV - g_adaptedEV) * alpha;
 					}
 					g_lastAdaptTime = now;
@@ -1788,6 +2116,50 @@ float main(float4 position : SV_Position) : SV_Depth
 		const float totalEV = (tmSettings.autoExposure ? g_adaptedEV : 0.0f) + tmSettings.exposureBiasEV;
 		const float appliedExposure = std::exp2(totalEV);
 
+		// [remake] Edge-preserving local exposure chain at 1/8 resolution: downsample, bilateral H, bilateral V.
+		const bool localExposureActive = tmSettings.localExposure && debugTarget <= 0 &&
+			EnsureLocalExposureTargets(mainDesc.Width, mainDesc.Height) &&
+			g_localDownsamplePS && g_bilateralHPS && g_bilateralVPS;
+		if (localExposureActive) {
+			D3D11_VIEWPORT localViewport{};
+			localViewport.Width = static_cast<float>(g_localWidth);
+			localViewport.Height = static_cast<float>(g_localHeight);
+			localViewport.MinDepth = 0.0f;
+			localViewport.MaxDepth = 1.0f;
+			context->RSSetViewports(1, &localViewport);
+			context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+			context->OMSetDepthStencilState(nullptr, 0);
+			context->RSSetState(g_compositeRaster.get());
+			context->IASetInputLayout(nullptr);
+			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			context->VSSetShader(g_compositeVS.get(), nullptr, 0);
+			ID3D11Buffer* nullCb = nullptr;
+			context->PSSetConstantBuffers(0, 1, &nullCb);
+
+			ID3D11RenderTargetView* localARtv = g_localLumaArtv.get();
+			ID3D11RenderTargetView* localBRtv = g_localLumaBrtv.get();
+			ID3D11ShaderResourceView* localASrv = g_localLumaAsrv.get();
+			ID3D11ShaderResourceView* localBSrv = g_localLumaBsrv.get();
+
+			context->PSSetShader(g_localDownsamplePS.get(), nullptr, 0);
+			context->PSSetShaderResources(0, 1, &source);
+			context->OMSetRenderTargets(1, &localARtv, nullptr);
+			context->Draw(3, 0);
+
+			context->PSSetShader(g_bilateralHPS.get(), nullptr, 0);
+			context->PSSetShaderResources(0, 1, &localASrv);
+			context->OMSetRenderTargets(1, &localBRtv, nullptr);
+			context->Draw(3, 0);
+
+			context->PSSetShader(g_bilateralVPS.get(), nullptr, 0);
+			context->PSSetShaderResources(0, 1, &localBSrv);
+			context->OMSetRenderTargets(1, &localARtv, nullptr);
+			context->Draw(3, 0);
+
+			ID3D11ShaderResourceView* nullLocalSrv = nullptr;
+			context->PSSetShaderResources(0, 1, &nullLocalSrv);
+		}
+
 		if (g_compositeCB) {
 			D3D11_MAPPED_SUBRESOURCE mapped{};
 			if (SUCCEEDED(context->Map(g_compositeCB.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -1796,6 +2168,18 @@ float main(float4 position : SV_Position) : SV_Depth
 				cb->tonemapMode = (debugTarget > 0) ? 3 : tmSettings.tonemapMode;
 				cb->convertAP1ToSRGB = convertAP1 ? 1 : 0;
 				cb->applyGamma = applyGamma ? 1 : 0;
+				cb->keyValue = tmSettings.keyValue;
+				cb->shadowContrast = tmSettings.shadowContrast;
+				cb->highlightContrast = tmSettings.highlightContrast;
+				cb->localExposureEnabled = localExposureActive ? 1 : 0;
+				cb->fullWidth = static_cast<float>(mainDesc.Width);
+				cb->fullHeight = static_cast<float>(mainDesc.Height);
+				cb->localWidth = static_cast<float>(g_localWidth);
+				cb->localHeight = static_cast<float>(g_localHeight);
+				cb->saturation = tmSettings.saturation;
+				cb->auroraActive = ::Pass::Utility::Atmosphere::AuroraActive() ? 1.0f : 0.0f; // [remake]
+				cb->pad1 = 0.0f;
+				cb->pad2 = 0.0f;
 				context->Unmap(g_compositeCB.get(), 0);
 			}
 		}
@@ -1824,9 +2208,18 @@ float main(float4 position : SV_Position) : SV_Depth
 		ID3D11Buffer* cbPtr = g_compositeCB.get();
 		context->PSSetConstantBuffers(0, 1, &cbPtr);
 		context->PSSetShaderResources(0, 1, &source);
+		ID3D11ShaderResourceView* localLumaSrv = localExposureActive ? g_localLumaAsrv.get() : nullptr;
+		context->PSSetShaderResources(1, 1, &localLumaSrv);
+		ID3D11ShaderResourceView* previousSlot2 = nullptr;
+		context->PSGetShaderResources(2, 1, &previousSlot2);
+		ID3D11ShaderResourceView* skyDepth = depthInjectionReady ? g_ptDepthWrappedSrv.get() : nullptr;
+		context->PSSetShaderResources(2, 1, &skyDepth);
 		context->Draw(3, 0);
-		ID3D11ShaderResourceView* nullSource = nullptr;
-		context->PSSetShaderResources(0, 1, &nullSource);
+		context->PSSetShaderResources(2, 1, &previousSlot2);
+		if (previousSlot2)
+			previousSlot2->Release();
+		ID3D11ShaderResourceView* nullSources[2] = { nullptr, nullptr };
+		context->PSSetShaderResources(0, 2, nullSources);
 		context->PSSetConstantBuffers(0, 1, &savedPsCb);
 		if (savedPsCb) {
 			savedPsCb->Release();
@@ -1902,10 +2295,6 @@ float main(float4 position : SV_Position) : SV_Depth
 		// (and its copies) so flames and effects are occluded by walls and props instead of bleeding
 		// through them. The engine draws particles after this hook, with a normal depth test.
 		if (!DeveloperSettings::Get().cullParticles && debugTarget <= 0) {
-			auto* certRenderer = Renderer::GetSingleton();
-			auto* depthTexture = certRenderer ? certRenderer->RenderTargetManager().GetTexture(RenderTarget::ClipDepth) : nullptr;
-			auto* depth12 = depthTexture ? static_cast<ID3D12Resource*>(
-				depthTexture->getNativeObject(nvrhi::ObjectTypes::D3D12_Resource)) : nullptr;
 			auto& mainDepth = depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 			auto* mainDsv = reinterpret_cast<ID3D11DepthStencilView*>(mainDepth.views[0]);
 			{
@@ -1915,15 +2304,12 @@ float main(float4 position : SV_Position) : SV_Depth
 					s_depthLog = true;
 					logger::info(
 						"[Host] PTDepth: depth12={} mainDsv={} savedDsv={} viewport={}x{} wrapped={}",
-						(void*)depth12, (void*)mainDsv, (void*)savedDsv,
+						(void*)ptDepth12, (void*)mainDsv, (void*)savedDsv,
 						viewport.Width, viewport.Height,
 						(bool)(g_ptDepthWrapped && g_ptDepthWrappedSrv));
 				}
 			}
-			if (depth12 && mainDsv && EnsureWrappedPathTracedDepth(depth12) && g_ptDepthWrappedSrv) {
-				ID3D11Resource* wrappedDepthResource = g_ptDepthWrapped.get();
-				g_on12Device->AcquireWrappedResources(&wrappedDepthResource, 1);
-
+			if (depthInjectionReady && mainDsv) {
 				context->OMSetRenderTargets(0, nullptr, mainDsv);
 				context->RSSetViewports(1, &viewport);
 				context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -1944,12 +2330,18 @@ float main(float4 position : SV_Position) : SV_Depth
 
 				ID3D11ShaderResourceView* nullDepthSrv = nullptr;
 				context->PSSetShaderResources(0, 1, &nullDepthSrv);
-				g_on12Device->ReleaseWrappedResources(&wrappedDepthResource, 1);
 
 				// kMAIN_COPY and kPOST_ZPREPASS_COPY stay cleared to 1.0f: only kMAIN needs the path-traced
 				// depth (particle occlusion). Copying it into the spare buffers let hidden post passes
 				// rebuild blotchy screen-space ambient occlusion over the path-traced image.
 			}
+		}
+
+		// [remake] The depth wrap was acquired once before the luma pass; release it once here, after
+		// both the metering read and the particle depth injection are done.
+		if (depthInjectionReady && g_ptDepthWrapped) {
+			ID3D11Resource* wrappedDepthResource = g_ptDepthWrapped.get();
+			g_on12Device->ReleaseWrappedResources(&wrappedDepthResource, 1);
 		}
 
 		auto& mainCopy = renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
@@ -2005,9 +2397,22 @@ float main(float4 position : SV_Position) : SV_Depth
 		g_active = false;
 		g_compositeReady = false;
 		g_compositeCB = nullptr;
+		g_lumaCB = nullptr;
 		g_lumaPS = nullptr;
 		g_lumaRtv = nullptr;
 		g_lumaRT = nullptr;
+		// [remake] local exposure resources
+		g_localDownsamplePS = nullptr;
+		g_bilateralHPS = nullptr;
+		g_bilateralVPS = nullptr;
+		g_localLumaAsrv = nullptr;
+		g_localLumaBsrv = nullptr;
+		g_localLumaArtv = nullptr;
+		g_localLumaBrtv = nullptr;
+		g_localLumaA = nullptr;
+		g_localLumaB = nullptr;
+		g_localWidth = 0;
+		g_localHeight = 0;
 		for (auto& s : g_lumaStaging) {
 			s = nullptr;
 		}
@@ -2017,6 +2422,11 @@ float main(float4 position : SV_Position) : SV_Depth
 		g_ptWrappedSrv = nullptr;
 		g_ptWrapped = nullptr;
 		g_ptWrappedSource = nullptr;
+		g_compositeVS = nullptr;
+		g_compositePS = nullptr;
+		g_depthPS = nullptr;
+		g_compositeRaster = nullptr;
+		g_depthWriteState = nullptr;
 		ShutdownCopyInfrastructure();
 		g_on12Device2 = nullptr;
 		g_on12Device = nullptr;

@@ -279,3 +279,17 @@ eastl::shared_ptr<DescriptorHandle> TextureManager::GetDescriptor(RE::BSGraphics
 		return it->second->descriptorHandle;
 	}
 }
+
+nvrhi::ITexture* TextureManager::GetTextureByDescriptor(DescriptorIndex index)
+{
+	if (index < 0)
+		return nullptr;
+
+	std::scoped_lock lock(m_TexturesMutex);
+	for (const auto& [key, reference] : m_Textures) {
+		if (reference && reference->descriptorHandle && reference->descriptorHandle->Get() == index)
+			return reference->texture.Get();
+	}
+
+	return nullptr;
+}

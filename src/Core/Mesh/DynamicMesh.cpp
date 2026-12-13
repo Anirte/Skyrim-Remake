@@ -143,7 +143,8 @@ DynamicMesh::DynamicMesh(RE::BSDynamicTriShape* bsDynamicTriShape, nvrhi::IComma
 
 	// Morphs always go through VertexAnimation, which produces the skinning input.
 	m_IsTreeAnim = Util::Adapter::IsTreeAnim(geometryData.shaderProperty, m_VertexDesc);
-	if (!CreateAnimatedPositionBuffer())
+	// [remake] pass the command list so the animated buffer gets a rest-pose seed
+	if (!CreateAnimatedPositionBuffer(commandList))
 		return;
 
 	// The animated positions start uninitialized; always run the first evaluation.
@@ -161,6 +162,17 @@ DynamicMesh::DynamicMesh(RE::BSDynamicTriShape* bsDynamicTriShape, nvrhi::IComma
 
 void DynamicMesh::UpdateDynamicData(void* dynamicData, uint32_t dataSize)
 {
+	// [remake] Guard the staging copy: the engine can hand us a morph array whose size disagrees
+	// with the one captured at creation (morph swaps), and memcmp/memcpy would run past the end.
+	if (!dynamicData || dataSize == 0 || dataSize > m_DynamicData.size()) {
+		static bool s_warned = false;
+		if (!s_warned) {
+			s_warned = true;
+			logger::warn("DynamicMesh::UpdateDynamicData - '{}' ignored {} bytes (staging size {})", m_Name, dataSize, m_DynamicData.size());
+		}
+		return;
+	}
+
 	if (std::memcmp(m_DynamicData.data(), dynamicData, dataSize) == 0)
 		return;
 
@@ -172,12 +184,17 @@ void DynamicMesh::UpdateDynamicData(void* dynamicData, uint32_t dataSize)
 void DynamicMesh::SetSkinningBufferStates(nvrhi::ICommandList* commandList, bool writing)
 {
 	SkinnedMesh::SetSkinningBufferStates(commandList, writing);
-	if (writing)
+
+	// [remake] Both dynamic buffers can be missing on a partially built mesh; never feed a null
+	// handle to setBufferState.
+	if (writing && m_OriginalDynamicBuffer)
 		commandList->setBufferState(m_OriginalDynamicBuffer, nvrhi::ResourceStates::ShaderResource);
 
-	commandList->setBufferState(m_DynamicBuffer, writing
-		? nvrhi::ResourceStates::UnorderedAccess
-		: nvrhi::ResourceStates::ShaderResource | nvrhi::ResourceStates::AccelStructBuildInput);
+	if (m_DynamicBuffer) {
+		commandList->setBufferState(m_DynamicBuffer, writing
+			? nvrhi::ResourceStates::UnorderedAccess
+			: nvrhi::ResourceStates::ShaderResource | nvrhi::ResourceStates::AccelStructBuildInput);
+	}
 }
 
 bool DynamicMesh::UpdateAnimationSource(nvrhi::ICommandList* commandList)

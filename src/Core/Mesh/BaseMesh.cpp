@@ -14,6 +14,13 @@
 #include "Core/OmmManager.h"
 #include "Types/RE/RE.h"
 #include "interop/Triangle.hlsli"
+#include "Core/TextureManager.h"
+#include "Core/MaterialTexture.h"
+#include "Core/Material/Skyrim/LightingMaterial.h" // [remake] material payloads for the alpha-coverage filters
+#include "Core/Material/Skyrim/PBRMaterial.h"
+#include "Core/Material/Skyrim/EffectMaterial.h"
+
+#include <algorithm>
 
 BaseMesh::~BaseMesh()
 {
@@ -25,6 +32,10 @@ BaseMesh::~BaseMesh()
 
 	if (m_MeshIndex != UINT16_MAX)
 		meshManager->ReleaseMeshIndex(m_MeshIndex);
+
+	// [remake] Pending GPU OMM bakes must never touch a destroyed mesh.
+	if (m_AliveToken)
+		*m_AliveToken = false;
 }
 
 eastl::unique_ptr<BaseMesh> BaseMesh::Create(RE::BSTriShape* bsTriShape, nvrhi::ICommandList* commandList)
@@ -68,7 +79,12 @@ eastl::unique_ptr<BaseMesh> BaseMesh::Create(RE::BSTriShape* bsTriShape, nvrhi::
 #endif
 
 #if defined(SKYRIM)
-		if (Util::Adapter::IsTreeAnim(geometryData.shaderProperty, geometryData.rendererData->vertexDesc))
+		// [remake] some meshes (e.g. TreePineForest) keep full vertex flags on BSGeometry::vertexDesc
+		// while rendererData->vertexDesc has zeroed flag bits; fall back when flags are missing.
+		const auto treeAnimDesc = (geometryData.rendererData->vertexDesc.GetFlags() != 0) ?
+			geometryData.rendererData->vertexDesc :
+			geometryData.vertexDesc;
+		if (Util::Adapter::IsTreeAnim(geometryData.shaderProperty, treeAnimDesc))
 			return validate(eastl::make_unique<TreeAnimMesh>(bsTriShape, commandList));
 #endif
 
@@ -184,7 +200,8 @@ BaseMesh::BufferDescriptor BaseMesh::CreateDX12Buffer(
 	const char* logContext,
 	const char* resourceKind,
 	DescriptorTableManager* descriptorTable,
-	uint64_t offset)
+	uint64_t offset,
+	nvrhi::Format format)
 {
 	BufferDescriptor buffer{};
 
@@ -210,6 +227,10 @@ BaseMesh::BufferDescriptor BaseMesh::CreateDX12Buffer(
 		.enableAutomaticStateTracking(nvrhi::ResourceStates::ShaderResource)
 		.setIsAccelStructBuildInput(true)
 		.setDebugName(debugName);
+
+	// [remake] Optional typed format (index buffers) read by the GPU OMM baker.
+	if (format != nvrhi::Format::UNKNOWN)
+		bufferDesc.setFormat(format);
 
 	auto device = Renderer::GetSingleton()->GetDevice();
 	buffer.m_Buffer = device->createHandleForNativeBuffer(
@@ -258,7 +279,9 @@ BaseMesh::BufferDescriptor BaseMesh::CreateIndexBuffer(RE::BSGraphics::TriShape*
 		"BaseMesh::CreateIndexBuffer",
 		"index",
 		descriptorTable,
-		offset);
+		offset,
+		// [remake] nvrhi's OMM baker reads indexBuffer->getDesc().format; Skyrim index buffers are 16-bit.
+		nvrhi::Format::R16_UINT);
 }
 
 BaseMesh::BufferDescriptor BaseMesh::CreateVertexBuffer(RE::BSGraphics::TriShape* triShape)
@@ -337,7 +360,11 @@ void BaseMesh::Update([[ maybe_unused ]] nvrhi::ICommandList* commandList)
 	// Update Geometry Desc opaque flag
 	{
 		const bool prevAlpha = m_Flags.all(Flags::Alpha);
-		const bool alpha = m_Properties.IsAlpha();
+		// [remake] Portal window glass must stay a non-opaque BLAS geometry so the lattice can be
+		// resolved per texel instead of blocking the whole aperture.
+		const bool portalGlass =
+			(m_Properties.GetData().ShaderFlags & Properties::kPortalWindowGlass) != 0u;
+		const bool alpha = m_Properties.IsAlpha() || portalGlass;
 		if (prevAlpha != alpha)
 		{
 			m_Flags.set(alpha, Flags::Alpha);
@@ -424,6 +451,10 @@ bool BaseMesh::IsHidden() const
 void BaseMesh::OnDestroy() {
 	std::scoped_lock lock(m_BSTriShapeMutex);
 	m_BSTriShape = nullptr;
+
+	// [remake] Pending GPU OMM bakes must never touch a destroyed mesh.
+	if (m_AliveToken)
+		*m_AliveToken = false;
 }
 
 bool BaseMesh::SetOwner(RE::TESObjectREFR* owner)
@@ -511,6 +542,46 @@ void BaseMesh::WriteTransform() const
 	sceneGraph->WriteTransformData(m_MeshIndex, m_Transform, m_PrevTransform);
 }
 
+void BaseMesh::AttachOmmResource(size_t geometryIndex, const std::shared_ptr<OmmResource>& resource)
+{
+	if (!resource)
+		return;
+
+	if (m_OmmResources.size() < m_GeometryEntries.size())
+		m_OmmResources.resize(m_GeometryEntries.size());
+
+	if (geometryIndex < m_OmmResources.size())
+		m_OmmResources[geometryIndex] = resource;
+
+	m_OmmResource = resource;
+
+	// [remake] One mesh-level hash drives BLAS sharing; mix every attached geometry resource.
+	uint64_t hash = 14695981039346656037ull;
+	for (const auto& entryResource : m_OmmResources) {
+		const uint64_t value = entryResource ? entryResource->contentHash : 0;
+		hash = (hash ^ value) * 1099511628211ull;
+	}
+	m_OmmHash = hash;
+
+	if (geometryIndex >= m_GeometryEntries.size())
+		return;
+
+	auto& entry = m_GeometryEntries[geometryIndex];
+	if (entry.desc.geometryType != nvrhi::rt::GeometryType::Triangles)
+		return;
+
+	auto& tris = entry.desc.geometryData.triangles;
+	tris.opacityMicromap = resource->opacityMicromap;
+	tris.ommIndexBuffer = resource->indexBuffer;
+	// Each geometry entry owns its own micromap array, so its triangle list starts at 0.
+	tris.ommIndexBufferOffset = 0;
+	tris.ommIndexFormat = resource->indexFormat;
+	tris.pOmmUsageCounts = resource->indexHistogram.data();
+	tris.numOmmUsageCounts = static_cast<uint32_t>(resource->indexHistogram.size());
+
+	OnOmmAttached();
+}
+
 void BaseMesh::SetupOpacityMicromap(nvrhi::ICommandList* commandList)
 {
 	if (!Util::Adapter::GetAlphaProperty(m_BSTriShape))
@@ -521,26 +592,178 @@ void BaseMesh::SetupOpacityMicromap(nvrhi::ICommandList* commandList)
 	if (!ommManager || !ommManager->IsSupported())
 		return;
 
+	// 1. Pre-baked payload shipped in the mesh extra data (shared triangle offsets inside one array).
 	m_OmmResource = ommManager->GetOrCreate(m_BSTriShape, commandList);
-	if (!m_OmmResource) {
-		logger::debug("BaseMesh::SetupOpacityMicromap - OMM Resource not found for {}.", GetName().c_str());
+	if (m_OmmResource) {
+		m_OmmHash = m_OmmResource->contentHash;
+
+		uint64_t triangleOffset = 0;
+		for (auto& entry : m_GeometryEntries) {
+			if (entry.desc.geometryType == nvrhi::rt::GeometryType::Triangles) {
+				auto& tris = entry.desc.geometryData.triangles;
+				tris.opacityMicromap = m_OmmResource->opacityMicromap;
+				tris.ommIndexBuffer = m_OmmResource->indexBuffer;
+				tris.ommIndexBufferOffset = triangleOffset * sizeof(uint16_t);
+				tris.ommIndexFormat = m_OmmResource->indexFormat;
+				tris.pOmmUsageCounts = m_OmmResource->indexHistogram.data();
+				tris.numOmmUsageCounts = static_cast<uint32_t>(m_OmmResource->indexHistogram.size());
+
+				triangleOffset += tris.indexCount / 3;
+			}
+		}
 		return;
 	}
 
-	m_OmmHash = m_OmmResource->contentHash;
+	// 2. Asynchronous GPU bake ([OMM] EnableGpuOmmBake).
+	if (!ommManager->IsGpuBakeEnabled() || !commandList || !m_Material)
+		return;
 
-	uint64_t triangleOffset = 0;
-	for (auto& entry : m_GeometryEntries) {
-		if (entry.desc.geometryType == nvrhi::rt::GeometryType::Triangles) {
-			auto& tris = entry.desc.geometryData.triangles;
-			tris.opacityMicromap = m_OmmResource->opacityMicromap;
-			tris.ommIndexBuffer = m_OmmResource->indexBuffer;
-			tris.ommIndexBufferOffset = triangleOffset * sizeof(uint16_t);
-			tris.ommIndexFormat = nvrhi::Format::R16_UINT;
-			tris.pOmmUsageCounts = m_OmmResource->indexHistogram.data();
-			tris.numOmmUsageCounts = static_cast<uint32_t>(m_OmmResource->indexHistogram.size());
+	EnqueueGpuOmmBakes(*ommManager);
+}
 
-			triangleOffset += tris.indexCount / 3;
+void BaseMesh::EnqueueGpuOmmBakes(OmmManager& ommManager)
+{
+	if (!m_BSTriShape)
+		return;
+
+	// [remake] Refresh the property block first: the constructor leaves m_Properties at defaults,
+	// so ShaderFlags/Alpha would otherwise be stale when the bake filters are evaluated.
+	m_Properties.Update(m_BSTriShape, m_Flags.all(Flags::Eyes));
+
+	auto* alphaProperty = Util::Adapter::GetAlphaProperty(m_BSTriShape);
+	if (!alphaProperty)
+		return;
+
+	// Alpha-test only: blending/additive cutouts are not binary and cannot be baked as an OMM.
+	if (!alphaProperty->GetAlphaTesting() || alphaProperty->GetAlphaBlending())
+		return;
+
+	auto* shaderProperty = Util::Adapter::GetGeometryRuntimeData(m_BSTriShape).shaderProperty;
+	if (!shaderProperty)
+		return;
+
+	const auto& properties = m_Properties.GetData();
+	const uint32_t shaderFlags = properties.ShaderFlags;
+
+	// Vertex-alpha foliage uses per-vertex alpha, not the texture alpha channel.
+	if ((shaderFlags & Properties::kVertexAlpha) && !(shaderFlags & Properties::kTreeAnim))
+		return;
+	if (shaderFlags & (Properties::kGrayscaleToPaletteAlpha | Properties::kRefraction))
+		return;
+	if (properties.Alpha < 0.999f)
+		return;
+
+	const auto* materialData = m_Material->GetData();
+	if (!materialData)
+		return;
+
+	// [remake] Distant tree atlases and very large geometries are skipped: their bake dominates a
+	// frame's GPU submission and triggers a TDR (Device Removed) while a cell streams in.
+	if (materialData->Type == MaterialBase::Type::DistantTree)
+		return;
+
+	// [remake] The shader multiplies the sampled alpha by the material alpha (RemakeGeometry.hlsli),
+	// so a non-unit value would make the baked cutout diverge from the traced silhouette.
+	MaterialBase* material = m_Material.get();
+	if (dynamic_cast<LightingMaterial*>(material)) {
+		const auto* lightingData = static_cast<const LightingMaterialData*>(materialData);
+		if (static_cast<float>(lightingData->MaterialAlpha) < 0.999f)
+			return;
+	} else if (dynamic_cast<PBRMaterial*>(material)) {
+		const auto* pbrData = static_cast<const PBRMaterialData*>(materialData);
+		if (static_cast<float>(pbrData->MaterialAlpha) < 0.999f)
+			return;
+	} else if (dynamic_cast<EffectMaterial*>(material)) {
+		const auto* effectData = static_cast<const EffectMaterialData*>(materialData);
+		if (static_cast<float>(effectData->BaseColor.w) < 0.999f)
+			return;
+	}
+
+	// Non-unit UV transforms are applied in the shader; the baker only sees raw UVs.
+	const float offsetU = static_cast<float>(materialData->TexCoordOffset.x);
+	const float offsetV = static_cast<float>(materialData->TexCoordOffset.y);
+	const float scaleU = static_cast<float>(materialData->TexCoordScale.x);
+	const float scaleV = static_cast<float>(materialData->TexCoordScale.y);
+	if (offsetU != 0.0f || offsetV != 0.0f || scaleU != 1.0f || scaleV != 1.0f)
+		return;
+
+	const uint32_t vertexFlags = m_VertexDesc.GetFlags();
+	if (vertexFlags == 0 || (vertexFlags & RE::BSGraphics::Vertex::Flags::VF_UV) == 0)
+		return;
+
+	const uint16_t vertexStride = Util::Geometry::GetStoredVertexSize(m_VertexDesc);
+	if (vertexStride == 0)
+		return;
+
+	nvrhi::IBuffer* restVertexBuffer = nullptr;
+	uint64_t restVertexOffset = 0;
+	if (!GetRestVertexBuffer(restVertexBuffer, restVertexOffset) || !restVertexBuffer)
+		return;
+
+	const auto* alphaMaterialTexture = m_Material->GetPrimaryAlphaTexture();
+	if (!alphaMaterialTexture || !alphaMaterialTexture->sourceTexture)
+		return;
+
+	const uint16_t descriptorIndex = alphaMaterialTexture->texture.GetDescriptorIndex();
+	if (descriptorIndex == UINT16_MAX)
+		return;
+
+	auto* alphaTexture = Scene::GetSingleton()->GetSceneGraph()->GetTextureManager()->GetTextureByDescriptor(descriptorIndex);
+	if (!alphaTexture)
+		return;
+
+	const auto& textureDesc = alphaTexture->getDesc();
+	if (textureDesc.dimension != nvrhi::TextureDimension::Texture2D || textureDesc.width <= 1 || textureDesc.height <= 1)
+		return;
+
+	const uint64_t texCoordOffset = restVertexOffset +
+		m_VertexDesc.GetAttributeOffset(RE::BSGraphics::Vertex::Attribute::VA_TEXCOORD0);
+	float alphaCutoff = std::clamp(alphaProperty->alphaThreshold / 255.0f, 0.0f, 1.0f);
+
+	// [remake] Two-sided foliage uses a softened cutout in the shader so 1-2px twigs stay connected;
+	// the bake must sample with the same threshold.
+	if ((shaderFlags & Properties::kTwoSided) != 0)
+		alphaCutoff = std::min(alphaCutoff, 0.35f);
+
+	// [remake] Vanilla lighting materials with kClampSClampT sample the diffuse map with clamped UVs;
+	// the baker has to match or the cutout silhouette shifts at the texture border.
+	nvrhi::SamplerAddressMode sampleMode = nvrhi::SamplerAddressMode::Wrap; // [remake]
+	if (shaderProperty->GetMaterialType() == RE::BSShaderMaterial::Type::kLighting) {
+		if (auto* lightingMaterial = static_cast<RE::BSLightingShaderMaterialBase*>(shaderProperty->material)) {
+			if (lightingMaterial->textureClampMode ==
+				static_cast<std::int32_t>(RE::BSGraphics::TextureAddressMode::kClampSClampT)) {
+				sampleMode = nvrhi::SamplerAddressMode::Clamp;
+			}
 		}
+	}
+
+	const auto& aliveToken = m_AliveToken;
+
+	for (size_t i = 0; i < m_GeometryEntries.size(); ++i) {
+		const auto& entry = m_GeometryEntries[i];
+		if (entry.desc.geometryType != nvrhi::rt::GeometryType::Triangles)
+			continue;
+
+		const auto& tris = entry.desc.geometryData.triangles;
+		if (!tris.indexBuffer || tris.indexCount < 3)
+			continue;
+		// [remake] Bound the per-bake triangle count: oversized meshes are the TDR risk.
+		if (tris.indexCount / 3u > 30000u)
+			continue;
+
+		OmmManager::GpuBakeRequest request;
+		request.indexBuffer = tris.indexBuffer;
+		request.indexOffset = tris.indexOffset;
+		request.indexCount = tris.indexCount;
+		request.vertexCount = tris.vertexCount;
+		request.texCoordBuffer = restVertexBuffer;
+		request.texCoordOffset = texCoordOffset;
+		request.texCoordStride = vertexStride;
+		request.texCoordFormat = nvrhi::Format::R16_FLOAT;
+		request.alphaTexture = alphaTexture;
+		request.alphaCutoff = alphaCutoff;
+		request.sampleMode = sampleMode; // [remake] Clamp when the vanilla material clamps
+
+		ommManager.EnqueueGpuBake(this, aliveToken, i, request);
 	}
 }
