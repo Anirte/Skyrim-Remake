@@ -41,7 +41,7 @@ uint32_t BLASInstanceCluster::Update()
 void BLASInstanceCluster::AppendInstanceDescs(eastl::vector<nvrhi::rt::InstanceDesc>& outDescs) const
 {
 	auto* blas = GetBLAS();
-	if (!m_IsValid || !blas)
+	if (!m_IsValid || m_Members.empty() || !blas || blas->getDeviceAddress() == 0)
 		return;
 
 	const auto& instances = m_Members.front()->AsInstancedMesh()->GetInstances();

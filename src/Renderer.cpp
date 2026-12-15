@@ -1,6 +1,7 @@
 #include <PCH.h>
 #include "Hooks.h"
 #include "Renderer.h"
+#include "Core/ClusterManager.h"
 #include "Scene.h"
 
 #include <Rtxdi/RtxdiUtils.h>
@@ -127,6 +128,10 @@ namespace
 Renderer::Renderer()
 {
 	m_RenderGraph = eastl::make_unique<RenderGraph>(this);
+
+	// [remake] Serial fence for GPU-only wait-before-submit ordering (created lazily against
+	// the native device in Initialize; here only the member defaults are established).
+	m_SerialFenceValue = 0;
 }
 
 void Renderer::BuildFormatMapping()
@@ -194,6 +199,21 @@ bool Renderer::Initialize(RendererSettings* rendererSettings, ID3D11Device5* d3d
 
 	m_NativeD3D11Device = d3d11Device;
 	m_NativeD3D12Device = d3d12Device;
+
+	// [remake] Create the GPU-only serial fence used by the wait-before-submit ordering
+	// when the CPU guard is disabled (PreSubmitWait=0). Failure just disables that mode.
+	if (d3d12Device && !m_SerialFence)
+	{
+		if (FAILED(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(m_SerialFence.put()))))
+		{
+			m_SerialFence = nullptr;
+			logger::warn("[Host] serial fence creation failed; GPU-ordering mode unavailable");
+		}
+		else
+		{
+			logger::info("[Host] serial fence created for GPU-only wait-before-submit ordering");
+		}
+	}
 
 	D3D12_FEATURE_DATA_SHADER_MODEL smFeature{ D3D_SHADER_MODEL_6_9 };
 	if (SUCCEEDED(d3d12Device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &smFeature, sizeof(smFeature))))
@@ -280,6 +300,7 @@ void Renderer::PostInitialize()
 	}
 
 	logger::info("Supported Features: {}", features);
+	ClusterManager::GetSingleton()->Initialize();
 
 	// Keep the ray tracing backend selection consistent with device support.
 	if (m_Settings.UseRayQuery && !SupportsFeature(nvrhi::Feature::RayQuery)) {
@@ -773,7 +794,42 @@ void Renderer::EndExecution()
 
 	auto device = GetDevice();
 
+	// [remake] Inter-frame GPU ordering guard: frame N+1's command list must not execute on
+	// the GPU while frame N is still dispatching, because frame N+1's early passes write
+	// resources (vertex animation, skinning, cluster BLAS refits) that frame N's compute
+	// TraceRayInline reads through the TLAS / bindless tables. Proven a pure GPU-GPU
+	// inter-frame overlap by the wait-before-submit test; a NULL UAV barrier pair (head of
+	// frame + after RemakePathTracing) did NOT fix it (RTX 4090 ignores the barrier for
+	// SRV TLAS reads vs AS builds in the next command list).
+	// Two modes, selected by DeveloperSettings::Get().preSubmitWait:
+	//  - on: CPU waitEventQuery(prev) before submit (reference implementation, proven clean);
+	//  - off: pure GPU queue sync - Signal(serial, v) after submit of frame N, Wait(serial, v)
+	//    on the same graphics queue before submit of frame N+1. No CPU stall.
+	if (DeveloperSettings::Get().preSubmitWait)
+	{
+		const uint32_t prevSlotIdx = (m_CurrentSlot + Constants::MAX_FRAMES_IN_FLIGHT - 1) % Constants::MAX_FRAMES_IN_FLIGHT;
+		const auto& prevSlot = m_FrameSlots[prevSlotIdx];
+		if (prevSlot.inFlight && prevSlot.eventQuery)
+			device->waitEventQuery(prevSlot.eventQuery);
+	}
+	else if (m_SerialFence)
+	{
+		auto* queue = static_cast<ID3D12CommandQueue*>(device->getNativeQueue(nvrhi::ObjectTypes::D3D12_CommandQueue, nvrhi::CommandQueue::Graphics));
+		if (queue && m_SerialFenceValue > 0)
+			queue->Wait(m_SerialFence.get(), m_SerialFenceValue);
+	}
+
 	const uint64_t fenceValue = SubmitCommandList(m_CommandList);
+
+	if (!DeveloperSettings::Get().preSubmitWait && m_SerialFence)
+	{
+		auto* queue = static_cast<ID3D12CommandQueue*>(device->getNativeQueue(nvrhi::ObjectTypes::D3D12_CommandQueue, nvrhi::CommandQueue::Graphics));
+		if (queue)
+		{
+			++m_SerialFenceValue;
+			queue->Signal(m_SerialFence.get(), m_SerialFenceValue);
+		}
+	}
 
 	auto& slot = m_FrameSlots[m_CurrentSlot];
 	slot.fenceValue = fenceValue;

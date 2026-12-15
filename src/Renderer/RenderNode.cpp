@@ -1,8 +1,31 @@
 #include "RenderNode.h"
+#include "Utils/DredMarkers.h"
 #include "Scene.h"
 #include "Renderer.h"
+#include "Host/PerfStats.h"
 
 #include <chrono>
+#include <mutex>
+#include <string>
+
+namespace
+{
+	std::mutex g_lastPassMutex;
+	eastl::string g_lastPassName;
+	uint64_t g_lastPassFrame = 0;
+}
+
+eastl::string GetLastExecutedPassName()
+{
+	std::scoped_lock lock(g_lastPassMutex);
+	return g_lastPassName;
+}
+
+uint64_t GetLastExecutedPassFrame()
+{
+	std::scoped_lock lock(g_lastPassMutex);
+	return g_lastPassFrame;
+}
 
 void RenderNode::ResolutionChanged(uint2 resolution)
 {
@@ -33,12 +56,20 @@ void RenderNode::Execute(nvrhi::ICommandList* commandList)
 	if (m_RenderPass) {
 		m_RenderPass->EnsureInitialized();
 
-		auto& debugSettings = Scene::GetSingleton()->m_Settings.DebugSettings;
+		// Unconditional PIX markers: DRED v1.2 breadcrumb contexts are built from these names.
+		const std::string passMarker = std::format("{} - Pass", m_Name.c_str());
+		DredMarkers::Begin(commandList, passMarker.c_str());
 
-		if (debugSettings.Markers)
-			commandList->beginMarker(std::format("{} - Pass", m_Name.c_str()).c_str());
+		{
+			std::scoped_lock lock(g_lastPassMutex);
+			g_lastPassName = m_Name;
+			g_lastPassFrame = Renderer::GetSingleton()->GetFrameIndex();
+		}
 
-		if (debugSettings.Timings != TimingMode::Disabled) {
+		// The MCP bridge (skyrim_perf_stats) and the overlay both read per-pass timings, so queries are
+		// recorded whenever the perf stats are enabled, even with TimingMode::Disabled.
+		const auto& debugSettings = Scene::GetSingleton()->m_Settings.DebugSettings;
+		if (debugSettings.Timings != TimingMode::Disabled || Host::Perf::StatsEnabled()) {
 			if (!m_TimerQueries[currentSlot])
 				m_TimerQueries[currentSlot] = Renderer::GetSingleton()->GetDevice()->createTimerQuery();
 
@@ -57,7 +88,6 @@ void RenderNode::Execute(nvrhi::ICommandList* commandList)
 			m_RenderPass->Execute(commandList);
 		}
 
-		if (debugSettings.Markers)
-			commandList->endMarker();
+		DredMarkers::End(commandList);
 	}
 }

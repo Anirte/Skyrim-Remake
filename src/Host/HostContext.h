@@ -11,6 +11,10 @@ namespace Host
 	// Create the host D3D12 device and its queues. When a_adapter is null the best adapter is picked.
 	bool CreateOwnDevice(IDXGIAdapter* a_adapter);
 
+	// [remake] Drain the D3D12 info queue into the CERT log (unique message IDs only). No-op unless
+	// the device was created with CERT_D3D12_DEBUG=1. Called from Bootstrap::DeviceLost.
+	void PumpDebugLayerMessages();
+
 	ID3D12Device5* GetDevice();
 	ID3D12CommandQueue* GetGraphicsQueue();
 	ID3D12CommandQueue* GetComputeQueue();

@@ -3,6 +3,8 @@
 #include "Scene.h"
 #include "ShaderCache.h"
 #include "Pass/Utility/Atmosphere.h" // [remake] E2
+#include "Core/ClusterManager.h"
+#include "Remake/Grass/GrassCoverSpawner.h"
 
 #include "Interop/SharcTypes.h"
 
@@ -141,6 +143,8 @@ namespace Pass
 			nvrhi::BindingLayoutItem::RawBuffer_SRV(19),        // MeshSlotRemap
 			nvrhi::BindingLayoutItem::RawBuffer_SRV(20),        // PropertiesBuffer
 			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(23), // InstanceTransforms
+			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(16), // [remake][RTXMG] ClusterTriOffsets
+			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(17), // [remake][RTXMG] ClusterTriMap
 			nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0),
 			nvrhi::BindingLayoutItem::StructuredBuffer_UAV(1),
 			nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2)
@@ -160,6 +164,10 @@ namespace Pass
 			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(28)); // [remake]
 			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::Texture_SRV(15));
 		}
+
+		// ResolveHit reads tuft metadata even in the cache update variant.
+		if (m_RemakePipeline)
+			globalBindingLayoutDesc.bindings.push_back(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(29));
 
 		m_UpdatePass.m_BindingLayout = device->createBindingLayout(globalBindingLayoutDesc);
 
@@ -377,6 +385,12 @@ namespace Pass
 	void SHaRC::CheckBindings()
 	{
 		uint32_t currentSlot = GetRenderer()->GetCurrentSlot();
+		auto* clusterMgr = ClusterManager::GetSingleton();
+		const uint64_t clusterVer = clusterMgr->GetTriMapVersion();
+		if (clusterVer != m_ClusterTriMapVersion) {
+			m_ClusterTriMapVersion = clusterVer;
+			m_BindingSetDirty.fill(true);
+		}
 		if (!m_BindingSetDirty[currentSlot] && m_UpdatePass.m_BindingSets[currentSlot])
 			return;
 
@@ -409,6 +423,8 @@ namespace Pass
 			nvrhi::BindingSetItem::RawBuffer_SRV(19, sceneGraph->GetMeshSlotRemapBuffer()),
 			nvrhi::BindingSetItem::RawBuffer_SRV(20, sceneGraph->GetPropertiesBuffer()),
 			nvrhi::BindingSetItem::StructuredBuffer_SRV(23, sceneGraph->GetMeshManager()->GetInstanceTransformBuffer()),
+			nvrhi::BindingSetItem::StructuredBuffer_SRV(16, clusterMgr->GetClusterTriOffsetsBuffer()),
+			nvrhi::BindingSetItem::StructuredBuffer_SRV(17, clusterMgr->GetClusterTriMapBuffer()),
 			nvrhi::BindingSetItem::StructuredBuffer_UAV(0, m_HashEntriesBuffer),
 			nvrhi::BindingSetItem::StructuredBuffer_UAV(1, m_LockBuffer),
 			nvrhi::BindingSetItem::StructuredBuffer_UAV(2, m_AccumulationBuffer)
@@ -426,6 +442,11 @@ namespace Pass
 			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(14, m_Atmosphere->GetSkyViewLUT()));
 			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(28, m_Atmosphere->GetBeerMap())); // [remake]
 			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::Texture_SRV(15, m_Atmosphere->GetTransmittanceLUT()));
+		}
+
+		if (m_RemakePipeline) {
+			auto* metadata = GrassCoverSpawner::GetSingleton()->GetMetaBuffer(GetRenderer()->GetDevice());
+			bindingSetDesc.bindings.push_back(nvrhi::BindingSetItem::StructuredBuffer_SRV(29, metadata));
 		}
 
 		m_UpdatePass.m_BindingSets[currentSlot] = GetRenderer()->GetDevice()->createBindingSet(bindingSetDesc, m_UpdatePass.m_BindingLayout);

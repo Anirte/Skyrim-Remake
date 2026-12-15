@@ -1,4 +1,5 @@
 #include "Core/Light.h"
+#include "Utils/DredMarkers.h"
 #include "Renderer.h"
 #include "Scene.h"
 #include "SceneGraph.h"
@@ -71,9 +72,9 @@ void Light::UpdateTLAS(nvrhi::ICommandList* commandList)
 
 	if (dirtyFlags != DirtyFlags::None || rebuild)
 	{
-		commandList->beginMarker("Light TLAS Update");
+		DredMarkers::Begin(commandList, "Light TLAS Update");
 		commandList->buildTopLevelAccelStruct(m_TopLevelAS, m_InstanceDescs.data(), m_InstanceDescs.size());
-		commandList->endMarker();
+		DredMarkers::End(commandList);
 	}
 
 	m_LastUpdate = renderer->GetFrameIndex();

@@ -97,12 +97,19 @@ protected:
 public:
 	// [remake] TreeSteady: TLAS instance slot assigned during population.
 	uint32_t GetInstanceIndex() const { return m_InstanceIndex; }
+
+	// [remake][RTXMG-Diag] read-only owner accessor for one-shot transform diagnostics.
+	RE::TESObjectREFR* GetOwner() const { return m_Owner; }
 protected: 
 
 	CESEAdapter::REX::EnumSet<Flags> m_Flags = Flags::None;
 
 	CESEAdapter::REX::EnumSet<DirtyFlags> m_DirtyFlags = DirtyFlags::None;
 	mutable std::mutex m_DirtyMutex;
+
+	// [remake] Set by SceneGraph::Update when the per-frame static BLAS build budget defers this
+	// cluster's rebuild; SceneGraph::BuildClusters skips it and keeps the dirty flags for next frame.
+	bool m_BuildDeferredThisFrame = false;
 
 	bool m_IsValid = false;
 
@@ -150,9 +157,20 @@ public:
 	bool Valid() const;
 
 	// Rebuilds or refits the BLAS as needed (once per frame), pulling dirty state from its members.
-	void BuildUpdate(SceneGraph* sceneGraph);
+	// [remake] Returns false when a static rebuild was deferred by the per-frame BLAS build budget;
+	// in that case the dirty flags and m_LastBuildFrame are left untouched so the next frame retries.
+	bool BuildUpdate(SceneGraph* sceneGraph, bool allowDefer = true);
+
+	// [remake] Single publish predicate shared with SceneGraph instance counting: a cluster is only
+	// published when it has a valid, address-bearing BLAS and a finite instance transform.
+	[[nodiscard]] bool HasPublishableBlas() const;
+	[[nodiscard]] bool HasFiniteTransform() const;
+	// [remake] True when the next build is a full Rebuild (may allocate a new BLAS and is
+	// throttled by the per-frame Rebuild budget). Refits (Update) and skips return false.
+	[[nodiscard]] bool NeedsFullBlasRebuild() const;
 
 	nvrhi::rt::InstanceDesc MakeInstanceDesc() const;
+	uint64_t GetClusterBlasAddress() const;
 
 	virtual uint32_t GetInstanceCount() const { return Valid() ? 1u : 0u; }
 

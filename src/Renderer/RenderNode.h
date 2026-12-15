@@ -3,6 +3,9 @@
 #include "Pass/RenderPass.h"
 #include "Constants.h"
 
+eastl::string GetLastExecutedPassName();
+uint64_t GetLastExecutedPassFrame();
+
 struct RenderNode
 {
 	RenderNode(bool enabled, const char* name) :

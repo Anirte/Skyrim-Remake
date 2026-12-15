@@ -1,5 +1,6 @@
 #include "ShaderCache.h"
 #include "ShaderUtils.h"
+#include "DeveloperSettings.h"
 #include "Util.h"
 #include "Renderer.h"
 #include <dxcapi.h>
@@ -268,7 +269,12 @@ namespace ShaderCache
 		// TODO: Consider adding cache eviction or periodic cleanup of stale entries
 		// to prevent unbounded growth of the disk cache directory.
 
-		std::filesystem::path cacheDir = std::string(PLUGIN_FOLDER) + "/CreationEngineRaytracing/ShaderCache";
+		// [remake] Generated (compiled) shader binaries go to the [Shaders] Root directory when set,
+		// else the default Data/SKSE/Plugins/CreationEngineRaytracing/ShaderCache (MO2 VFS: overwrite).
+		std::filesystem::path cacheDir = DeveloperSettings::Get().shaderCacheRoot;
+		if (cacheDir.empty()) {
+			cacheDir = std::filesystem::path(std::string(PLUGIN_FOLDER) + "/CreationEngineRaytracing/ShaderCache");
+		}
 
 		std::filesystem::path hlslPath(filePath);
 		// Build the cache filename entirely in wide characters. Narrowing the

@@ -17,6 +17,8 @@ namespace VertexAnimation
         // Write pre-skin positions to the animated position buffer; Skinning produces the final vertices.
         // Without it the pass writes the final live vertices and previous positions itself.
         static const uint32_t SkinnedOutput = (1 << 2);
+        // Params.xyz is the wind displacement in model space, w is simulation time.
+        static const uint32_t SharedWind = (1 << 3);
     }
 }
 
@@ -71,7 +73,7 @@ INTEROP_STRUCT(GrassWindData, 4)
 	// Wind displacement direction (vanilla WindVector.xy, z = 0) taken through the shape-local rotation/scale,
 	// i.e. the space the instance transform pool outputs. w = wind strength (WindVector.z).
 	float4 Wind;
-	// x = WindTimer, y = PreviousWindTimer.
+	// Native timers or, when w=1, previous shared wind displacement in xyz.
 	float4 Timers;
 	// Inverse shape-local transform: recovers the instance origin (InstanceData1.xy) from the pool transform.
 	INTEROP_ROW_MAJOR(float3x4) InverseShapeLocal;

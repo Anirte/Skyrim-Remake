@@ -192,10 +192,15 @@ struct BLASGeometryKey
 		// Periodic maintenance: releases unreferenced BLASes after GPU fence completion
 		void ProcessPendingReleases(uint64_t completedFence, uint64_t currentFrame);
 
-		// [remake] Defers release of an acceleration structure until the GPU fence recorded at
-		// call time completes. Used when a dedicated BLAS is replaced or its cluster dies while
-		// in-flight TLAS builds / traces may still reference it.
+		// [remake] Defers release until both the recorded GPU fence has completed and the resource
+		// has remained resident for at least four full frames.
+		void EnqueueRelease(const eastl::shared_ptr<BLASResource>& resource, uint64_t fenceValue, uint64_t frameIndex);
+
+		// Compatibility wrapper for callers that do not explicitly provide a fence/frame.
 		void QueueDeferredRelease(const eastl::shared_ptr<BLASResource>& resource);
+
+		// [remake] Number of BLAS builds queued for the next SubmitBuilds call.
+		[[nodiscard]] size_t GetPendingBuildCount() const noexcept { return m_PendingBuilds.size(); }
 
 		[[nodiscard]] size_t GetCachedBLASCount() const;
 		[[nodiscard]] size_t GetDedicatedBLASCount() const;
@@ -254,6 +259,7 @@ struct BLASGeometryKey
 		{
 			eastl::shared_ptr<BLASResource> resource;
 			uint64_t fence = UINT64_MAX;
+			uint64_t frameIndex = 0;
 		};
 		mutable std::mutex m_ReleaseMutex;
 		std::vector<PendingRelease> m_PendingReleases;

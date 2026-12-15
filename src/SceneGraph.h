@@ -376,6 +376,9 @@ public:
 
 	void UpdateInstancedData(RE::BSMultiStreamInstanceTriShape* a_geometry, uint32_t a_count, const void* a_data, uint32_t a_strideBytes);
 	void ClearInstancedData(RE::BSMultiStreamInstanceTriShape* a_geometry);
+
+	// [remake] Removes every render-thread reference before deferred mesh destruction.
+	void RemoveVisibleMeshReferences(BaseMesh* a_mesh);
 	InstancedData* GetOrCreateInstancedData(RE::BSTriShape* a_geometry);
 
 	void AddGrassGroup(RE::BSMultiStreamInstanceTriShape* a_geometry, RE::BSMultiStreamInstanceTriShape::InstanceGroup* a_instanceGroup);
@@ -388,8 +391,11 @@ private:
 	{
 		eastl::unique_ptr<BaseMesh> mesh;
 		uint64_t fenceValue;
+		uint64_t frameIndex; // [remake] Minimum residency before GPU handles are released.
 	};
 	eastl::vector<PendingDestroy> m_PendingMeshDestroy;
+	// [remake] Empty clusters retain their BLAS handles until in-flight frames have drained.
+	eastl::unordered_map<BLASCluster*, uint64_t> m_EmptyClusterFrames;
 
 	// [remake] TreeDiag: drives the pine live-vertex-buffer readbacks queued by BLAS clusters.
 	void ProcessTreeDiagReadbacks(nvrhi::ICommandList* commandList);

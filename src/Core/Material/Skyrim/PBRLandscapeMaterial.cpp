@@ -1,4 +1,5 @@
 #include "Core/Material/Skyrim/PBRLandscapeMaterial.h"
+#include "Core/Material/Skyrim/LandscapeMaterial.h"
 
 #include "Core/MaterialManager.h"
 #include "Renderer.h"
@@ -79,6 +80,8 @@ void PBRLandscapeMaterial::UpdateTextures(RE::BSShaderMaterial* shaderMaterial)
 
 	if (m_SpecularBackLightingTexture.Update(landMaterial->specularBackLightingTexture, renderer->GetBlackTextureDescriptor()))
 		landData->SpecularBackLightingTexture = m_SpecularBackLightingTexture.texture.GetDescriptorIndex();
+
+	landData->NoGrassLayerMask = ComputeNoGrassLayerMask(landMaterial->landscapeBaseColorTextures.data(), 6);
 
 	if (m_BaseColorTextures[0].Update(landMaterial->landscapeBaseColorTextures[0], renderer->GetGrayTextureDescriptor()))
 		landData->BaseColorTexture0 = m_BaseColorTextures[0].texture.GetDescriptorIndex();

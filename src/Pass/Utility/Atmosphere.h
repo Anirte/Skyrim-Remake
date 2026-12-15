@@ -1,5 +1,6 @@
 #pragma once
 #include <PCH.h>
+#include "AtmosphereData.hlsli"
 #include <atomic> // [remake]
 #include "Pass/RenderPass.h"
 #include "Weather/WeatherField.h" // [remake]
@@ -11,6 +12,9 @@ namespace Pass::Utility
     {
     public:
         // [remake] Share only the night-sky flag with the display pass.
+        const AtmosphereData& WindWeather() const { return *m_WindWeather; }
+        bool LocalActive() const { return m_LocalActive; }
+        bool ReplacesPrecipitation() const { return m_ReplacesPrecipitation; }
         static bool AuroraActive() { return s_AuroraActive.load(std::memory_order_relaxed); }
         inline static std::atomic<int> CloudOverride{0}; // [remake] Diagnostic only, 0 follows weather.
         explicit Atmosphere(Renderer* renderer);
@@ -46,6 +50,8 @@ namespace Pass::Utility
         nvrhi::ComputePipelineHandle m_SdfPipelines[4];
         nvrhi::BindingSetHandle m_SdfSets[4];
         nvrhi::SamplerHandle m_VolumeWrap;
+        std::unique_ptr<AtmosphereData> m_WindWeather=std::make_unique<AtmosphereData>();
+        bool m_LocalActive=false, m_ReplacesPrecipitation=false;
         bool m_NoiseReady = false;
         // [remake] Camera reconstruction history and world-space clipmap state.
         nvrhi::TextureHandle m_RawDepth, m_RawFront, m_History, m_PrevDepth;
@@ -74,6 +80,7 @@ namespace Pass::Utility
         float m_LastRawGameHour = 0.0f;
         double m_SmoothGameHour = 0.0; // [remake] Preserve sub-frame increments near midnight.
         double m_NightSeconds = 0.0; // [remake] Stop scintillation and aurora during pause.
+        double m_WindPhase = 0.0;
         float3 m_SmoothMasserDir{};
         float3 m_SmoothSecundaDir{};
         bool m_HasSmoothMasser = false;

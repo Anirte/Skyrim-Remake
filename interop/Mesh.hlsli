@@ -15,6 +15,7 @@ namespace MeshType
     static const uint Instanced = 5;
     static const uint MergedInstance = 6;
     static const uint TreeAnim = 7;
+    static const uint GrassCover = 8; // [remake][grasscover] GPU-spawned tuft (transform from GrassCoverMeta)
 }
 #endif
 

@@ -114,6 +114,10 @@ public:
 	void SetGpuBakeEnabled(bool enabled) noexcept { m_GpuBakeEnabled = enabled; }
 	[[nodiscard]] bool IsGpuBakeEnabled() const noexcept { return m_GpuBakeEnabled; }
 
+	// [remake] Diagnostics accessors: queued / in-flight GPU bakes. Render thread only.
+	[[nodiscard]] uint32_t GetPendingBakeCount() const noexcept { return static_cast<uint32_t>(m_PendingQueue.size()); }
+	[[nodiscard]] uint32_t GetInFlightBakeCount() const noexcept { return static_cast<uint32_t>(m_InFlightBakes.size()); }
+
 	// Retrieves cached or builds new GPU OMM resources for the given shape.
 	// Multiple BSTriShape instances sharing the same baked OMM data reuse the same GPU buffers and OMM array.
 	std::shared_ptr<OmmResource> GetOrCreate(RE::BSTriShape* triShape, nvrhi::ICommandList* commandList);

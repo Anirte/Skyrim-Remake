@@ -1954,6 +1954,8 @@ namespace McpNpc
 		g_deferredAimTicks = 0;
 	}
 
+	void CancelDeferredAim() { g_haveDeferredAim=false; }
+
 	void TickDeferredAim()
 	{
 		if (!g_haveDeferredAim) {

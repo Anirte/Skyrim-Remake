@@ -16,6 +16,7 @@
 #include "Events/ITLASUpdateListener.h"
 
 #include "RemakeProbeData.hlsli"
+#include "Weather/SharedWind.h"
 
 #include <atomic>
 #include <chrono>
@@ -56,10 +57,22 @@ namespace Pass
 
 		// [remake] center-pixel probe: GPU record + staging readback, armed for N seconds.
 		nvrhi::BufferHandle m_ProbeBuffer;
+		nvrhi::BufferHandle m_WeatherCells, m_WeatherPixels;
+		nvrhi::ComputePipelineHandle m_LocalWeatherPipeline;
+		bool m_ClearWeather=true;
+		bool m_WindSample=false;
+		nvrhi::BufferHandle m_WindReadback,m_ViewReadback;
+        uint64_t m_ViewFrame{};
+        int64_t m_NextView{};
+		std::unique_ptr<AtmosphereData> m_WindMetadata=std::make_unique<AtmosphereData>();
+		uint64_t m_WindFrame=0;
+		void UpdateWindGrid(nvrhi::ICommandList* commandList);
 		nvrhi::BufferHandle m_ProbeStaging;
 		std::chrono::steady_clock::time_point m_ProbeEndTime{};
 		std::chrono::steady_clock::time_point m_ProbeLastSample{};
 		bool m_ProbeCopyPending = false;
+		// [remake] frame that recorded the pending staging copy (must complete before mapBuffer)
+		uint64_t m_ProbeCopyFrame = 0;
 		std::uint32_t m_ProbeSamples = 0;
 		void CreateProbeBuffers();
 		void ReadProbe(nvrhi::ICommandList* commandList, bool active);
@@ -70,6 +83,7 @@ namespace Pass
 		eastl::vector<ShaderDefine> m_Defines;
 
 		eastl::array<bool, Constants::MAX_FRAMES_IN_FLIGHT> m_BindingSetDirty {};
+		uint64_t m_ClusterTriMapVersion = 0;
 		bool m_UseStablePlanes = false;  // Toggle for stable planes vs reference mode
 		bool m_UseRestirGI = false;
 	bool m_RemakePipeline = false;  // [remake] Э2: свой трейсер (shaders/pathtracer/RemakePathTracing.hlsl)
@@ -106,6 +120,7 @@ namespace Pass
 		void ExecuteDispatch(nvrhi::ICommandList* commandList, nvrhi::rt::PipelineHandle rayPipeline, nvrhi::rt::ShaderTableHandle shaderTable, nvrhi::ComputePipelineHandle computePipeline);
 
 		// [remake] arm the center-pixel probe (only meaningful with RemakePipeline).
+		~PathTracing() override { RemakeWeather::sceneSample.store(nullptr); RemakeWeather::windGrid.store(nullptr); }
 		void TriggerProbe(float seconds = 5.0f);
 		bool IsProbeActive() const;
 

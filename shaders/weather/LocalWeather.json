@@ -1,0 +1,12 @@
+{
+    "enabled": true,
+    "rain": 1.0,
+    "snow": 1.0,
+    "dust": 0.12,
+    "insects": 0.24,
+    "leaves": 0.16,
+    "lightning": 1.0,
+    "wetness": 1.0,
+    "snowCover": 1.0,
+    "zones": []
+}

@@ -1,4 +1,5 @@
 #include "VertexAnimation.h"
+#include "Weather/SharedWind.h"
 #include "Renderer.h"
 #include "Scene.h"
 #include "SceneGraph.h"
@@ -17,18 +18,27 @@ namespace Pass
 
 	void VertexAnimation::Initialize()
 	{
-		CreateBindingLayout();
+		m_Bend=Util::CreateStructuredBuffer<uint32_t>(GetRenderer()->GetDevice(),MAX_MESHES,"Tree displacement",true);
+        nvrhi::BufferDesc desc{};
+        desc.byteSize=MAX_MESHES*sizeof(uint32_t);
+        desc.setCpuAccess(nvrhi::CpuAccessMode::Read);
+        desc.enableAutomaticStateTracking(nvrhi::ResourceStates::CopyDest);
+        desc.debugName="Tree displacement readback";
+        m_BendRead=GetRenderer()->GetDevice()->createBuffer(desc);
+        CreateBindingLayout();
 		CreatePipeline();
 	}
 
 	void VertexAnimation::CreateBindingLayout()
 	{
 		nvrhi::BindingLayoutDesc globalBindingLayoutDesc;
-		globalBindingLayoutDesc.visibility = nvrhi::ShaderType::Compute;
+		globalBindingLayoutDesc.registerSpace=4;
+        globalBindingLayoutDesc.visibility = nvrhi::ShaderType::Compute;
 		globalBindingLayoutDesc.bindings = {
 			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0),
 			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1),
-			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2)
+			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2),
+            nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0)
 		};
 
 		m_BindingLayout = GetRenderer()->GetDevice()->createBindingLayout(globalBindingLayoutDesc);
@@ -92,12 +102,51 @@ namespace Pass
 	bool VertexAnimation::PrepareMeshes(nvrhi::ICommandList* commandList, uint32_t& numMeshes, uint32_t& numVertices)
 	{
 		m_PreparedMeshes.clear();  // [remake]
+		const auto grid=RemakeWeather::windGrid.load();
+		if (!grid || m_SmoothedTreeBend.size() > 4096)
+			m_SmoothedTreeBend.clear();
 		for (auto& [mesh, data] : m_QueuedMeshes) {
 			if (numMeshes >= MAX_MESHES) {
 				logger::critical("VertexAnimation::PrepareMeshes - Exceeded maximum mesh update limit of {}", MAX_MESHES);
 				break;
 			}
 
+#if defined(SKYRIM)
+			if (grid && (data.Flags & ::VertexAnimation::Flags::TreeAnim)) {
+				const auto& bound=mesh->GetWorldBound();
+				const auto& center=bound.center;
+				const auto& world=mesh->GetWorld();
+				const float canopyZ=center.z+bound.radius*0.5f;
+				const auto canopy=grid->Sample(center.x,center.y,canopyZ);
+				const auto regional=grid->Regional(center.x,center.y,canopyZ);
+				const float3 wind{
+					std::lerp(canopy.x,regional.x,0.5f),
+					std::lerp(canopy.y,regional.y,0.5f),
+					0.f
+				};
+				const float bend=std::min(3.0f,std::abs(data.Params.y))*0.36f/
+					std::max(0.01f,std::abs(world.scale));
+				const auto vector=world.rotate.Transpose()*RE::NiPoint3(wind.x,wind.y,0);
+				const float3 targetBend{vector.x*bend,vector.y*bend,vector.z*bend};
+				auto [itSmooth, inserted] = m_SmoothedTreeBend.emplace(mesh, targetBend);
+				if (!inserted) {
+					const float alpha = 0.18f;
+					itSmooth->second.x += (targetBend.x - itSmooth->second.x) * alpha;
+					itSmooth->second.y += (targetBend.y - itSmooth->second.y) * alpha;
+					itSmooth->second.z += (targetBend.z - itSmooth->second.z) * alpha;
+				}
+				const float basePhase = RemakeWeather::windPhase.load(std::memory_order_relaxed);
+				const float treePhase = basePhase + 3.14159f * std::sin(center.x * 0.0017f + center.y * 0.0023f);
+				data.Params=float4(itSmooth->second.x,itSmooth->second.y,itSmooth->second.z,treePhase);
+				data.Flags |= ::VertexAnimation::Flags::SharedWind;
+				if (m_SampleBend && data.VertexCount) {
+                    m_BendWorld=grid->weather.WeatherWorld;
+                    data.Flags |= 16u;
+                    m_Trees.push_back({numMeshes,data.Index,center.x,center.y,center.z,wind.x,wind.y,std::abs(world.scale)});
+                }
+                RemakeWeather::treeSamples.fetch_add(1,std::memory_order_relaxed);
+			}
+#endif
 			m_AnimationData[numMeshes++] = data;
 			m_PreparedMeshes.push_back(mesh);  // [remake]
 			numVertices = std::max(numVertices, data.VertexCount);
@@ -143,7 +192,8 @@ namespace Pass
 		bindingSetDesc.bindings = {
 			nvrhi::BindingSetItem::StructuredBuffer_SRV(0, m_Buffer[currentSlot]),
 			nvrhi::BindingSetItem::StructuredBuffer_SRV(1, m_GrassBuffer[currentSlot]),
-			nvrhi::BindingSetItem::StructuredBuffer_SRV(2, meshManager->GetInstanceTransformBuffer())
+			nvrhi::BindingSetItem::StructuredBuffer_SRV(2, meshManager->GetInstanceTransformBuffer()),
+            nvrhi::BindingSetItem::StructuredBuffer_UAV(0,m_Bend)
 		};
 
 		m_BindingSets[currentSlot] = GetRenderer()->GetDevice()->createBindingSet(bindingSetDesc, m_BindingLayout);
@@ -161,7 +211,24 @@ namespace Pass
 			return;
 		}
 
-		CheckBindings();
+		auto* renderer=GetRenderer();
+        if (m_BendFrame && renderer->GetCompletedFrameIndex()>=m_BendFrame) {
+            auto* device=renderer->GetDevice();
+            if (auto* ptr=device->mapBuffer(m_BendRead,nvrhi::CpuAccessMode::Read)) {
+                for (auto& t:m_Trees)
+                    t.cm=std::bit_cast<float>(static_cast<const uint32_t*>(ptr)[t.index])*t.scale*100.f/70.f;
+                device->unmapBuffer(m_BendRead);
+                std::lock_guard lock(Harness::guard);
+                Harness::trees.swap(m_Trees);
+                Harness::treeAt=Harness::Now();
+                Harness::treeWorld=m_BendWorld;
+                Harness::treeFrame=m_BendFrame;
+            }
+            m_BendFrame=0;
+        }
+        m_SampleBend=!m_BendFrame && m_BendRead && Harness::Now()>=m_NextBend;
+        if (m_SampleBend) m_Trees.clear();
+        CheckBindings();
 
 		uint32_t numMeshes = 0;
 		uint32_t meshVertexCount = 0;
@@ -205,6 +272,7 @@ namespace Pass
 
 		nvrhi::ComputeState state;
 		state.bindings = bindings;
+        if (m_SampleBend && !m_Trees.empty()) commandList->clearBufferUInt(m_Bend,0);
 
 		if (hasMeshes) {
 			// [remake] Transition the animation outputs (animated positions for SkinnedOutput meshes,
@@ -221,6 +289,11 @@ namespace Pass
 			state.pipeline = m_ComputePipeline;
 			commandList->setComputeState(state);
 			commandList->dispatch(numMeshes, Util::Math::DivideRoundUp(meshVertexCount, 32u));
+            if (m_SampleBend && !m_Trees.empty()) {
+                commandList->copyBuffer(m_BendRead,0,m_Bend,0,MAX_MESHES*sizeof(uint32_t));
+                m_BendFrame=renderer->GetFrameIndex();
+                m_NextBend=Harness::Now()+200;
+            }
 
 			// [remake] Transition the animation outputs back to ShaderResource after the dispatch.
 			for (auto* preparedMesh : m_PreparedMeshes) {

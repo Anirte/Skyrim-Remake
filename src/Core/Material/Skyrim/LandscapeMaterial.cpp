@@ -58,4 +58,21 @@ void LandscapeMaterial::UpdateTextures(RE::BSShaderMaterial* shaderMaterial)
 
 	if (m_NoiseTexture.Update(landMaterial->terrainNoiseTexture, renderer->GetBlackTextureDescriptor()))
 		landData->NoiseTexture = m_NoiseTexture.texture.GetDescriptorIndex();
+
+	RE::NiPointer<RE::NiSourceTexture> layerDiffs[6] = {
+		landMaterial->diffuseTexture,
+		landMaterial->landscapeDiffuseTexture[0],
+		landMaterial->landscapeDiffuseTexture[1],
+		landMaterial->landscapeDiffuseTexture[2],
+		landMaterial->landscapeDiffuseTexture[3],
+		landMaterial->landscapeDiffuseTexture[4]
+	};
+	landData->NoGrassLayerMask = ComputeNoGrassLayerMask(layerDiffs, 6);
+	if (landData->NoGrassLayerMask != 0) {
+		static uint32_t s_logCount = 0;
+		if (s_logCount < 3) {
+			++s_logCount;
+			logger::info("[grasscover] LandscapeMaterial NoGrassLayerMask=0x{:02X}", landData->NoGrassLayerMask);
+		}
+	}
 }

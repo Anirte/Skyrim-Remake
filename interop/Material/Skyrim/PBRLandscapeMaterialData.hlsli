@@ -68,7 +68,7 @@ INTEROP_STRUCT(PBRLandscapeMaterialData : MaterialBaseData, 4)
     half SpecularLevel3;
     half SpecularLevel4;
     half SpecularLevel5;
-    uint16_t Pad;
+    uint16_t NoGrassLayerMask;
 };
 VALIDATE_ALIGNMENT(PBRLandscapeMaterialData, 4);
 

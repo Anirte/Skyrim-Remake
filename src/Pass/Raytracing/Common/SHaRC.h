@@ -62,6 +62,7 @@ namespace Pass
 		virtual void Initialize() override;
 
 		eastl::array<bool, Constants::MAX_FRAMES_IN_FLIGHT> m_BindingSetDirty {};
+		uint64_t m_ClusterTriMapVersion = 0;
 		bool m_ResetCache = true;
 		uint64_t m_LightingRevision = UINT64_MAX;
 		uint32_t m_FrameCounter = 0;

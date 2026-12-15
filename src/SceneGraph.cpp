@@ -1,7 +1,10 @@
 #include "SceneGraph.h"
+#include "Utils/DredMarkers.h"
+#include "Weather/LocalState.h"
 #include "Light/KynarethWindow.h"
 
 #include "Scene.h"
+#include "Core/ClusterManager.h"
 
 #include "Renderer.h"
 #include "Util.h"
@@ -29,6 +32,8 @@
 #include "Pass/Raytracing/PathTracing.h"  // [remake] TreeSteady: ProbeArmed trigger
 #include "Core/Mesh/BaseMesh.h"  // [remake] TreeSteady: GeometryEntry
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <bit>
 #include <chrono>
@@ -558,6 +563,11 @@ void SceneGraph::UpdateLights(nvrhi::ICommandList* commandList)
 		}
 	}
 
+	// [remake] Keep the direct beam consistent with the last published cloud cover.
+	const float sunThroughClouds=RemakeWeather::sunlight.load();
+	if (sunThroughClouds>=0 && currentWeather && currentWeather->data.flags.any(
+		RE::TESWeather::WeatherDataFlag::kRainy,RE::TESWeather::WeatherDataFlag::kSnow))
+		clearFactor=sunThroughClouds;
 	float3 worldSunDir = float3(0.0f, 0.0f, 1.0f);
 	if (isDay) {
 		const float sunElevation = std::sin(dayFrac * pi) * maxElev;
@@ -1450,11 +1460,12 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 					if (it == m_Meshes.end())
 						continue;
 					auto* mesh = it->second.get();
+					RemoveVisibleMeshReferences(mesh); // [remake]
 					mesh->OnDestroy();
 					if (auto* cluster = mesh->GetCluster())
 						cluster->RemoveMember(mesh);
 					m_PendingMeshDestroy.push_back({ eastl::move(it->second),
-						Renderer::GetSingleton()->GetLastSubmittedFence() });
+						Renderer::GetSingleton()->GetLastSubmittedFence(), Renderer::GetSingleton()->GetFrameIndex() });
 					m_Meshes.erase(it);
 				}
 				windowScene.shapes.clear();
@@ -1466,7 +1477,9 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 	m_WindowSide = region && m_WindowFrames > 60 && !m_WindowScenes[region - 1].shapes.empty()
 		&& !m_WindowScenes[2 - region].shapes.empty() ? region : 0u;
 #endif
+	DredMarkers::Begin(commandList, "SG::UpdateLights");
 	UpdateLights(commandList);
+	DredMarkers::End(commandList);
 
 	const auto timings = settings.DebugSettings.Timings == TimingMode::Extended;
 	if (timings) {
@@ -1492,13 +1505,15 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 		if (it != m_Meshes.end())
 		{
 			auto* mesh = it->second.get();
+			RemoveVisibleMeshReferences(mesh); // [remake]
 			mesh->OnDestroy();
 
 			if (auto* cluster = mesh->GetCluster()) {
 				cluster->RemoveMember(mesh);
 			}
 
-			m_PendingMeshDestroy.push_back({ eastl::move(it->second), fence });
+			m_PendingMeshDestroy.push_back({ eastl::move(it->second), fence,
+				Renderer::GetSingleton()->GetFrameIndex() });
 			m_Meshes.erase(it);
 		}
 
@@ -1894,17 +1909,84 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 		phaseStart = nowTp;
 	}
 
-	// Phase D: Hide meshes whose trishapes were not visited by the traversal this frame
-	for (auto& mesh : m_PreviousVisible) {
+	// Phase D: Hide meshes whose trishapes were not visited by the traversal this frame.
+	// [remake] Static geometry stays resident for 180 frames after a missed traversal. This covers
+	// camera turns as well as landscape chunks, preventing BLAS teardown/rebuild waves.
+	static constexpr uint64_t kStaticClusterTtlFrames = 180;
+	int landHeldCount = 0;
+	int landDroppedThisFrame = 0;
+	int staticEvictedThisFrame = 0;
+	uint32_t evictedByType[16]{};
+	eastl::hash_set<BLASCluster*> heldClusters;
+	eastl::hash_set<BLASCluster*> evictedClusters;
+	for (auto* mesh : m_PreviousVisible) {
+		// [remake] Deferred destruction may have completed since the previous frame.
+		if (!mesh || mesh->IsMarkedForDestruction())
+			continue;
+		auto registryIt = m_Meshes.find(mesh->GetTriShape());
+		if (registryIt == m_Meshes.end() || registryIt->second.get() != mesh)
+			continue;
 		if (mesh->GetLastVisitedFrame() != frameIndex) {
+			const uint64_t lastVisited = mesh->GetLastVisitedFrame();
+			const bool isLandChunk = mesh->IsLandscape(); // [remake]
+			const auto type = mesh->GetType();
+			// [remake] Only immutable, built-in static meshes and landscape may outlive traversal.
+				const bool isStatic = type == BaseMesh::Type::Base || type == BaseMesh::Type::Default;
+				auto* cluster = mesh->GetCluster();
+				auto* blas = cluster ? cluster->GetBLAS() : nullptr;
+				const bool hasValidBlas = cluster && cluster->Valid() && blas && blas->getDeviceAddress() != 0;
+			if (isStatic && hasValidBlas && frameIndex >= lastVisited && (frameIndex - lastVisited) < kStaticClusterTtlFrames) {
+				m_CurrentVisible.push_back(mesh);
+				heldClusters.insert(cluster);
+				if (isLandChunk)
+					++landHeldCount;
+				continue;
+			}
+			if (isStatic) {
+				++staticEvictedThisFrame;
+				if (static_cast<size_t>(type) < eastl::size(evictedByType))
+					evictedByType[static_cast<size_t>(type)]++;
+				if (cluster)
+					evictedClusters.insert(cluster);
+			}
+			if (isLandChunk)
+				++landDroppedThisFrame;
 			mesh->SetHidden(true);
 
-			if (auto* cluster = mesh->GetCluster()) {
+			if (cluster) {
 				cluster->RemoveMember(mesh);
 			}
 
 			mesh->CommitDirtyFlags();
 		}
+	}
+	int activeLandscapeBlocks = 0;
+	for (auto* mesh : m_CurrentVisible) {
+		if (mesh && mesh->IsLandscape()) // [remake]
+			++activeLandscapeBlocks;
+	}
+	static int lastActiveLandscapeBlocks = -1;
+	if ((frameIndex % 300) == 0 || activeLandscapeBlocks != lastActiveLandscapeBlocks || landDroppedThisFrame > 0) {
+		lastActiveLandscapeBlocks = activeLandscapeBlocks;
+		logger::info("[SceneGraph] activeLandscapeBlocks={}, heldByGrace={}, dropped={}", activeLandscapeBlocks, landHeldCount, landDroppedThisFrame);
+	}
+	const size_t totalClusters = m_OwnerClusters.size() + m_OrphanClusters.size() +
+		m_SubIndexSegmentClusters.size() + m_GrassGroupClusters.size();
+	static auto lastEvictionLog = std::chrono::steady_clock::time_point{};
+	const auto now = std::chrono::steady_clock::now();
+	const bool logEviction = staticEvictedThisFrame > 0 &&
+		(now - lastEvictionLog >= std::chrono::seconds(1));
+	if ((frameIndex % 300) == 0 || logEviction) {
+		if (logEviction)
+			lastEvictionLog = now;
+		const char* typeNames[] = { "Base", "Default", "Skinned", "Dynamic", "SubIndex", "Instanced", "MergedInstance", "TreeAnim" };
+		eastl::string typeSummary;
+		for (size_t i = 0; i < eastl::size(typeNames); ++i) {
+			if (evictedByType[i] != 0)
+				typeSummary += std::format("{}={},", typeNames[i], evictedByType[i]).c_str();
+		}
+		logger::info("[SceneGraph] clusters: total={}, heldByTTL={}, evicted={}, clustersQueuedForRebuild={}, types={}",
+			totalClusters, heldClusters.size(), staticEvictedThisFrame, evictedClusters.size(), typeSummary);
 	}
 
 	CaptureWindowScene();
@@ -1926,13 +2008,22 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 	}
 
 	// Phase F: Drop clusters whose meshes were all destroyed this frame.
-	auto removeEmptyClusters = [this](auto& clusters) {
+	// [remake] Keep empty clusters for at least four frames before releasing dedicated BLAS handles.
+	auto removeEmptyClusters = [this, &frameIndex](auto& clusters) {
 		for (auto it = clusters.begin(); it != clusters.end(); ) {
 			if (it->second->Empty()) {
-				it = clusters.erase(it);
+				auto emptyIt = m_EmptyClusterFrames.find(it->second.get());
+				if (emptyIt == m_EmptyClusterFrames.end()) {
+					m_EmptyClusterFrames.emplace(it->second.get(), frameIndex);
+				} else if (frameIndex >= emptyIt->second && frameIndex - emptyIt->second >= 4) {
+					m_EmptyClusterFrames.erase(emptyIt);
+					it = clusters.erase(it);
+					continue;
+				}
 			} else {
-				++it;
+				m_EmptyClusterFrames.erase(it->second.get());
 			}
+			++it;
 		}
 	};
 	removeEmptyClusters(m_OwnerClusters);
@@ -1948,12 +2039,17 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 
 	// [remake] GPU OMM bakes: attach finished ones (flagging their BLAS for rebuild) and start new
 	// ones for meshes created in Phase C, all before clusters rebuild in Phase G.
-	if (m_OmmManager)
+	if (m_OmmManager) {
+		DredMarkers::Begin(commandList, "OmmManager::ProcessBakes");
 		m_OmmManager->ProcessBakes(commandList);
+		DredMarkers::End(commandList);
+	}
 
 	// Phase G (parallel): per-cluster counts, a serial prefix-sum to assign offsets, then a parallel
 	// fill of the remap/instance data. No global lock is needed: offsets are assigned on the main
 	// thread between two lock-free parallel passes.
+	const auto phaseGStart = std::chrono::steady_clock::now();
+	DredMarkers::Begin(commandList, "SG::PhaseG-ClusterUpdate");
 	{
 		m_AllClusters.clear();
 		m_AllClusters.reserve(
@@ -1982,16 +2078,96 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 		const size_t totalWork = m_AllClusters.size();
 		m_ClusterWork.resize(totalWork);
 
+		float pass1Ms = 0.0f;
+		float pass2Ms = 0.0f;
+		float pass3Ms = 0.0f;
+		std::atomic<uint32_t> rebuiltClusters{ 0 };
+		std::atomic<uint32_t> createdBlas{ 0 };
+		std::atomic<uint64_t> totalClusterTris{ 0 };
+		std::atomic<uint64_t> totalClusterMeshes{ 0 };
+		std::mutex slowClusterMutex;
+		struct SlowCluster
+		{
+			float ms = 0.0f;
+			uint32_t tris = 0;
+			eastl::string name;
+		};
+		eastl::vector<SlowCluster> slowClusters;
+
 		if (totalWork > 0) {
 			// Pass 1 (parallel): each cluster computes its counts (transform/light data, desc counts).
 			// cluster->Update() runs concurrently for distinct clusters; it may only touch cluster-local
 			// state and thread-safe managers (see the contract on BLASCluster::Update()).
+			const auto pass1Start = std::chrono::steady_clock::now();
 			m_ThreadPool->ParallelFor(totalWork, 32, [&](size_t, size_t i) {
 				auto* cluster = m_AllClusters[i];
 				auto& work = m_ClusterWork[i];
+				cluster->m_BuildDeferredThisFrame = false;
+				const bool wasDirty = cluster->m_DirtyFlags != DirtyFlags::None;
+				auto* blasBefore = cluster->GetBLAS();
+				const auto clusterStart = std::chrono::steady_clock::now();
 				work.meshCount = cluster->Update();
+				const float updateMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - clusterStart).count();
+				if (!cluster->HasFiniteTransform()) {
+					cluster->SetValid(false);
+					logger::error("[SceneGraph] non-finite transform in cluster '{}', excluded from TLAS", cluster->m_Name.c_str());
+				}
 				work.instanceCount = work.meshCount ? cluster->GetInstanceCount() : 0;
+
+				if (wasDirty) {
+					rebuiltClusters.fetch_add(1, std::memory_order_relaxed);
+					uint32_t tris = 0;
+					for (const auto& gd : cluster->m_GeometryDescs) {
+						if (gd.geometryType == nvrhi::rt::GeometryType::Triangles)
+							tris += gd.geometryData.triangles.indexCount / 3u;
+					}
+					totalClusterTris.fetch_add(tris, std::memory_order_relaxed);
+					if (updateMs >= 2.0f) {
+						std::scoped_lock lock(slowClusterMutex);
+						slowClusters.push_back({ updateMs, tris, cluster->m_Name });
+					}
+				}
+				totalClusterMeshes.fetch_add(work.meshCount, std::memory_order_relaxed);
+				auto* blasAfter = cluster->GetBLAS();
+				if (blasAfter && blasAfter != blasBefore)
+					createdBlas.fetch_add(1, std::memory_order_relaxed);
 			});
+				pass1Ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - pass1Start).count();
+
+			// [remake] Plan the per-frame BLAS Rebuild budget here (before instance counting)
+			// so that the publish predicate and TopLevelAS describe the same set of clusters.
+			// Applies to every full Rebuild, both static and dynamic (new allocation or mesh
+			// change); pure refits (Update) and skips are never deferred.
+			{
+				constexpr uint32_t kMaxBlasRebuildsPerFrame = 32;
+				constexpr uint64_t kMaxBlasRebuildTrisPerFrame = 250000;
+				uint32_t plannedRebuilds = 0;
+				uint64_t plannedTris = 0;
+				for (auto* cluster : m_AllClusters) {
+					if (cluster->m_DirtyFlags == DirtyFlags::None)
+						continue;
+					if (!cluster->NeedsFullBlasRebuild())
+						continue;
+					uint64_t tris = 0;
+					for (const auto& gd : cluster->m_GeometryDescs)
+						if (gd.geometryType == nvrhi::rt::GeometryType::Triangles)
+							tris += gd.geometryData.triangles.indexCount / 3u;
+					const bool overBudget = plannedRebuilds >= kMaxBlasRebuildsPerFrame ||
+						(plannedRebuilds >= 1 && plannedTris + tris > kMaxBlasRebuildTrisPerFrame);
+					if (overBudget) {
+						cluster->m_BuildDeferredThisFrame = true;
+						// [remake] A deferred cluster without any built BLAS must not be counted or
+						// published this frame; Valid() feeds both GetInstanceCount and AppendInstanceDescs.
+						if (!cluster->HasPublishableBlas())
+							cluster->SetValid(false);
+						continue;
+					}
+					++plannedRebuilds;
+					plannedTris += tris;
+				}
+			}
+
+			const auto pass2Start = std::chrono::steady_clock::now();
 
 			// Pass 2 (serial): prefix-sum assigns each valid cluster its mesh/instance base offsets.
 			m_NumMeshes = 0;
@@ -2003,7 +2179,9 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 				auto* cluster = m_AllClusters[i];
 				auto& work = m_ClusterWork[i];
 				const uint32_t meshCount = work.meshCount;
-				const uint32_t instCount = work.instanceCount;
+				// [remake] Recompute after the budget planner may have invalidated a deferred cluster.
+				const uint32_t instCount = meshCount ? cluster->GetInstanceCount() : 0;
+				work.instanceCount = instCount;
 
 				if (meshCount == 0 || instCount == 0) {
 					work.firstMesh = UINT32_MAX;
@@ -2058,7 +2236,9 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 			}
 #endif
 
+			pass2Ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - pass2Start).count();
 			// Pass 3 (parallel): write remap entries and instance data into the disjoint assigned ranges.
+			const auto pass3Start = std::chrono::steady_clock::now();
 			m_ThreadPool->ParallelFor(totalWork, 32, [&](size_t, size_t i) {
 				auto& work = m_ClusterWork[i];
 				if (work.firstMesh == UINT32_MAX)
@@ -2078,6 +2258,7 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 				cluster->SetInstanceIndex(instanceIndex);
 				cluster->WriteInstanceData(work.firstMesh, meshCount, &m_InstanceData[instanceIndex], &m_InstanceBounds[instanceIndex]);
 			});
+			pass3Ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - pass3Start).count();
 		}
 		// [remake] TreeSteady: one-shot steady-state capture of the pine :0/:1 pairs while the
 		// center-pixel probe is armed. Runs after population so instance indices are final and
@@ -2183,7 +2364,21 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 				queueBuffers(pairedCrowns[0].cluster, pairedCrowns[0].mesh, true);
 				queueBuffers(pairedTrunks[0].cluster, pairedTrunks[0].mesh, false);
 			}
-		}	}
+		}
+		DredMarkers::End(commandList);
+		const float phaseGMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - phaseGStart).count();
+		if (phaseGMs >= 50.0f) {
+			std::sort(slowClusters.begin(), slowClusters.end(), [](const SlowCluster& a, const SlowCluster& b) { return a.ms > b.ms; });
+			const size_t topCount = std::min<size_t>(slowClusters.size(), 8);
+			logger::warn("[SceneGraph] PhaseG slow: {:.1f} ms clusters={} rebuilt={} newBlas={} meshes={} tris={} pass1={:.1f} pass2={:.1f} pass3={:.1f}",
+				phaseGMs, totalWork, rebuiltClusters.load(), createdBlas.load(),
+				totalClusterMeshes.load(), totalClusterTris.load(), pass1Ms, pass2Ms, pass3Ms);
+			for (size_t i = 0; i < topCount; ++i) {
+				logger::warn("[SceneGraph]   slowCluster[{}] '{}' {:.1f} ms tris={}",
+					i, slowClusters[i].name.c_str(), slowClusters[i].ms, slowClusters[i].tris);
+			}
+		}
+	}
 
 	if (timings) {
 		const auto nowTp = std::chrono::high_resolution_clock::now();
@@ -2302,12 +2497,78 @@ void SceneGraph::BuildClusters(nvrhi::ICommandList* commandList)
 	// mesh flag commits, and only cleared inside BuildUpdate - so non-None always means a build is
 	// needed. m_AllClusters was rebuilt in Phase G after empty clusters were dropped. The scan runs
 	// on the render thread after Phase WaitAll, so flags are not being written.
-	for (auto* cluster : m_AllClusters)
-		if (cluster->m_DirtyFlags != DirtyFlags::None)
-			cluster->BuildUpdate(this);
+	//
+	// [remake] Per-frame budget for static BLAS builds: a cell load can dirty dozens of clusters at
+	// once, and rebuilding all of them in one command list pushed the GPU past the TDR limit. Static
+	// rebuilds are throttled by count, triangle count and CPU time; dynamic/skinned/merged clusters
+	// are never deferred, and at least one static cluster is always built per frame.
+	const auto buildStart = std::chrono::steady_clock::now();
+	const size_t pendingBefore = m_BLASManager->GetPendingBuildCount();
+	const uint32_t ommPending = m_OmmManager ? m_OmmManager->GetPendingBakeCount() : 0u;
+	const uint32_t ommInFlight = m_OmmManager ? m_OmmManager->GetInFlightBakeCount() : 0u;
+
+	struct SlowClusterInfo
+	{
+		float ms = 0.0f;
+		uint64_t tris = 0;
+		eastl::string name;
+	};
+	eastl::vector<SlowClusterInfo> slowClusters;
+
+	uint32_t dirtyClusters = 0;
+	uint32_t builtStatic = 0;
+	uint32_t builtDynamic = 0;
+	uint32_t deferredStatic = 0;
+	uint64_t builtStaticTris = 0;
+
+	for (auto* cluster : m_AllClusters) {
+		if (cluster->m_DirtyFlags == DirtyFlags::None)
+			continue;
+		++dirtyClusters;
+
+		uint64_t tris = 0;
+		for (const auto& gd : cluster->m_GeometryDescs) {
+			if (gd.geometryType == nvrhi::rt::GeometryType::Triangles)
+				tris += gd.geometryData.triangles.indexCount / 3u;
+		}
+
+		const bool isDynamic = cluster->m_Flags.any(BLASCluster::Flags::Updatable, BLASCluster::Flags::Dynamic, BLASCluster::Flags::MergedInstance);
+		const bool allowBuild = !cluster->m_BuildDeferredThisFrame;
+
+		const auto clusterStart = std::chrono::steady_clock::now();
+		const bool processed = cluster->BuildUpdate(this, allowBuild);
+		const float clusterMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - clusterStart).count();
+		if (!processed) {
+			++deferredStatic;
+			continue;
+		}
+		if (isDynamic) {
+			++builtDynamic;
+		} else {
+			++builtStatic;
+			builtStaticTris += tris;
+		}
+		if (clusterMs >= 2.0f)
+			slowClusters.push_back({ clusterMs, tris, cluster->m_Name });
+	}
 
 	// BuildUpdate only queues builds; record them as one batch before the TLAS build reads them.
 	m_BLASManager->SubmitBuilds(commandList);
+
+	const float totalMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
+	if (totalMs >= 30.0f) {
+		std::sort(slowClusters.begin(), slowClusters.end(), [](const SlowClusterInfo& a, const SlowClusterInfo& b) { return a.ms > b.ms; });
+		const size_t pendingAfter = m_BLASManager->GetPendingBuildCount();
+		eastl::string slowSummary;
+		const size_t slowCount = std::min<size_t>(slowClusters.size(), 5);
+		for (size_t i = 0; i < slowCount; ++i) {
+			slowSummary += std::format("{}'{}({}tris,{:.1f}ms)", i ? ", " : "", slowClusters[i].name.c_str(), slowClusters[i].tris, slowClusters[i].ms).c_str();
+		}
+		logger::warn(
+			"[Perf] BuildClusters slow: total={:.1f} ms dirty={} builtStatic={} builtDynamic={} deferred={} staticTris={} buildClusters={} blasPendingBefore={} blasQueued={} ommPending={} ommInFlight={} slow=[{}]",
+			totalMs, dirtyClusters, builtStatic, builtDynamic, deferredStatic, builtStaticTris, m_AllClusters.size(),
+			pendingBefore, pendingAfter, ommPending, ommInFlight, slowSummary.c_str());
+	}
 }
 
 void SceneGraph::ReleaseTexture(RE::BSGraphics::Texture* texture)
@@ -2315,14 +2576,29 @@ void SceneGraph::ReleaseTexture(RE::BSGraphics::Texture* texture)
 	m_TextureManager->ReleaseTexture(texture);
 }
 
+void SceneGraph::RemoveVisibleMeshReferences(BaseMesh* a_mesh)
+{
+	// [remake] Both lists contain non-owning pointers and are consumed after deferred destruction.
+	if (!a_mesh)
+		return;
+	m_CurrentVisible.erase(eastl::remove(m_CurrentVisible.begin(), m_CurrentVisible.end(), a_mesh), m_CurrentVisible.end());
+	m_PreviousVisible.erase(eastl::remove(m_PreviousVisible.begin(), m_PreviousVisible.end(), a_mesh), m_PreviousVisible.end());
+}
+
 void SceneGraph::ProcessPendingMeshDestroys(uint64_t completedFence)
 {
 	m_PendingMeshDestroy.erase(
 		eastl::remove_if(m_PendingMeshDestroy.begin(), m_PendingMeshDestroy.end(),
-			[completedFence](const PendingDestroy& p) { return p.fenceValue <= completedFence; }),
+			[completedFence](const PendingDestroy& p) {
+				// [remake] Fence completion alone is insufficient across frame-in-flight resets.
+				const uint64_t frameIndex = Renderer::GetSingleton()->GetFrameIndex();
+				return p.fenceValue <= completedFence && frameIndex >= p.frameIndex &&
+					frameIndex - p.frameIndex >= 4;
+			}),
 		m_PendingMeshDestroy.end());
 
 	m_BLASManager->ProcessPendingReleases(completedFence, Renderer::GetSingleton()->GetFrameIndex());
+	ClusterManager::GetSingleton()->ProcessPendingReleases(completedFence, Renderer::GetSingleton()->GetFrameIndex());
 }
 
 void SceneGraph::GetPendingMeshMemoryStats(uint32_t& outPendingCount, uint64_t& outPendingBytes) const
@@ -2540,6 +2816,11 @@ void SceneGraph::UpdateGrassMeshes(nvrhi::ICommandList* commandList)
 	eastl::vector<PendingBuild> toBuild;
 	eastl::unordered_set<uint64_t> live;
 
+	static eastl::unordered_set<uint64_t> s_skippedGrassSerials;
+	const bool wantsGrassCover = GrassCoverSpawner::WantsGrassCover();
+	if (!wantsGrassCover && !s_skippedGrassSerials.empty())
+		s_skippedGrassSerials.clear();
+
 	// Snapshot under the capture mutex; meshes/groups are otherwise render-thread only.
 	// Groups are only baked for shapes whose MultiStreamInstanceMesh parent was created by the traversal.
 	{
@@ -2555,21 +2836,31 @@ void SceneGraph::UpdateGrassMeshes(nvrhi::ICommandList* commandList)
 
 				live.insert(group.serial);
 
-				if (!m_GrassGroupMeshes.contains(group.serial))
+				if (!m_GrassGroupMeshes.contains(group.serial) && !s_skippedGrassSerials.contains(group.serial))
 					toBuild.push_back({ group.serial, shape, group });
 			}
 		}
 	}
 
+	for (auto it = s_skippedGrassSerials.begin(); it != s_skippedGrassSerials.end(); ) {
+		if (!live.contains(*it))
+			it = s_skippedGrassSerials.erase(it);
+		else
+			++it;
+	}
+
 	// Destroy meshes whose source group no longer exists.
 	for (auto it = m_GrassGroupMeshes.begin(); it != m_GrassGroupMeshes.end(); ) {
 		if (!live.contains(it->first)) {
+			RemoveVisibleMeshReferences(it->second.get()); // [remake]
 			if (auto* cluster = it->second->GetCluster())
 				cluster->RemoveMember(it->second.get());
 
 			it->second->OnDestroy();
-			m_PendingMeshDestroy.push_back({ eastl::move(it->second), Renderer::GetSingleton()->GetLastSubmittedFence() });
-			m_GrassGroupClusters.erase(it->first);
+			m_PendingMeshDestroy.push_back({ eastl::move(it->second),
+				Renderer::GetSingleton()->GetLastSubmittedFence(),
+				Renderer::GetSingleton()->GetFrameIndex() });
+			// [remake] Phase F retains the empty cluster (and its BLAS) for four frames.
 			it = m_GrassGroupMeshes.erase(it);
 		}
 		else {
@@ -2597,7 +2888,11 @@ void SceneGraph::UpdateGrassMeshes(nvrhi::ICommandList* commandList)
 
 		auto mesh = eastl::make_unique<MergedInstanceMesh>(build.shape, instances, uniformScale, commandList);
 		if (!mesh->IsReady() || mesh->GetGeometryEntries().empty()) {
-			logger::warn("[Grass] MergedInstanceMesh empty or not ready for shape={:p}", fmt::ptr(build.shape));
+			if (wantsGrassCover && mesh->IsReady()) {
+				s_skippedGrassSerials.insert(build.serial);
+			} else {
+				logger::warn("[Grass] MergedInstanceMesh empty or not ready for shape={:p}", fmt::ptr(build.shape));
+			}
 			continue;
 		}
 

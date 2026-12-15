@@ -1,4 +1,5 @@
 #include "Core/BLASCluster.h"
+#include "Core/ClusterManager.h"
 #include "Core/BLASManager.h"
 #include "Scene.h"
 #include "SceneGraph.h"
@@ -15,6 +16,7 @@
 #include <cfloat>   // [remake] TreeSteady
 #include <string>   // [remake] TreeDiag
 #include <algorithm>  // [remake] TreeDiag
+#include <chrono>
 
 void BLASCluster::DeferReleaseDedicatedBLAS()
 {
@@ -28,8 +30,9 @@ void BLASCluster::DeferReleaseDedicatedBLAS()
 	if (!sceneGraph)
 		return;
 
-	if (auto* blasManager = sceneGraph->GetBLASManager().get())
-		blasManager->QueueDeferredRelease(m_BLASResource);
+	auto* renderer = Renderer::GetSingleton();
+	if (auto* blasManager = sceneGraph->GetBLASManager().get(); blasManager && renderer)
+		blasManager->EnqueueRelease(m_BLASResource, renderer->GetLastSubmittedFence(), renderer->GetFrameIndex());
 }
 
 BLASCluster::~BLASCluster()
@@ -88,8 +91,12 @@ void BLASCluster::RemoveMember(BaseMesh* mesh)
 
 void BLASCluster::UpdateTransform() {
 
+	// [remake] TTL can retain a cluster after Skyrim detaches its 3D node. Keep the last valid
+	// [remake] transform until the TTL expires or the owner is removed.
 	if (m_Owner) {
 		auto* object = m_Owner->Get3D(false);
+		if (!object)
+			return;
 		auto world = object->world;
 
 		// Mental gymnastics here because the first person node is placed at origin and only properly translated during first person view rendering
@@ -97,6 +104,8 @@ void BLASCluster::UpdateTransform() {
 			const auto sceneGraph = Scene::GetSingleton()->GetSceneGraph();
 			if (sceneGraph->GetDrawFirstPerson()) {
 				object = Util::Adapter::GetFirstPerson3D(RE::PlayerCharacter::GetSingleton());
+				if (!object)
+					return;
 				world = object->world;
 				world.translate += sceneGraph->GetFirstPersonPosition();
 			}
@@ -124,6 +133,8 @@ void BLASCluster::UpdateTransform() {
 		}
 		else {
 			const auto& mesh = m_Members.front();
+			if (!mesh || mesh->IsMarkedForDestruction())
+				return;
 			m_Transform = mesh->GetTransform();
 
 			if (m_NeedsPrevInit) {
@@ -307,7 +318,16 @@ void BLASCluster::UpdateDirtyFlags(const DirtyFlags& meshDirtyFlags)
 
 uint32_t BLASCluster::Update()
 {
+	// [remake] Empty clusters retained for GPU draining must not dereference a stale owner.
+	if (m_Members.empty()) {
+		m_IsValid = false;
+		return 0;
+	}
+	const auto updateStart = std::chrono::steady_clock::now();
 	UpdateTransform();
+	const float transformMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - updateStart).count();
+	uint32_t diagEntries = 0;
+	float diagWriteMs = 0.0f;
 
 	auto sceneGraph = Scene::GetSingleton()->GetSceneGraph();
 
@@ -321,7 +341,7 @@ uint32_t BLASCluster::Update()
 		auto* meshManager = sceneGraph->GetMeshManager().get();
 
 		for (const auto& mesh : m_Members) {
-			if (mesh->IsHidden())
+			if (!mesh || mesh->IsMarkedForDestruction() || mesh->IsHidden())
 				continue;
 
 			const auto& entries = mesh->GetGeometryEntries();
@@ -374,7 +394,10 @@ uint32_t BLASCluster::Update()
 					mesh->GetInstanceCount(),
 					0);
 
+				const auto w0 = std::chrono::steady_clock::now();
 				meshManager->WriteMeshData(entry.geometryIndex, md);
+				diagWriteMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - w0).count();
+				++diagEntries;
 			}
 			else {
 				for (size_t i = 0; i < entries.size(); i++) {
@@ -398,7 +421,10 @@ uint32_t BLASCluster::Update()
 						materialIndex
 					);
 
+					const auto w0 = std::chrono::steady_clock::now();
 					meshManager->WriteMeshData(entry.geometryIndex, md);
+					diagWriteMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - w0).count();
+					++diagEntries;
 				}
 			}
 		}
@@ -455,7 +481,7 @@ uint32_t BLASCluster::Update()
 			}
 
 			for (const auto& mesh : m_Members) {
-				if (mesh->IsHidden())
+				if (!mesh || mesh->IsMarkedForDestruction() || mesh->IsHidden())
 					continue;
 
 				float3x4 relTransform = Constants::kIdentityTransform;
@@ -522,7 +548,7 @@ uint32_t BLASCluster::Update()
 	// therefore the TLAS instance, with a non-zero triangle count?
 	if (g_treeDiagEnabled.load(std::memory_order_relaxed) && g_treeDiagTlas.load(std::memory_order_relaxed) < 24) {
 		for (auto* mesh : m_Members) {
-			if (!IsTreePineDiagName(mesh->GetName().c_str()) || mesh->IsHidden())
+			if (!mesh || mesh->IsMarkedForDestruction() || !IsTreePineDiagName(mesh->GetName().c_str()) || mesh->IsHidden())
 				continue;
 
 			if (g_treeDiagTlas.fetch_add(1, std::memory_order_relaxed) >= 24)
@@ -548,6 +574,14 @@ uint32_t BLASCluster::Update()
 					}
 	}
 
+	{
+		const float updateMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - updateStart).count();
+		if (updateMs >= 20.0f) {
+			logger::warn("[Perf] Cluster::Update slow name='{}' total={:.1f} ms transform={:.2f} write={:.2f} members={} entries={}",
+				m_Name.c_str(), updateMs, transformMs, diagWriteMs, m_Members.size(), diagEntries);
+		}
+	}
+
 	m_IsValid = meshCount > 0;
 	if (m_IsValid) {
 		// Hardware RT BVH already culls rays that miss a BLAS AABB; software sphere-frustum
@@ -559,8 +593,39 @@ uint32_t BLASCluster::Update()
 	return meshCount;
 }
 
+bool BLASCluster::HasPublishableBlas() const
+{
+	auto* blas = GetBLAS();
+	return blas && blas->getDeviceAddress() != 0;
+}
+
+bool BLASCluster::HasFiniteTransform() const
+{
+	for (int r = 0; r < 3; ++r)
+		for (int c = 0; c < 4; ++c)
+			if (!std::isfinite(m_Transform.m[r][c]))
+				return false;
+	return true;
+}
+
 void BLASCluster::AppendInstanceDescs(eastl::vector<nvrhi::rt::InstanceDesc>& outDescs) const
 {
+	// [remake] Single publish filter: never publish an empty or address-less BLAS to the D3D12 TLAS.
+	// SceneGraph gates the matching instance count on the same predicate (Valid + BLAS address).
+	if (m_Members.empty() || !Valid())
+		return;
+	auto* blas = GetBLAS();
+	if (!blas || blas->getDeviceAddress() == 0)
+		return;
+	if (!HasFiniteTransform()) {
+		static auto s_lastLog = std::chrono::steady_clock::time_point{};
+		const auto now = std::chrono::steady_clock::now();
+		if (now - s_lastLog >= std::chrono::seconds(1)) {
+			s_lastLog = now;
+			logger::error("[BLAS] non-finite instance transform, cluster '{}' not published", m_Name.c_str());
+		}
+		return;
+	}
 	outDescs.push_back(MakeInstanceDesc());
 }
 
@@ -640,6 +705,33 @@ void BLASCluster::PromoteToDynamic(SceneGraph* sceneGraph)
 	m_UpdateCount = 0;
 }
 
+bool BLASCluster::NeedsFullBlasRebuild() const
+{
+	if (m_DirtyFlags == DirtyFlags::None || m_GeometryDescs.empty() || !m_BLASResource)
+		return false;
+
+	// Mirrors the early bail-out in BuildUpdate: a mesh already served by the ClusterManager
+	// BLAS does not rebuild the regular BLAS.
+	if (GetClusterBlasAddress() != 0 && m_BLASResource->IsValid() &&
+		m_BLASResource->m_BLAS && m_BLASResource->m_BLAS->getDeviceAddress() != 0)
+		return false;
+
+	const bool firstBuild = (m_LastBuildFrame == Constants::INVALID_FRAME_INDEX);
+	const bool hasMesh = m_DirtyFlags.any(DirtyFlags::Mesh);
+	const bool hasVisibility = m_DirtyFlags.any(DirtyFlags::Visibility);
+	const bool hasAlpha = m_DirtyFlags.any(DirtyFlags::Alpha);
+	const bool isOrphan = (m_Owner == nullptr);
+	const bool isSharedAndBuilt = m_BLASResource->m_IsShared && m_BLASResource->IsValid() && !m_BLASResource->m_IsDirty;
+
+	if (!isSharedAndBuilt) {
+		if (firstBuild || !GetBLAS() || hasMesh || hasAlpha || (!isOrphan && hasVisibility))
+			return true;
+	} else if (!GetBLAS() || hasAlpha) {
+		return true;
+	}
+	return false;
+}
+
 BLASCluster::BuildMode BLASCluster::DetermineBuildMode(SceneGraph* sceneGraph, uint64_t frameIndex)
 {
 	const bool firstBuild = (m_LastBuildFrame == Constants::INVALID_FRAME_INDEX);
@@ -679,6 +771,13 @@ nvrhi::rt::InstanceDesc BLASCluster::MakeInstanceDesc() const
 	if (m_Flags.all(Flags::FrustumCulled))
 		instanceMask |= InstanceMask::FrustumCulled;
 
+	for (const auto* member : m_Members) {
+		if (member && (member->GetType() == BaseMesh::Type::MergedInstance || member->GetType() == BaseMesh::Type::TreeAnim)) {
+			instanceMask = InstanceMask::Foliage;
+			break;
+		}
+	}
+
 	if (!m_Owner && !m_Members.empty() && Scene::GetSingleton()->GetSceneGraph()->IsWindowCopy(m_Members.front()->GetTriShape()))
 		instanceMask = InstanceMask::WindowCopy;
 
@@ -692,13 +791,26 @@ nvrhi::rt::InstanceDesc BLASCluster::MakeInstanceDesc() const
 	return instanceDesc;
 }
 
-void BLASCluster::BuildUpdate(SceneGraph* sceneGraph)
+uint64_t BLASCluster::GetClusterBlasAddress() const
+{
+	auto* cm = ClusterManager::GetSingleton();
+	if (!cm->IsSupported() || !cm->IsEnabled() || m_Members.size() != 1)
+		return 0;
+	const auto* mesh = m_Members.front();
+	// [remake][G3.2] Merged grass groups are excluded again: their wind positions are refitted through the
+	// regular BLAS path (~0.6 ms) instead of rebuilding clusters every frame.
+	if (!mesh || mesh->GetType() != BaseMesh::Type::Default)
+		return 0;
+	return cm->GetClusterBlasAddress(mesh->GetMeshIndex());
+}
+
+bool BLASCluster::BuildUpdate(SceneGraph* sceneGraph, bool allowDefer)
 {
 	auto* renderer = Renderer::GetSingleton();
 	const auto frameIndex = renderer->GetFrameIndex();
 
 	if (frameIndex == m_LastBuildFrame) {
-		return;
+		return true;
 	}
 
 	const auto buildMode = DetermineBuildMode(sceneGraph, frameIndex);
@@ -708,7 +820,30 @@ void BLASCluster::BuildUpdate(SceneGraph* sceneGraph)
 		}
 		m_DirtyFlags.reset();
 		m_LastBuildFrame = frameIndex;
-		return;
+		return true;
+	}
+
+	// [remake] Per-frame BLAS Rebuild budget: deferred rebuilds (static AND dynamic) keep their
+	// dirty flags so the next frame retries; they are not published to the TLAS until their BLAS
+	// is actually built. Refits (Update) are never deferred.
+	if (buildMode == BuildMode::Rebuild && !allowDefer)
+		return false;
+
+	const auto buildStart = std::chrono::steady_clock::now();
+	float sharedLookupMs = 0.0f;
+	float buildResourceMs = 0.0f;
+
+	// [remake][G3.1] A mesh that already owns a dynamic Cluster BLAS must not rebuild the regular one:
+	// ClusterManager rebuilds CLAS + Cluster BLAS every frame the geometry changed. However, the
+	// regular BLAS must still exist and be valid: SceneGraph counts this cluster's instance before
+	// this point and TopLevelAS requires a non-null, address-bearing BLAS to publish it, otherwise
+	// instanced geometry silently desyncs from the TLAS instance count.
+	if (GetClusterBlasAddress() != 0 && m_BLASResource && m_BLASResource->IsValid() &&
+		m_BLASResource->m_BLAS && m_BLASResource->m_BLAS->getDeviceAddress() != 0) {
+		m_BLAS = m_BLASResource->m_BLAS;
+		m_DirtyFlags.reset();
+		m_LastBuildFrame = frameIndex;
+		return true;
 	}
 
 	if (buildMode == BuildMode::Rebuild)
@@ -720,13 +855,87 @@ void BLASCluster::BuildUpdate(SceneGraph* sceneGraph)
 		m_BLAS = nullptr;
 		m_LastBuildFrame = frameIndex;
 		m_DirtyFlags.reset();
-		return;
+		return true;
+	}
+
+	// [remake] Validate geometry descriptors before submitting a DXR BLAS build: null buffers,
+	// zero counts or out-of-range offsets produce degenerate BLAS data and can hang the GPU.
+	{
+		bool valid = true;
+		const char* reason = "";
+		for (size_t gi = 0; gi < m_GeometryDescs.size() && valid; ++gi) {
+			const auto& gd = m_GeometryDescs[gi];
+			if (gd.geometryType != nvrhi::rt::GeometryType::Triangles)
+				continue;
+			const auto& tris = gd.geometryData.triangles;
+			if (!tris.vertexBuffer) { valid = false; reason = "null vertexBuffer"; break; }
+			if (!tris.indexBuffer) { valid = false; reason = "null indexBuffer"; break; }
+			if (tris.vertexCount == 0) { valid = false; reason = "zero vertexCount"; break; }
+			if (tris.indexCount == 0) { valid = false; reason = "zero indexCount"; break; }
+			uint64_t indexElemSize = 0;
+			if (tris.indexFormat == nvrhi::Format::R16_UINT)
+				indexElemSize = 2;
+			else if (tris.indexFormat == nvrhi::Format::R32_UINT)
+				indexElemSize = 4;
+			else { valid = false; reason = "unsupported indexFormat"; break; }
+			const uint64_t ibBytes = tris.indexBuffer->getDesc().byteSize;
+			if (tris.indexOffset + static_cast<uint64_t>(tris.indexCount) * indexElemSize > ibBytes) {
+				valid = false; reason = "index range exceeds buffer"; break;
+			}
+			if (tris.vertexStride > 0) {
+				const uint64_t vbBytes = tris.vertexBuffer->getDesc().byteSize;
+				if (tris.vertexOffset + static_cast<uint64_t>(tris.vertexStride) * tris.vertexCount > vbBytes) {
+					valid = false; reason = "vertex range exceeds buffer"; break;
+				}
+			}
+		}
+		if (!valid) {
+			static auto s_lastInvalidLog = std::chrono::steady_clock::time_point{};
+			const auto now = std::chrono::steady_clock::now();
+			if (now - s_lastInvalidLog >= std::chrono::seconds(1)) {
+				s_lastInvalidLog = now;
+				logger::error("[BLAS] invalid geometry in cluster '{}': {} - build skipped", m_Name.c_str(), reason);
+			}
+			m_DirtyFlags.reset();
+			m_LastBuildFrame = frameIndex;
+			return true;
+		}
 	}
 
 	auto* blasManager = sceneGraph->GetBLASManager().get();
+	const auto buildResStart = std::chrono::steady_clock::now();
 	blasManager->BuildResource(m_BLASResource, buildMode == BuildMode::Rebuild);
+	buildResourceMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - buildResStart).count();
 	m_BLAS = m_BLASResource->m_BLAS;
 
 	m_DirtyFlags.reset();
 	m_LastBuildFrame = frameIndex;
+	{
+		const float totalMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
+		if (totalMs >= 20.0f) {
+			uint64_t tris = 0, ommGeoms = 0, idxCount = 0, vtxCount = 0;
+			for (const auto& gd : m_GeometryDescs) {
+				if (gd.geometryType != nvrhi::rt::GeometryType::Triangles)
+					continue;
+				const auto& t = gd.geometryData.triangles;
+				tris += t.indexCount / 3u;
+				idxCount += t.indexCount;
+				vtxCount += t.vertexCount;
+				if (t.opacityMicromap || t.ommIndexBuffer)
+					++ommGeoms;
+			}
+			const char* firstMember = "<none>";
+			uint32_t firstType = 0xFFFFFFFFu;
+			if (!m_Members.empty() && m_Members.front()) {
+				firstMember = m_Members.front()->GetName().c_str();
+				firstType = static_cast<uint32_t>(m_Members.front()->GetType());
+			}
+			logger::warn("[Perf] BuildUpdate slow name='{}' total={:.1f} ms lookup={:.1f} buildResource={:.1f} mode={} geoms={} tris={} idx={} vtx={} ommGeoms={} shared={} members={} member0='{}' type0={} orphan={}",
+				m_Name.c_str(), totalMs, sharedLookupMs, buildResourceMs, buildMode == BuildMode::Rebuild ? "Rebuild" : "Update",
+				m_GeometryDescs.size(), tris, idxCount, vtxCount, ommGeoms,
+				(m_BLASResource && m_BLASResource->m_IsShared) ? 1 : 0,
+				m_Members.size(), firstMember, firstType, m_Owner == nullptr ? 1 : 0);
+		}
+	}
+	return true;
 }

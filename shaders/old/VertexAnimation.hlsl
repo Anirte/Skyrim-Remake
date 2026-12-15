@@ -4,10 +4,11 @@
 #include "include/WaveSize.hlsli"
 #include "include/Vulkan.hlsli"
 
-StructuredBuffer<VertexAnimationData> AnimationData : register(t0);
-StructuredBuffer<GrassWindData> GrassData           : register(t1);
+StructuredBuffer<VertexAnimationData> AnimationData : register(t0, space4);
+RWStructuredBuffer<uint> TreeBend : register(u0, space4);
+StructuredBuffer<GrassWindData> GrassData           : register(t1, space4);
 // Per-instance blade transforms of merged grass groups (shape-local * instance).
-StructuredBuffer<Transform> InstanceTransforms      : register(t2);
+StructuredBuffer<Transform> InstanceTransforms      : register(t2, space4);
 
 // Original (rest-pose) vertices in native packed format. Shared slot.
 VK_BINDING(1, 0) ByteAddressBuffer OriginalVertices[]                 : register(t0, space2);
@@ -109,7 +110,46 @@ void Main(uint2 DTid : SV_DispatchThreadID)
 		const uint colorOffset = vertexOffset + vertexDesc.GetAttributeOffset(VertexAttribute::Color);
 		const float colorAlpha = (float)(original.Load(colorOffset) >> 24) * (1.0f / 255.0f);
 
-		animated += normal * GetTreeShift(position4.xyz, colorAlpha, data.Params);
+		if (data.Flags & VertexAnimation::Flags::SharedWind)
+		{
+			// [remake] Hierarchical AAA-style wind:
+			// 1) Quadratic trunk/canopy arc bend (roots anchored at z<=0)
+			// 2) Branch sway scaled by distance from trunk axis + height phase
+			// 3) High-frequency tip/needle flutter along vertex normal
+			float3 dir = data.Params.xyz;
+			float len = length(dir);
+			float3 axis = len > 1e-5 ? (dir / len) : float3(1, 0, 0);
+			float3 upCross = cross(axis, float3(0, 0, 1));
+			float3 side = dot(upCross, upCross) > 1e-4 ? normalize(upCross) : float3(0, 1, 0);
+			float phase = data.Params.w;
+
+			float heightMask = saturate(max(position4.z, 0.0) * (1.0 / 550.0));
+			float branchDist = saturate(length(position4.xy) * (1.0 / 160.0));
+			float branchAngle = atan2(position4.y, position4.x);
+
+			// Multi-harmonic asymmetric waves avoid flat zero-velocity dwells at sine extrema.
+			float p1 = phase * 1.15;
+			float trunkWave = 0.60 + 0.22 * sin(p1) + 0.14 * sin(p1 * 2.13 + 0.7) + 0.08 * cos(p1 * 3.41);
+			float bPhase = phase * 1.90 + position4.z * 0.024 + branchAngle * 1.5;
+			float branchWave = 0.25 + 0.55 * sin(bPhase) + 0.25 * sin(bPhase * 1.63 + 1.1);
+			float lateralWave = 0.65 * sin(phase * 1.45 + position4.z * 0.021 + branchAngle * 0.7)
+				+ 0.35 * sin(phase * 2.55 - position4.z * 0.014);
+			float flutterWave = sin(phase * 5.80 + dot(position4.xyz, float3(0.047, -0.039, 0.031)))
+				* (0.60 + 0.40 * sin(phase * 3.40 + position4.x * 0.023));
+
+			float3 trunkBend = dir * (0.45 * heightMask * heightMask * trunkWave);
+			float3 branchSway = dir * (colorAlpha * branchDist * 0.55 * branchWave)
+				+ side * (len * 0.14 * colorAlpha * branchDist * lateralWave);
+			float3 leafFlutter = normal * (min(len * 0.03, 0.65) * colorAlpha * colorAlpha * flutterWave);
+
+			float3 offset = trunkBend + branchSway + leafFlutter;
+			offset.z -= 0.08 * length(offset.xy) * max(colorAlpha, heightMask);
+			animated += offset;
+            // [remake] Measure after vertex weighting, before position packing.
+            if (data.Flags & 16u)
+                InterlockedMax(TreeBend[meshIndex],asuint(length(animated-position4.xyz)));
+		}
+		else animated += normal * GetTreeShift(position4.xyz, colorAlpha, data.Params);
 	}
 
 	// Skinned meshes: hand the model-space positions to the skinning pass, which writes the final
@@ -222,11 +262,21 @@ void GrassMain(uint2 DTid : SV_DispatchThreadID)
 	const float current = weight * GrassWindScalar(instanceXY, data.Timers.x);
 	const float previous = weight * GrassWindScalar(instanceXY, data.Timers.y);
 
-	const float3 swayed = position + windBlade * current;
+	float3 swayed = position + windBlade * current;
+	float3 lastPosition=position+windBlade*previous;
+	if (data.Timers.w>0.5)
+	{
+		float flex=colorAlpha*colorAlpha;
+		float prevPhase=data.Wind.w-max(0.0,data.Timers.w-1.0);
+		float wave=0.55+0.35*sin(data.Wind.w*2.6+dot(instanceXY,float2(0.015,0.019)))+0.20*sin(data.Wind.w*5.4+dot(instanceXY,float2(0.043,-0.031)));
+		float wavePrev=0.55+0.35*sin(prevPhase*2.6+dot(instanceXY,float2(0.015,0.019)))+0.20*sin(prevPhase*5.4+dot(instanceXY,float2(0.043,-0.031)));
+		swayed=position+windBlade*(flex*wave);
+		lastPosition=position+mul(Inverse3x3((float3x3)xf),data.Timers.xyz)*(flex*wavePrev);
+	}
 
 	RWStructuredBuffer<float4> output = DynamicPositionsOut[NonUniformResourceIndex(data.DynamicIndex)];
 	output[DTid.x] = float4(swayed, 1.0f);
-	output[total + DTid.x] = float4(position + windBlade * previous, 1.0f);
+	output[total + DTid.x] = float4(lastPosition, 1.0f);
 	// Group space for the group's single BLAS geometry (no per-instance geometry transforms).
 	output[2 * total + DTid.x] = float4(mul(xf, float4(swayed, 1.0f)), 1.0f);
 

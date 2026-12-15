@@ -110,6 +110,23 @@ void TreeAnimMesh::Update(nvrhi::ICommandList* commandList)
 	if (!animationPass)
 		return;
 
+	if (!m_PrevSyncPending) {
+		const auto eye = Util::Adapter::GetCameraEyePosition();
+		const float dx = m_WorldBound.center.x - eye.x;
+		const float dy = m_WorldBound.center.y - eye.y;
+		const float dz = m_WorldBound.center.z - eye.z;
+		const float d2 = dx * dx + dy * dy + dz * dz;
+		const uint32_t slotHash = GetMeshIndex();
+		const uint64_t frame = Renderer::GetSingleton()->GetFrameIndex();
+		if (d2 >= 6300.0f * 6300.0f) {
+			if (((frame + slotHash) & 7u) != 0u)
+				return;
+		} else if (d2 >= 3850.0f * 3850.0f) {
+			if (((frame + slotHash) & 1u) != 0u)
+				return;
+		}
+	}
+
 	VertexAnimationData data{};
 	const bool animated = m_TreeAnim.Update(Util::Adapter::GetGeometryRuntimeData(m_BSTriShape).shaderProperty, data.Params);
 

@@ -75,6 +75,11 @@ public:
 	virtual void SetHidden(bool hidden);
 
 	bool IsHidden() const;
+
+	// [remake] Cached once after material/name initialization; avoids per-frame substring scans.
+	bool IsLandscape() const { return m_IsLandscape; }
+	void RefreshLandscapeFlag();
+	bool IsMarkedForDestruction() const { return m_State.any(State::Destroyed); }
 	bool IsReady() const { return m_IsReady; }
 
 	virtual void OnDestroy();
@@ -317,6 +322,7 @@ protected:
 
 	uint16_t m_MeshIndex = UINT16_MAX;
 	bool m_IsReady = false;
+	bool m_IsLandscape = false; // [remake]
 
 	RE::NiBound m_WorldBound;
 

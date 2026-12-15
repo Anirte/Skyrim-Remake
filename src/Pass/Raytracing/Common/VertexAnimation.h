@@ -9,6 +9,7 @@
 
 #include "Interop/VertexAnimation.hlsli"
 #include "Types/RingBuffer.h"
+#include "Mcp/TestHarness.h"
 
 class BaseMesh;
 
@@ -34,6 +35,12 @@ namespace Pass
 
 		RingBuffer m_Buffer;
 		RingBuffer m_GrassBuffer;
+        nvrhi::BufferHandle m_Bend,m_BendRead;
+        std::vector<Harness::Tree> m_Trees;
+        uint64_t m_BendFrame{};
+        int64_t m_NextBend{};
+        unsigned m_BendWorld{};
+        bool m_SampleBend{};
 
 		eastl::array<VertexAnimationData, MAX_MESHES> m_AnimationData;
 		eastl::array<GrassWindData, MAX_GRASS_GROUPS> m_GrassData;
@@ -41,6 +48,7 @@ namespace Pass
 		// Mesh updates run on the thread pool, so queueing is mutex-protected.
 		eastl::unordered_map<BaseMesh*, VertexAnimationData> m_QueuedMeshes;
 		eastl::unordered_map<BaseMesh*, GrassWindData> m_QueuedGrass;
+		eastl::unordered_map<BaseMesh*, float3> m_SmoothedTreeBend;
 		std::mutex m_QueueMutex;
 
 		bool PrepareMeshes(nvrhi::ICommandList* commandList, uint32_t& numMeshes, uint32_t& numVertices);

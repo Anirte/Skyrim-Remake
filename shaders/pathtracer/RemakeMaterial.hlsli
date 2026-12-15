@@ -134,6 +134,9 @@ namespace Remake
     // fetches. Water returns 0: its mirror lobe is not diffuse cache content.
     float3 DecodeEmissiveFast(in HitInfo h)
     {
+        if (h.mesh.Type == 8u)
+            return 0.0f;
+
         const MaterialBaseData base = Materials[0].Load<MaterialBaseData>(h.mesh.GetMaterialOffset());
         if (base.Type == Type::Water)
             return 0.0f;
@@ -199,6 +202,27 @@ namespace Remake
             s.Flags |= SurfaceFlag::AlphaTested;
         if (h.props.AlphaFlags & AlphaFlags::Blend)
             s.Flags |= SurfaceFlag::AlphaBlended;
+
+        [branch]
+        if (h.mesh.Type == 8u)
+        {
+            // [remake][grasscover] Dedicated shading path: h.color.rgb already holds
+            // vertex shade [0.68..1.0] * linear ACEScg biome tint (avoids material slot 0).
+            const float3 bladeShade = saturate(h.color.rgb);
+            s.DiffuseAlbedo = max(bladeShade, float3(0.05f, 0.04f, 0.02f));
+            s.Flags |= SurfaceFlag::TwoSided | SurfaceFlag::Foliage;
+            s.FoliageTranslucency = 0.42f;
+            s.F0 = float3(0.008f, 0.008f, 0.008f);
+            s.Metallic = 0.0f;
+            s.Porosity = 0.0f;
+            s.Emissive = 0.0f;
+
+            const float distSmooth = saturate((h.hitT - 450.0f) / 1200.0f);
+            s.Normal = normalize(lerp(s.Normal, float3(0.0f, 0.0f, 1.0f), distSmooth * 0.88f));
+            MakeONB(s.Normal, s.Tangent, s.Bitangent);
+            s.Roughness = lerp(0.92f, 0.99f, distSmooth);
+            return s;
+        }
 
         const MaterialBaseData base = Materials[0].Load<MaterialBaseData>(h.mesh.GetMaterialOffset());
         const float2 uv = base.TexCoord(h.uv);
@@ -496,19 +520,48 @@ namespace Remake
             if (specWeight > 1e-4f)
                 specMask = saturate(specAlpha / specWeight);
 
+            float noGrassSum = 0.0f;
+            [unroll]
+            for (uint ngi = 0u; ngi < 6u; ++ngi)
+            {
+                if ((land.NoGrassLayerMask & (1u << ngi)) != 0u)
+                    noGrassSum += w[ngi] / wSum;
+            }
+            // [remake] Far tundra HLOD beyond Ring 1 (75..105 m+) with a running wind wave to the horizon.
+            if (h.hitT > 5200.0f && noGrassSum < 0.20f && (h.props.ShaderFlags & ShaderFlags::kSnow) == 0u && h.normalWS.z > 0.72f)
+            {
+                const float farTime = float(Camera.FrameIndex) * 0.016f;
+                const float farWave = sin(dot(h.positionWS.xy, float2(0.82f, 0.57f)) * 0.012f - farTime * 1.4f);
+                const float3 farTundraWave = float3(0.16f, 0.14f, 0.06f) * (1.0f + 0.14f * farWave);
+                const float farGrassBlend = saturate((h.hitT - 5200.0f) / 2000.0f) * 0.48f * saturate((0.20f - noGrassSum) / 0.20f);
+                albedoLinear = lerp(albedoLinear, farTundraWave, farGrassBlend);
+            }
+
             nTS = nTSAccum;
         }
         else
         {
+            // [remake][grass3d] Procedural opaque grass carries no alpha card: take the biome colour
+            // from the centre of a coarse mip instead of a sharp alpha-cut point sample.
+            const bool grassOpaque3D = base.Type == Type::Grass
+                && (h.props.AlphaFlags & (AlphaFlags::Test | AlphaFlags::Blend)) == 0u;
+            float2 sampleUv = uv;
+            float sampleMip = s.MipLevel;
+            if (grassOpaque3D)
+            {
+                sampleUv = float2(0.5f, 0.5f);
+                sampleMip = 6.0f;
+            }
+
             float4 diffuse = float4(1, 1, 1, 1);
             if (mat.DiffuseTexture != 0xFFFFu)
             {
-                diffuse = SampleTexture4(mat.DiffuseTexture, uv, s.MipLevel);
+                diffuse = SampleTexture4(mat.DiffuseTexture, sampleUv, sampleMip);
 
                 // [remake] Alpha-weighted edge fetch: mip filtering bleeds the white RGB of texels with
                 // alpha = 0 into the needle silhouette. Gather the four bilinear texels, drop those below
                 // the cutout and renormalize, so cutout edges keep foliage colour instead of turning white.
-                const bool edgeCutout = (h.props.AlphaFlags & AlphaFlags::Test) != 0u && diffuse.a < 0.98f;
+                const bool edgeCutout = !grassOpaque3D && (h.props.AlphaFlags & AlphaFlags::Test) != 0u && diffuse.a < 0.98f;
                 if (edgeCutout)
                 {
                     const float cutoff = ((h.props.ShaderFlags & ShaderFlags::kTwoSided) != 0u)
@@ -554,6 +607,11 @@ namespace Remake
                     }
                 }
             }
+
+            // [remake][grass3d] Root->tip gradient from the generated vertex colour (the generic
+            // kVertexColors path below would otherwise apply it twice when the flag is present).
+            if (grassOpaque3D && (h.props.ShaderFlags & ShaderFlags::kVertexColors) == 0u)
+                diffuse.rgb *= h.color.rgb;
 
             albedoLinear = (base.Type == Type::Lighting && mat.Feature != Feature::kEye)
                 ? VanillaDiffuseToLinear(diffuse.rgb)
@@ -694,12 +752,22 @@ namespace Remake
         }
 
         // Листва: двусторонняя альфа-тестируемая — translucency-заготовка (Э2.x)
-        if ((h.props.ShaderFlags & ShaderFlags::kTwoSided) && (h.props.AlphaFlags & AlphaFlags::Test))
+        // [remake][grass3d] Opaque 3D grass has no alpha test, but keeps foliage translucency.
+        const bool grassOpaqueFoliage = (base.Type == Type::Grass || h.mesh.Type == 8u)
+            && (h.props.AlphaFlags & (AlphaFlags::Test | AlphaFlags::Blend)) == 0u;
+        if ((h.props.ShaderFlags & ShaderFlags::kTwoSided) && ((h.props.AlphaFlags & AlphaFlags::Test) || grassOpaqueFoliage))
         {
             s.Flags |= SurfaceFlag::Foliage;
             s.FoliageTranslucency = 0.42f; // [remake] read the underside of canopies instead of black shadow
             s.Roughness = max(s.Roughness, 0.80f); // [remake] E2 prevent glossy plastic specular on pine needles and leaves
             s.F0 = min(s.F0, float3(0.015f, 0.015f, 0.015f)); // [remake] limit foliage specular
+            if (base.Type == Type::Grass || h.mesh.Type == 8u)
+            {
+                const float distSmooth = saturate((h.hitT - 550.0f) / 1400.0f);
+                const float3 upWS = float3(0.0f, 0.0f, 1.0f);
+                s.Normal = normalize(lerp(s.Normal, upWS, distSmooth * 0.85f));
+                s.Roughness = lerp(s.Roughness, 0.98f, distSmooth);
+            }
         }
 
         // Пористость (Э6): таблица по классу фичи, позже per-TextureSet через RemakeExtract.

@@ -57,6 +57,22 @@ void DeveloperSettings::Load()
 	perfMenu = getInt(L"Debug", L"PerfMenu", 1) != 0;
 	perfMenuStartOpen = getInt(L"Debug", L"PerfMenuOpen", 0) != 0;
 
+	// [Shaders] output directory for generated (compiled) shader binaries.
+	// The key lives in the ini next to the DLL and only affects where CERT writes its shader cache.
+	{
+		wchar_t buffer[1024]{};
+		::GetPrivateProfileStringW(L"Shaders", L"Root", L"", buffer, static_cast<DWORD>(1024), path);
+		std::wstring value(buffer);
+		const auto isNotQuote = [](wchar_t c) { return c != L' ' && c != L'\t' && c != L'"'; };
+		while (!value.empty() && !isNotQuote(value.front()))
+			value.erase(value.begin());
+		while (!value.empty() && !isNotQuote(value.back()))
+			value.pop_back();
+		while (!value.empty() && (value.back() == L'\\' || value.back() == L'/'))
+			value.pop_back();
+		shaderCacheRoot = value;
+	}
+
 	enableGpuOmmBake = getInt(L"OMM", L"EnableGpuOmmBake", 1) != 0;
 
 	mcpEnabled = getInt(L"Mcp", L"Enabled", 1) != 0;
@@ -69,6 +85,8 @@ void DeveloperSettings::Load()
 	debugCull = getInt(L"Lights", L"DebugCull", 0) != 0;
 
 	forceWindowActive = getInt(L"Window", L"ForceActive", 0) != 0;
+
+	preSubmitWait = getInt(L"Sync", L"PreSubmitWait", 1) != 0;
 
 	hostPreview = getInt(L"Host", L"Preview", 0) != 0;
 	hostBootstrap = getInt(L"Host", L"Bootstrap", 0) != 0;
@@ -85,6 +103,9 @@ void DeveloperSettings::Load()
 	previewWindow = getInt(L"Host", L"PreviewWindow", 0) != 0;
 	skipImagespace = getInt(L"Host", L"SkipImagespace", 1) != 0;
 	previewFullscreen = getInt(L"Host", L"PreviewFullscreen", 0) != 0;
+
+	if (!shaderCacheRoot.empty())
+		logger::info("[DeveloperSettings] shader cache dir override: {}", stl::utf16_to_utf8(shaderCacheRoot).value_or("<unicode error>"));
 
 	logger::info(
 		"[DeveloperSettings] ini={} LightStats={} interval={} dumpOnCellChange={} dumpOnLoad={} ruleSelfTest={} perfMenu={} mcp={} pollMs={} "

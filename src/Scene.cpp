@@ -1,4 +1,6 @@
 #include "Scene.h"
+#include "Utils/DredMarkers.h"
+#include "Utils/GpuBarriers.h"
 #include "Util.h"
 #include "SceneGraph.h"
 
@@ -405,6 +407,18 @@ void Scene::Execute()
 	}
 
 	auto* commandList = renderer->StartExecution();
+
+	// [remake] Inter-frame GPU ordering: this frame's early passes (VertexAnimation,
+	// Skinning, cluster BLAS refits) write resources the previous frame's compute
+	// TraceRayInline still reads through the TLAS / bindless tables. A NULL legacy UAV
+	// barrier at the head of the command list serializes all preceding shader/AS
+	// accesses on the same queue WITHOUT any CPU wait (frame N+1 still overlaps CPU-side
+	// recording; GPU execution order is enforced by the queue + barrier chain). Effective
+	// only while preSubmitWait is off; with it on, the wait-before-submit below already
+	// guarantees the same ordering. Kept unconditional: one NULL barrier per frame is free.
+	commandList->commitBarriers();
+	GpuBarriers::GlobalUavBarrier(commandList);
+
 	EnsureFallbackSkyHemisphere(commandList);
 	UpdateBootstrapLinearLighting(commandList);
 	m_CameraData->RenderSize = renderer->GetDynamicResolution();
@@ -418,8 +432,14 @@ void Scene::Execute()
 		m_SobolData.shrink_to_fit();
 	}
 
+	GpuBreadcrumbs::SetFrame(renderer->GetFrameIndex());
+
 	const auto currentSlot = renderer->GetCurrentSlot();
 	const auto& timings = m_Settings.DebugSettings.Timings;
+	const auto heavyFrameStart = std::chrono::steady_clock::now();
+	float heavyGraphMs = 0.0f;
+	float heavyRenderGraphMs = 0.0f;
+	float heavyCopyMs = 0.0f;
 
 	if (timings != TimingMode::Disabled) {
 		auto cpuStart = std::chrono::high_resolution_clock::now();
@@ -432,10 +452,12 @@ void Scene::Execute()
 		// Update all scene related data and their buffers
 		{
 			const auto graphStart = std::chrono::steady_clock::now();
+			DredMarkers::Begin(commandList, "SceneGraph::Update");
 			sceneGraph->Update(commandList);
-			const auto graphMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - graphStart).count();
-			if (graphMs >= 100.0f) {
-				logger::warn("[Perf] SceneGraph::Update took {:.1f} ms", graphMs);
+			DredMarkers::End(commandList);
+			heavyGraphMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - graphStart).count();
+			if (heavyGraphMs >= 100.0f) {
+				logger::warn("[Perf] SceneGraph::Update took {:.1f} ms", heavyGraphMs);
 				for (const auto& timing : sceneGraph->GetUpdateTimings()) {
 					logger::warn("[Perf]   {} cpu={:.1f} ms", timing.name, timing.cpuTiming);
 				}
@@ -446,9 +468,17 @@ void Scene::Execute()
 		commandList->writeBuffer(m_FeatureBuffer, m_FeatureData.get(), sizeof(FeatureData));
 
 		// Executes attached render nodes
-		renderer->GetRenderGraph()->Execute(commandList);
+		{
+			const auto renderStart = std::chrono::steady_clock::now();
+			renderer->GetRenderGraph()->Execute(commandList);
+			heavyRenderGraphMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - renderStart).count();
+		}
 
-		renderer->RenderTargetManager().CopySharedTextures(commandList);
+		{
+			const auto copyStart = std::chrono::steady_clock::now();
+			renderer->RenderTargetManager().CopySharedTextures(commandList);
+			heavyCopyMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - copyStart).count();
+		}
 
 		commandList->endTimerQuery(renderer->GetFrameTimerQuery(currentSlot));
 
@@ -458,10 +488,12 @@ void Scene::Execute()
 		// Update all scene related data and their buffers
 		{
 			const auto graphStart = std::chrono::steady_clock::now();
+			DredMarkers::Begin(commandList, "SceneGraph::Update");
 			sceneGraph->Update(commandList);
-			const auto graphMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - graphStart).count();
-			if (graphMs >= 100.0f) {
-				logger::warn("[Perf] SceneGraph::Update took {:.1f} ms", graphMs);
+			DredMarkers::End(commandList);
+			heavyGraphMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - graphStart).count();
+			if (heavyGraphMs >= 100.0f) {
+				logger::warn("[Perf] SceneGraph::Update took {:.1f} ms", heavyGraphMs);
 				for (const auto& timing : sceneGraph->GetUpdateTimings()) {
 					logger::warn("[Perf]   {} cpu={:.1f} ms", timing.name, timing.cpuTiming);
 				}
@@ -472,9 +504,39 @@ void Scene::Execute()
 		commandList->writeBuffer(m_FeatureBuffer, m_FeatureData.get(), sizeof(FeatureData));
 
 		// Executes attached render nodes
-		renderer->GetRenderGraph()->Execute(commandList);
+		{
+			const auto renderStart = std::chrono::steady_clock::now();
+			renderer->GetRenderGraph()->Execute(commandList);
+			heavyRenderGraphMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - renderStart).count();
+		}
 
-		renderer->RenderTargetManager().CopySharedTextures(commandList);
+		{
+			const auto copyStart = std::chrono::steady_clock::now();
+			renderer->RenderTargetManager().CopySharedTextures(commandList);
+			heavyCopyMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - copyStart).count();
+		}
+	}
+
+	// Heavy-frame breakdown (cell streaming, first-time pipeline creation, etc.): per-stage CPU
+	// timings so the log shows which stage ate the frame before a GPU hang.
+	{
+		const float heavyTotalMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - heavyFrameStart).count();
+		if (heavyTotalMs >= 200.0f) {
+			logger::warn("[Perf] heavy frame {:.1f} ms: SceneGraph::Update={:.1f} RenderGraph::Execute={:.1f} CopySharedTextures={:.1f}",
+				heavyTotalMs, heavyGraphMs, heavyRenderGraphMs, heavyCopyMs);
+			if (sceneGraph) {
+				for (const auto& timing : sceneGraph->GetUpdateTimings()) {
+					logger::warn("[Perf]   update {} cpu={:.1f} ms", timing.name, timing.cpuTiming);
+				}
+			}
+			if (auto* graph = renderer->GetRenderGraph()) {
+				graph->ForEach([&](RenderNode* node) {
+					if (node->m_ExecutedThisFrame[currentSlot]) {
+						logger::warn("[Perf]   pass {} cpu={:.1f} ms", node->m_Name.c_str(), node->m_CpuTimes[currentSlot]);
+					}
+				});
+			}
+		}
 	}
 
 	// Step 2 of dropping CS: mirror our final image into our own preview window/swapchain.

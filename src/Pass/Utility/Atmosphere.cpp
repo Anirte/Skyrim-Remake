@@ -1,6 +1,9 @@
 #include "Atmosphere.h"
+#include "Weather/LocalState.h"
 #if defined(SKYRIM) // [remake] Load the current realm's sky assets through the game.
 #include "RE/B/BSShaderManager.h"
+#include "RE/P/Precipitation.h"
+#include "Weather/PrecipitationProfile.h"
 #include "RE/T/TESDataHandler.h"
 #endif
 #include "AtmosphereData.hlsli"
@@ -13,6 +16,8 @@
 #include "Util.h"
 #include "Utils/Adapter.h"
 #include "Utils/Celestial.h"
+#include "Weather/LocalWeather.h"
+#include "Weather/SharedWind.h"
 
 namespace Pass::Utility
 {
@@ -274,6 +279,10 @@ namespace Pass::Utility
         data.SunDirection = { 0.0f, 0.0f, -1.0f };
         // [remake] Positions in kilometres, extinction in inverse kilometres.
         data.WeatherOriginKm = { camera->Position.x / 70000.0f, camera->Position.y / 70000.0f };
+        static const auto localConfig=RemakeWeather::LocalConfig::Read();
+        const bool localEnabled=localConfig.enabled && !RemakeWeather::forceNative.load();
+        float precipitationRate=1;
+        const char* profileName="native";
         data.CloudCover = 0.32f;
         data.WeatherTint = { 0.45f, 0.60f, 0.88f };
         data.HazeExtinction = 0.10f;
@@ -326,6 +335,10 @@ namespace Pass::Utility
                 if (snow) return w->data.flags.any(F::kSnow) ? 1.0f : 0.0f;
                 return w->data.flags.any(F::kRainy) && w->data.thunderLightningFrequency != 0 ? 1.0f : 0.0f;
             };
+            const auto rain=[](const RE::TESWeather* w) {
+                return w && w->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy) ? 1.0f : 0.0f;
+            };
+            data.Rain=std::lerp(rain(sky->lastWeather),rain(sky->currentWeather),blend);
             data.Snow = std::lerp(precip(sky->lastWeather,true),precip(sky->currentWeather,true),blend);
             data.Thunder = std::lerp(precip(sky->lastWeather,false),precip(sky->currentWeather,false),blend);
             const float speed = 4.0f+14.0f*std::clamp(sky->windSpeed,0.0f,1.0f);
@@ -380,6 +393,7 @@ namespace Pass::Utility
             if (!paused)
                 m_NightSeconds += frameDt;
             data.Time = static_cast<float>(m_NightSeconds);
+            float springWeight=0.f;
             float timeScale = 20.0f;
             if (auto* calendar = RE::Calendar::GetSingleton()) {
                 timeScale = calendar->GetTimescale();
@@ -390,7 +404,33 @@ namespace Pass::Utility
                 const auto month = std::min(calendar->GetMonth(),11u);
                 for (uint32_t m=0;m<month;++m) doy += RE::Calendar::DAYS_IN_MONTH[m];
                 forcing.season = std::cos((doy-198.0f)*DirectX::XM_2PI/365.0f);
+                springWeight=RemakeWeather::Ramp(0.35f,0.95f,std::cos((doy-106.f)*DirectX::XM_2PI/365.f));
                 data.AuroraNight = static_cast<uint32_t>(std::floor(day + 0.5f));
+            }
+            if (localEnabled && !data.Realm && data.OpenSky && data.Rain+data.Snow>0) {
+                // [remake] Slow fronts cross several kilometres. Pausing freezes their phase.
+                const float dayLight=RemakeWeather::Ramp(0,1.5f,std::min(rawHour-6.f,18.f-rawHour));
+                const float spring=springWeight;
+                const float cold=RemakeWeather::Ramp(0,1,0.36f-0.47f*forcing.season-0.20f*forcing.heating
+                    +0.16f*data.CameraHeightKm+0.035f*data.WeatherOriginKm.y);
+                const float front=0.5f+0.5f*std::sin(data.Time*0.012f+data.WeatherOriginKm.x*0.48f+data.WeatherOriginKm.y*0.31f);
+                const int request=RemakeWeather::profile.load();
+                const auto a=RemakeWeather::Evaluate(sky->lastWeather,dayLight,spring,cold,front,request);
+                const auto b=RemakeWeather::Evaluate(sky->currentWeather,dayLight,spring,cold,front,request);
+                const float wet=std::max(0.001f,data.Rain+data.Snow);
+                profileName=blend<0.5f ? a.name : b.name;
+                precipitationRate=std::lerp(a.rate,b.rate,blend)/wet;
+                data.CloudCover=std::lerp(a.cloud,b.cloud,blend);
+                data.Storm=std::lerp(a.storm,b.storm,blend);
+                data.Thunder=std::lerp(a.thunder,b.thunder,blend);
+                data.ClearFactor=std::lerp(a.clear,b.clear,blend);
+                data.MieScale=1+3*(1-data.ClearFactor)/0.76f;
+                forcing.wetSnow=std::lerp(a.wetSnow,b.wetSnow,blend);
+                const float gain=std::lerp(a.wind,b.wind,blend);
+                forcing.wind.east*=gain;
+                forcing.wind.north*=gain;
+                data.HazeExtinction=std::clamp(weatherExt*0.25f,0.06f,0.85f)*(1-0.75f*data.ClearFactor)
+                    +1.55f*data.Storm+data.Snow*data.Storm*1.6f;
             }
             if (timeJump) {
                 m_SmoothGameHour = rawHour;
@@ -559,6 +599,17 @@ namespace Pass::Utility
             const int z = std::clamp(int(4.0f*std::sqrt(data.CameraHeightKm)+0.5f),0,Grid::Levels-1);
             const auto& air = m_Field.grid[Grid::Air][Grid::Index(Grid::Half,Grid::Half,z)];
             data.LocalHumidity = air.y;
+            const auto& wind=m_Field.grid[Grid::Wind][Grid::Index(Grid::Half,Grid::Half,z)];
+            const int upperZ = std::min(z + 2, static_cast<int>(Grid::Levels) - 1);
+            const auto& upperWind = m_Field.grid[Grid::Wind][Grid::Index(Grid::Half, Grid::Half, upperZ)];
+            const float mixUpper = 0.12f + 0.28f * wind.w;
+            data.LocalWind = {
+                std::lerp(wind.x, upperWind.x, mixUpper),
+                std::lerp(wind.y, upperWind.y, mixUpper),
+                wind.z
+            };
+            data.WeatherSeason=forcing.season;
+            data.WeatherHeat=forcing.heating;
             data.LocalTemperature = air.x;
             data.WeatherWorld = forcing.world; // [remake] Gate the Tamriel summit model.
             data.HazeExtinction *= 0.50f + 1.60f*std::pow(air.y,4.0f);
@@ -586,7 +637,8 @@ namespace Pass::Utility
         data.WeatherDt = reset ? 0.0f : std::clamp(data.Time-m_LastClock,0.0f,0.25f);
         data.FluidShiftKm = {data.FieldCenterKm.x-m_FluidCenter.x,data.FieldCenterKm.y-m_FluidCenter.y};
         data.FluidReset = reset;
-        data.FluidDt = freezeSky ? 0.0f : data.WeatherDt*0.5f;
+        const float windFluidScale = std::clamp(0.65f + 0.07f * std::hypot(data.LocalWind.x, data.LocalWind.y), 0.6f, 2.2f);
+        data.FluidDt = freezeSky ? 0.0f : data.WeatherDt * 0.5f * windFluidScale;
         if (active) m_FluidCenter = data.FieldCenterKm;
         data.RefreshAll = refill ? 1u : 0u;
         data.WeatherFrame = m_WeatherFrame++;
@@ -611,6 +663,23 @@ namespace Pass::Utility
         if (active && refill) // [remake] Distinguish sparse updates from expensive full refreshes.
             logger::info("[WeatherVolume] frame={} world={:08X} full=1 reset={} camera=({:.3f},{:.3f},{:.3f})",
                 data.WeatherFrame,data.WeatherWorld,reset,data.WeatherOriginKm.x,data.WeatherOriginKm.y,data.CameraHeightKm);
+        if (localEnabled) localConfig.Publish(data);
+        RemakeWeather::sunlight.store(data.WeatherEnabled && data.Rain+data.Snow>0 ? data.ClearFactor : -1.f);
+        data.SpawnRates.x*=precipitationRate;
+        data.SpawnRates.y*=precipitationRate;
+        m_LocalActive=data.WeatherEnabled!=0;
+        m_ReplacesPrecipitation=m_LocalActive && (data.Rain+data.Snow>0.001f) &&
+            (data.Rain<=0 || data.SpawnRates.x>0) && (data.Snow<=0 || data.SpawnRates.y>0);
+        // The native renderer owns both emitters during a mixed transition if either is disabled.
+        if (!m_ReplacesPrecipitation) data.SpawnRates.x=data.SpawnRates.y=0.0f;
+        RemakeWeather::nativePrecipitation.store(data.OpenSky && !data.Realm &&
+            data.Rain+data.Snow>0.001f && !m_ReplacesPrecipitation);
+        if (data.WeatherDt > 0.0f) {
+            const float windSpd = std::hypot(data.LocalWind.x, data.LocalWind.y);
+            m_WindPhase += static_cast<double>(data.WeatherDt) * (0.65 + 0.16 * windSpd);
+            RemakeWeather::windPhase.store(static_cast<float>(m_WindPhase), std::memory_order_relaxed);
+        }
+        *m_WindWeather=data;
         commandList->writeBuffer(m_AtmosphereBuffer, &data, sizeof(data));
         static int s_LogCounter = 0;
         if (++s_LogCounter >= 120) {
@@ -622,6 +691,19 @@ namespace Pass::Utility
 #endif
             // [remake] Keep enough precision to measure motion across log samples.
             // [remake] Track native asset availability and weather in each world.
+#if defined(SKYRIM)
+            if (data.Rain+data.Snow>0.001f && !m_ReplacesPrecipitation) {
+                auto* sky=RE::Sky::GetSingleton();
+                auto* emit=sky ? sky->precip : nullptr;
+                logger::info("[NativeWeather] current={} previous={} density={:.3f}/{:.3f}",
+                    emit && emit->currentPrecip.get(),emit && emit->lastPrecip.get(),
+                    emit ? emit->currentParticleDensity : 0.f,emit ? emit->lastParticleDensity : 0.f);
+            }
+#endif
+            logger::info("[WeatherProfile] mode={} rate={:.2f} sun={:.2f} wetSnow={:.2f}",
+                profileName,precipitationRate,data.ClearFactor,forcing.wetSnow);
+            logger::info("[LocalWeather] active={} zones={} wind=({:.2f},{:.2f}) rain={:.2f} snow={:.2f} replace={}",
+                data.WeatherEnabled,data.ZoneCount,data.LocalWind.x,data.LocalWind.y,data.Rain,data.Snow,m_ReplacesPrecipitation);
             logger::info("[WeatherField] world={:08X} mode={} T={:.1f} RH={:.2f} season={:.2f} map={} thunder={:.2f}",
                 forcing.world, data.CloudType, data.LocalTemperature, data.LocalHumidity, forcing.season, m_Field.mapped, data.Thunder);
             logger::info("[WeatherSky] realm={} maps={},{},{},{} cover={:.2f} storm={:.2f} haze={:.3f} startKm={:.3f}",

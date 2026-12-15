@@ -1,5 +1,6 @@
 #include "Core/BLASManager.h"
 #include "Renderer.h"
+#include "Utils/GpuBarriers.h"
 #include "Scene.h"
 #include "SceneGraph.h"
 
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 
 void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 {
@@ -57,8 +59,11 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 			.setByteSize(static_cast<uint64_t>(capacity) * sizeof(float3x4))
 			.setCanHaveRawViews(true)
 			.setIsAccelStructBuildInput(true)
-			.setInitialState(nvrhi::ResourceStates::AccelStructBuildInput)
-			.setKeepInitialState(true)
+			// [remake] Automatic state tracking (NOT keepInitialState): FlushTransforms writeBuffer
+			// must transition AccelStructBuildInput -> CopyDest -> AccelStructBuildInput. With
+			// keepInitialState the copy was recorded into a build-input-state resource with no
+			// transition, racing in-flight BLAS builds of the previous frame (inter-frame hazard).
+			.enableAutomaticStateTracking(nvrhi::ResourceStates::AccelStructBuildInput)
 			.setDebugName("BLASManager SharedTransforms");
 
 		return m_Device->createBuffer(desc);
@@ -270,13 +275,56 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		const bool allocate = !resource->m_BLAS;
 		bool needsAllocation = allocate;
 
+		// [remake] Diagnostics: split the driver-side prebuild and allocation cost so a slow
+		// BLAS resource creation can be traced to the exact call.
+		const auto prebuildStart = std::chrono::steady_clock::now();
+		uint64_t prebuildResultBytes = 0;
 		if (!needsAllocation && (forceRebuild || !resource->m_IsUpdatable)) {
 			auto prebuildInfo = m_Device->getAccelStructPreBuildInfo(blasDesc);
 			needsAllocation = prebuildInfo.resultBytes > resource->GetAllocatedMemory();
+			prebuildResultBytes = prebuildInfo.resultBytes;
+		}
+		const float prebuildMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - prebuildStart).count();
+
+		float createMs = 0.0f;
+		if (needsAllocation) {
+			// [remake] Rebuilding a non-empty cluster can grow its BLAS. The previous allocation may
+			// still be referenced by an in-flight TLAS, so retire the handle through the same
+			// fence + four-frame queue used for whole-resource replacement.
+			if (resource->m_BLAS) {
+				auto retired = eastl::make_shared<BLASResource>();
+				retired->m_BLAS = std::move(resource->m_BLAS);
+				EnqueueRelease(retired, renderer->GetLastSubmittedFence(), frameIndex);
+			}
+			const auto createStart = std::chrono::steady_clock::now();
+			resource->m_BLAS = m_Device->createAccelStruct(blasDesc);
+			createMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - createStart).count();
+		}
+		if (prebuildMs + createMs >= 50.0f) {
+			uint64_t tris = 0, ommGeoms = 0;
+			for (const auto& gd : resource->m_GeometryDescs) {
+				if (gd.geometryType != nvrhi::rt::GeometryType::Triangles)
+					continue;
+				const auto& t = gd.geometryData.triangles;
+				tris += t.indexCount / 3u;
+				if (t.opacityMicromap || t.ommIndexBuffer)
+					++ommGeoms;
+			}
+			logger::warn("[Perf] BuildResource slow name='{}' prebuild={:.1f} ms create={:.1f} ms alloc={} geoms={} tris={} ommGeoms={} buildFlags=0x{:X} prebuildBytes={} prevAlloc={}",
+				resource->m_DebugName.c_str(), prebuildMs, createMs, needsAllocation ? 1 : 0,
+				resource->m_GeometryDescs.size(), tris, ommGeoms,
+				static_cast<uint32_t>(blasDesc.buildFlags), prebuildResultBytes, resource->GetAllocatedMemory());
 		}
 
-		if (needsAllocation) {
-			resource->m_BLAS = m_Device->createAccelStruct(blasDesc);
+		// [remake] Device loss (DXGI_ERROR_DEVICE_REMOVED) makes every further allocation return null;
+		// submitting a null accel struct to ICommandList::buildBottomLevelAccelStructs crashes.
+		if (!resource->m_BLAS) {
+			static bool s_LoggedNullBlas = false;
+			if (!s_LoggedNullBlas) {
+				s_LoggedNullBlas = true;
+				logger::error("BLASManager: createAccelStruct returned null for '{}' - skipping build", resource->m_DebugName.c_str());
+			}
+			return;
 		}
 
 		if (resource->m_IsUpdatable && resource->IsValid() && !needsAllocation && !forceRebuild) {
@@ -306,6 +354,16 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		m_BuildBatch.reserve(m_PendingBuilds.size());
 
 		for (const auto& pending : m_PendingBuilds) {
+			// [remake] Never submit a null accel struct: the build path dereferences it.
+			if (!pending.blas) {
+				static bool s_LoggedSkipped = false;
+				if (!s_LoggedSkipped) {
+					s_LoggedSkipped = true;
+					logger::error("BLASManager: skipping {} pending BLAS build(s) with a null accel struct", m_PendingBuilds.size());
+				}
+				continue;
+			}
+
 			auto* geometries = m_PendingGeometries.data() + pending.firstGeometry;
 
 			if (pending.usesSharedTransforms) {
@@ -324,6 +382,12 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 
 		commandList->buildBottomLevelAccelStructs(m_BuildBatch.data(), m_BuildBatch.size());
 
+		// [remake] BLAS writes must complete before the TLAS build reads them via the instance buffer.
+		for (const auto& build : m_BuildBatch) {
+			if (build.accelStruct)
+				GpuBarriers::BlasBuildToTlasBuild(commandList, build.accelStruct);
+		}
+
 		m_BuildBatch.clear();
 		m_PendingBuilds.clear();
 		m_PendingGeometries.clear();
@@ -331,13 +395,21 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 
 	void BLASManager::QueueDeferredRelease(const eastl::shared_ptr<BLASResource>& resource)
 	{
-		// [remake] Defer the release until the GPU finishes everything submitted so far: in-flight
-		// TLAS builds or traces may still reference the structure.
+		auto* renderer = Renderer::GetSingleton();
+		if (!renderer)
+			return;
+		EnqueueRelease(resource, renderer->GetLastSubmittedFence(), renderer->GetFrameIndex());
+	}
+
+	void BLASManager::EnqueueRelease(const eastl::shared_ptr<BLASResource>& resource, uint64_t fenceValue, uint64_t frameIndex)
+	{
+		// [remake] A completed fence alone is insufficient across frame-in-flight resets. Keep the
+		// resource alive for at least four frames as well, so no in-flight TLAS can retain its VA.
 		if (!resource || !resource->m_BLAS)
 			return;
 
 		std::scoped_lock lock(m_ReleaseMutex);
-		m_PendingReleases.push_back({ resource, Renderer::GetSingleton()->GetLastSubmittedFence() });
+		m_PendingReleases.push_back({ resource, fenceValue, frameIndex });
 	}
 
 	void BLASManager::ProcessPendingReleases(uint64_t completedFence, uint64_t currentFrame)
@@ -355,7 +427,7 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 					
 					if (it->second->m_BLAS) {
 						std::scoped_lock rLock(m_ReleaseMutex);
-						m_PendingReleases.push_back({ it->second, Renderer::GetSingleton()->GetLastSubmittedFence() });
+						m_PendingReleases.push_back({ it->second, Renderer::GetSingleton()->GetLastSubmittedFence(), currentFrame });
 					}
 
 					// Only the cache references this resource (use_count == 1), so no cluster - and
@@ -377,8 +449,9 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		{
 			std::scoped_lock lock(m_ReleaseMutex);
 			auto it = std::remove_if(m_PendingReleases.begin(), m_PendingReleases.end(),
-				[completedFence](const PendingRelease& p) {
-					return p.fence <= completedFence;
+				[completedFence, currentFrame](const PendingRelease& p) {
+					return p.fence <= completedFence && currentFrame >= p.frameIndex &&
+						currentFrame - p.frameIndex >= 4;
 				});
 			m_PendingReleases.erase(it, m_PendingReleases.end());
 		}

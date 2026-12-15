@@ -207,6 +207,11 @@ namespace Host::ShaderWarmup
 			} else {
 				remakeDefines = { { L"SHARC_UPDATE", L"0" }, { L"SHARC_QUERY", L"0" } };
 			}
+			auto weatherDefines = remakeDefines;
+			weatherDefines.push_back({ L"WEATHER_PASS", L"1" });
+			AddJob(result.critical, kRemakePathTracing, ShaderStage::Compute, L"Main",
+				std::move(weatherDefines), "Local weather");
+			remakeDefines.push_back({ L"LOCAL_WEATHER", L"1" });
 			AddJob(result.critical, kRemakePathTracing, ShaderStage::Compute, L"Main",
 				std::move(remakeDefines), "Remake path tracing (active preset)");
 

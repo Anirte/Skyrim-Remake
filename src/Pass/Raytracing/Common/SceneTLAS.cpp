@@ -1,8 +1,16 @@
 #include "SceneTLAS.h"
+#include "Utils/DredMarkers.h"
+#include "Utils/GpuBarriers.h"
+#include "Core/ClusterManager.h"
 #include "Renderer.h"
 #include "Scene.h"
 #include "Utils/Celestial.h"
 #include "Pass/Raytracing/PathTracing.h"
+#include "Remake/Grass/GrassCoverSpawner.h"
+#include "Remake/Terrain/HeightfieldClipmap.h"
+#include "Types/RE/RE.h"
+
+#include <chrono>
 
 namespace Pass
 {
@@ -31,6 +39,22 @@ namespace Pass
 	{
 		auto* scene = Scene::GetSingleton();
 		auto* sceneGraph = scene->GetSceneGraph();
+
+		const auto stageStart = std::chrono::steady_clock::now();
+		float stageHeightfieldMs = 0.0f;
+		float stageBuildClustersMs = 0.0f;
+		float stageFlushMs = 0.0f;
+		float stageGrassInitMs = 0.0f;
+		float stageTlasMs = 0.0f;
+
+		// [remake] Refresh the terrain clipmaps from the player position before GPU culling/spawning.
+		if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+			const auto position = player->GetPosition();
+			DredMarkers::Begin(commandList, "HeightfieldClipmap");
+			HeightfieldClipmap::GetSingleton()->Update(commandList, float3{ position.x, position.y, position.z });
+			DredMarkers::End(commandList);
+			stageHeightfieldMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - stageStart).count();
+		}
 
 		auto& settings = scene->m_Settings;
 
@@ -254,8 +278,38 @@ namespace Pass
 
 		commandList->writeBuffer(m_RaytracingBuffer, m_RaytracingData.get(), sizeof(RaytracingData));
 
+		// [remake] VertexAnimation / Skinning / LandLOD write bindless buffers via compute; make all
+		// those UAV writes visible before the BLAS rebuilds read the new vertex data.
+		GpuBarriers::GlobalUavBarrier(commandList);
+		const auto buildStart = std::chrono::steady_clock::now();
+		DredMarkers::Begin(commandList, "SceneGraph::BuildClusters");
 		sceneGraph->BuildClusters(commandList);
+		DredMarkers::End(commandList);
+		stageBuildClustersMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - buildStart).count();
 
+		const auto flushStart = std::chrono::steady_clock::now();
+		DredMarkers::Begin(commandList, "ClusterManager::Flush");
+		ClusterManager::GetSingleton()->Flush(commandList);
+		DredMarkers::End(commandList);
+		stageFlushMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - flushStart).count();
+
+		const auto grassInitStart = std::chrono::steady_clock::now();
+		DredMarkers::Begin(commandList, "GrassCoverSpawner");
+		GrassCoverSpawner::GetSingleton()->EnsureInitialized(commandList);
+		DredMarkers::End(commandList);
+		stageGrassInitMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - grassInitStart).count();
+
+		// [remake] Flush all BLAS builds and cluster builds before the TLAS build reads them.
+		GpuBarriers::GlobalUavBarrier(commandList);
+		const auto tlasStart = std::chrono::steady_clock::now();
 		m_TopLevelAS.Update(commandList, sceneGraph->GetAllClusters());
+		stageTlasMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tlasStart).count();
+
+		const float stageTotalMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - stageStart).count();
+		if (stageTotalMs >= 100.0f) {
+			logger::warn("[Perf] SceneTLAS slow: total={:.1f} heightfield={:.1f} buildClusters={:.1f} flush={:.1f} grassInit={:.1f} tlasUpdate={:.1f} sceneInstances={} tlasMax={}",
+				stageTotalMs, stageHeightfieldMs, stageBuildClustersMs, stageFlushMs, stageGrassInitMs, stageTlasMs,
+				sceneGraph->GetNumInstancesFrame(), m_TopLevelAS.GetMaxInstances(GetRenderer()->GetCurrentSlot()));
+		}
 	}
 }

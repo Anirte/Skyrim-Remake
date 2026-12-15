@@ -24,6 +24,11 @@ public:
 	bool perfMenu = true;  // in-game ray tracing menu (End toggles it)
 	bool perfMenuStartOpen = false;  // open the ray tracing menu at startup (useful for screenshots)
 
+	// [Shaders] optional output directory for generated (compiled) shader binaries: absolute path,
+	// or a path relative to the game root. Shader sources always load from "Data/shaders".
+	// Empty = "Data/SKSE/Plugins/CreationEngineRaytracing/ShaderCache" (MO2 VFS: lands in overwrite).
+	std::wstring shaderCacheRoot;
+
 	// [OMM] asymptotic opacity micromap GPU baking (A/B switch for perf measurements)
 	bool enableGpuOmmBake = true;
 
@@ -40,6 +45,10 @@ public:
 
 	// [Window] keep the game "active" while its window is not focused (see Window/WindowActive.h)
 	bool forceWindowActive = false;
+
+	// [Sync] wait-before-submit guard in Renderer::EndExecution: serialize GPU submission so
+	// frame N+1 command list never executes while frame N is still dispatching (TDR fix)
+	bool preSubmitWait = true;
 
 	bool hostPreview = false;   // step 2: show CERT's image in our own window/swapchain
 	bool hostBootstrap = false; // step 3: CERT initializes and drives frames without Community Shaders

@@ -33,6 +33,19 @@ namespace Remake
         return MeshSlotRemap.Load(slot * 4) & 0xFFFF;
     }
 
+    // [remake][RTXMG] Cluster BLAS reorders triangles inside <=256-tri CLAS clusters
+    // and tags each cluster with geometryIndex = globalClusterId + 1. Remap local
+    // cluster triangle index back to the original mesh triangle index.
+    uint RemakeClusterPrim(Instance inst, uint geomIdx, uint primIdx)
+    {
+        if (inst.NumGeometry == 1u && geomIdx > 0u)
+        {
+            const uint triOffset = ClusterTriOffsets[geomIdx - 1u];
+            return ClusterTriMap[triOffset + primIdx];
+        }
+        return primIdx;
+    }
+
     Properties RemakeProperties(uint meshSlot)
     {
         return PropertiesBuffer.Load<Properties>(meshSlot * sizeof(Properties));
@@ -216,6 +229,7 @@ namespace Remake
         float3    tangentWS;
         float3    bitangentWS;
         float4    color;      // [0..1] RGBA (vertex paint, unpack())
+        float3    tint;       // [remake][grasscover] biome tint of a spawned tuft (1,1,1 otherwise)
         float4    land0, land1;
         float     hitT;
         float3    prevLocalPos; // [remake] previous-frame local position for motion vectors
@@ -229,17 +243,45 @@ namespace Remake
     bool ResolveHit(RayQuery<FLAGS> q, float3 rayOrigin, float3 rayDir, out HitInfo h)
     {
         h = (HitInfo)0;
+        h.tint = float3(1.0f, 1.0f, 1.0f);
+        uint primIdx = q.CommittedPrimitiveIndex();
+
+        // [remake][grasscover] GPU-spawned tufts carry their own world transform and template slot.
+        const uint committedId = q.CommittedInstanceID();
+        if (committedId >= GRASS_COVER_INSTANCE_ID_BASE)
+        {
+            const GrassCoverMeta gm = GrassCoverMetas[min(committedId - GRASS_COVER_INSTANCE_ID_BASE, GRASS_COVER_MAX_INSTANCES - 1u)];
+            const uint slot = min(gm.TemplateSlot, Raytracing.NumMeshes);
+            h.mesh = Meshes[NonUniformResourceIndex(slot)];
+            h.instance = (Instance)0;
+            h.instance.Transform = float3x4(1.0f, 0.0f, 0.0f, 0.0f,
+                                            0.0f, 1.0f, 0.0f, 0.0f,
+                                            0.0f, 0.0f, 1.0f, 0.0f);
+            h.instance.PrevTransform = h.instance.Transform;
+            h.xform = (Transform)0;
+            h.xform.Transform = gm.Transform;
+            h.xform.PrevTransform = gm.PrevTransform;
+            h.meshSlot = h.mesh.MeshID;
+            h.instanceID = committedId;
+            h.geometrySlot = slot;
+            h.props = RemakeProperties(h.meshSlot);
+            // [remake][grasscover] Physical floor: unlit tufts under the sky must not read blue-black.
+            h.tint = max(gm.Tint.rgb, float3(0.06f, 0.05f, 0.025f));
+        }
+        else
+        {
         // [remake] CommittedInstanceID, а не Index: Index — это слот в BLAS-буфере
-        // инстансов TLAS, а наши данные (Instances/MeshSlotRemap) индексуются именно ID.
+        // инстансов TLAS, а наши данные (Instances/MeshSlotRemap) индексируются именно ID.
         const uint instIdx = min(q.CommittedInstanceID(), Raytracing.NumInstances);
         const uint geomIdx = q.CommittedGeometryIndex();
-        uint primIdx = q.CommittedPrimitiveIndex();
+        primIdx = q.CommittedPrimitiveIndex();
 
         h.instance = Instances[NonUniformResourceIndex(instIdx)];
         // [remake] geometrySlot — индекс в Meshes[], meshSlot (MeshID) — индекс в
         // PropertiesBuffer/Transforms. Раньше одно использовалось для другого.
         const uint geometrySlot = RemakeMeshSlot(instIdx, geomIdx);
         h.mesh = Meshes[NonUniformResourceIndex(geometrySlot)];
+        primIdx = RemakeClusterPrim(h.instance, geomIdx, primIdx);
         h.meshSlot = h.mesh.MeshID;
         h.instanceID = instIdx;
         h.geometrySlot = geometrySlot;
@@ -256,6 +298,7 @@ namespace Remake
         {
             h.xform = Transforms[NonUniformResourceIndex(h.mesh.MeshID)];
         }
+        } // [remake][grasscover] end of the scene-instance path
 
         Triangle tri = RemakeTriangle(h.mesh, primIdx);
         h.v0 = RemakeVertex(h.mesh, tri.x);
@@ -403,6 +446,7 @@ namespace Remake
             h.color = Interp4((float4)h.v0.Color.unpack(), (float4)h.v1.Color.unpack(), (float4)h.v2.Color.unpack(), h.bary);
         else
             h.color = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        h.color.rgb *= h.tint;
 
         h.land0 = Interp4((float4)h.v0.LandBlend0.unpack(), (float4)h.v1.LandBlend0.unpack(), (float4)h.v2.LandBlend0.unpack(), h.bary);
         h.land1 = Interp4((float4)h.v0.LandBlend1.unpack(), (float4)h.v1.LandBlend1.unpack(), (float4)h.v2.LandBlend1.unpack(), h.bary);
@@ -474,6 +518,8 @@ namespace Remake
     // bounce rays, a fixed 0.5 for shadow rays (temporally stable, noise-free shadows).
     bool EvaluateCandidateAlpha(uint instID, uint geomIdx, uint primIdx, float2 bary, float mipLevel, bool skipWater, float stochasticU)
     {
+        if (instID >= GRASS_COVER_INSTANCE_ID_BASE)
+            return true;
         const uint safeInst = min(instID, Raytracing.NumInstances);
         const Instance inst = Instances[NonUniformResourceIndex(safeInst)];
         const Mesh mesh = Meshes[NonUniformResourceIndex(RemakeMeshSlot(safeInst, geomIdx))];
@@ -504,7 +550,7 @@ namespace Remake
         if (!needAlpha)
             return true;
 
-        uint localPrim = primIdx;
+        uint localPrim = RemakeClusterPrim(inst, geomIdx, primIdx);
         if (mesh.Type == MeshType::MergedInstance)
             localPrim = localPrim % max((uint)mesh.NumTriangles, 1u);
 

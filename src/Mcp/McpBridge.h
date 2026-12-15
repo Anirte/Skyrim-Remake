@@ -25,6 +25,10 @@ public:
 
 	void Initialize();
 
+	// [remake] Capture the MCP observe payload from a menu hotkey (main thread only).
+	// Written to CERT_MCP/responses/hotkey_observe.txt.
+	void TriggerHotkeyObserve() const;
+
 	// [remake] Stops and joins the polling thread. The instance is a function-local static, so this
 	// runs at process exit; without it the joinable m_Worker would call std::terminate().
 	~McpBridge();

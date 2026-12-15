@@ -20,6 +20,8 @@ INTEROP_STRUCT(LandscapeMaterialDataExtra, 4)
     uint16_t NormalTexture5;
     uint16_t OverlayTexture;
     uint16_t NoiseTexture;
+    uint16_t NoGrassLayerMask; // [remake][grasscover] 6-bit mask of road/stone/rock/cliff layers
+    uint16_t PadNoGrass;
 };
 VALIDATE_ALIGNMENT(LandscapeMaterialDataExtra, 4);
 
@@ -37,6 +39,8 @@ INTEROP_STRUCT(LandscapeMaterialData : LightingMaterialData, 4)
     uint16_t NormalTexture5;
     uint16_t OverlayTexture;
     uint16_t NoiseTexture;
+    uint16_t NoGrassLayerMask;
+    uint16_t PadNoGrass;
 };
 VALIDATE_ALIGNMENT(LandscapeMaterialData, 4);
 VALIDATE_SIZE(LandscapeMaterialData, sizeof(LightingMaterialData) + sizeof(LandscapeMaterialDataExtra));

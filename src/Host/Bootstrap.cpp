@@ -5,16 +5,23 @@
 #include "PerfMenu.h"
 #include "DeveloperSettings.h"
 #include "Renderer.h"
+#include "Renderer/RenderNode.h"
+
+#include <d3d12.h>
 #include "Scene.h"
 #include "ShaderCache.h"
 #include "ShaderWarmup.h"
 #include "Utils/Shader.h"
+#include "Utils/GpuBreadcrumbs.h"
+#include "Utils/VRAMTracker.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <dxgi1_6.h>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Host::Bootstrap
@@ -468,6 +475,260 @@ namespace Host::Bootstrap
 		}
 	}
 
+	static std::string WideToUtf8(const wchar_t* a_text)
+	{
+		if (!a_text || !*a_text)
+			return {};
+		const int size = ::WideCharToMultiByte(CP_UTF8, 0, a_text, -1, nullptr, 0, nullptr, nullptr);
+		if (size <= 1)
+			return {};
+		std::string result(static_cast<std::size_t>(size - 1), '\0');
+		::WideCharToMultiByte(CP_UTF8, 0, a_text, -1, result.data(), size, nullptr, nullptr);
+		return result;
+	}
+
+	static const char* DredOpName(D3D12_AUTO_BREADCRUMB_OP a_op)
+	{
+		switch (a_op) {
+		case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SETMARKER";
+		case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BEGINEVENT";
+		case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "ENDEVENT";
+		case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DRAWINSTANCED";
+		case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DRAWINDEXEDINSTANCED";
+		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "EXECUTEINDIRECT";
+		case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "DISPATCH";
+		case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "COPYBUFFERREGION";
+		case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "COPYTEXTUREREGION";
+		case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "COPYRESOURCE";
+		case D3D12_AUTO_BREADCRUMB_OP_COPYTILES: return "COPYTILES";
+		case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "RESOLVESUBRESOURCE";
+		case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "CLEARRENDERTARGETVIEW";
+		case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "CLEARUNORDEREDACCESSVIEW";
+		case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "CLEARDEPTHSTENCILVIEW";
+		case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "RESOURCEBARRIER";
+		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE: return "EXECUTEBUNDLE";
+		case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "PRESENT";
+		case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "RESOLVEQUERYDATA";
+		case D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION: return "BEGINSUBMISSION";
+		case D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION: return "ENDSUBMISSION";
+		case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME: return "DECODEFRAME";
+		case D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES: return "PROCESSFRAMES";
+		case D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT: return "ATOMICCOPYBUFFERUINT";
+		case D3D12_AUTO_BREADCRUMB_OP_ATOMICCOPYBUFFERUINT64: return "ATOMICCOPYBUFFERUINT64";
+		case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION: return "RESOLVESUBRESOURCEREGION";
+		case D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE: return "WRITEBUFFERIMMEDIATE";
+		case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME1: return "DECODEFRAME1";
+		case D3D12_AUTO_BREADCRUMB_OP_SETPROTECTEDRESOURCESESSION: return "SETPROTECTEDRESOURCESESSION";
+		case D3D12_AUTO_BREADCRUMB_OP_DECODEFRAME2: return "DECODEFRAME2";
+		case D3D12_AUTO_BREADCRUMB_OP_PROCESSFRAMES1: return "PROCESSFRAMES1";
+		case D3D12_AUTO_BREADCRUMB_OP_BUILDRAYTRACINGACCELERATIONSTRUCTURE: return "BUILDRAYTRACINGACCELERATIONSTRUCTURE";
+		case D3D12_AUTO_BREADCRUMB_OP_EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO: return "EMITRAYTRACINGACCELERATIONSTRUCTUREPOSTBUILDINFO";
+		case D3D12_AUTO_BREADCRUMB_OP_COPYRAYTRACINGACCELERATIONSTRUCTURE: return "COPYRAYTRACINGACCELERATIONSTRUCTURE";
+		case D3D12_AUTO_BREADCRUMB_OP_DISPATCHRAYS: return "DISPATCHRAYS";
+		case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEMETACOMMAND: return "INITIALIZEMETACOMMAND";
+		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEMETACOMMAND: return "EXECUTEMETACOMMAND";
+		case D3D12_AUTO_BREADCRUMB_OP_ESTIMATEMOTION: return "ESTIMATEMOTION";
+		case D3D12_AUTO_BREADCRUMB_OP_RESOLVEMOTIONVECTORHEAP: return "RESOLVEMOTIONVECTORHEAP";
+		case D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1: return "SETPIPELINESTATE1";
+		case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEEXTENSIONCOMMAND: return "INITIALIZEEXTENSIONCOMMAND";
+		case D3D12_AUTO_BREADCRUMB_OP_EXECUTEEXTENSIONCOMMAND: return "EXECUTEEXTENSIONCOMMAND";
+		case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "DISPATCHMESH";
+		case D3D12_AUTO_BREADCRUMB_OP_ENCODEFRAME: return "ENCODEFRAME";
+		case D3D12_AUTO_BREADCRUMB_OP_RESOLVEENCODEROUTPUTMETADATA: return "RESOLVEENCODEROUTPUTMETADATA";
+		case D3D12_AUTO_BREADCRUMB_OP_BARRIER: return "BARRIER";
+		case D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST: return "BEGIN_COMMAND_LIST";
+		case D3D12_AUTO_BREADCRUMB_OP_DISPATCHGRAPH: return "DISPATCHGRAPH";
+		case D3D12_AUTO_BREADCRUMB_OP_SETPROGRAM: return "SETPROGRAM";
+		default: return "UNKNOWN";
+		}
+	}
+
+	static void LogDredDiagnostics(ID3D12Device* a_device)
+	{
+		if (!a_device)
+			return;
+		winrt::com_ptr<ID3D12DeviceRemovedExtendedData> dred;
+		const bool hasDred = SUCCEEDED(a_device->QueryInterface(IID_PPV_ARGS(dred.put())));
+		if (!hasDred) {
+			logger::warn("[DRED] ID3D12DeviceRemovedExtendedData unavailable");
+		}
+		else {
+			D3D12_DRED_PAGE_FAULT_OUTPUT pageFault{};
+			if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pageFault))) {
+				logger::error("[DRED] PageFaultVA=0x{:X}", pageFault.PageFaultVA);
+				auto logNodes = [](const char* a_tag, const D3D12_DRED_ALLOCATION_NODE* a_node) {
+					int i = 0;
+					for (; a_node && i < 8; a_node = a_node->pNext, ++i) {
+						const std::string name = WideToUtf8(a_node->ObjectNameW);
+						logger::error("[DRED] {}[{}] name='{}' allocType={}", a_tag, i, name,
+							static_cast<uint32_t>(a_node->AllocationType));
+					}
+				};
+				logNodes("Existing", pageFault.pHeadExistingAllocationNode);
+				logNodes("RecentFreed", pageFault.pHeadRecentFreedAllocationNode);
+			}
+			else {
+				logger::warn("[DRED] GetPageFaultAllocationOutput failed");
+			}
+		}
+
+		// DRED v1.2: auto breadcrumbs with marker context strings (pBreadcrumbContexts).
+		winrt::com_ptr<ID3D12DeviceRemovedExtendedData1> dred1;
+		if (SUCCEEDED(a_device->QueryInterface(IID_PPV_ARGS(dred1.put())))) {
+			D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 breadcrumbs{};
+			if (SUCCEEDED(dred1->GetAutoBreadcrumbsOutput1(&breadcrumbs)) && breadcrumbs.pHeadAutoBreadcrumbNode) {
+				for (const D3D12_AUTO_BREADCRUMB_NODE1* node = breadcrumbs.pHeadAutoBreadcrumbNode; node; node = node->pNext) {
+					const uint32_t total = node->BreadcrumbCount;
+					const uint32_t last = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0u;
+					if (last >= total || !node->pCommandHistory)
+						continue;
+
+					std::unordered_map<uint32_t, std::string> contexts;
+					for (uint32_t i = 0; i < node->BreadcrumbContextsCount && node->pBreadcrumbContexts; ++i) {
+						const auto& entry = node->pBreadcrumbContexts[i];
+						contexts.emplace(entry.BreadcrumbIndex, WideToUtf8(entry.pContextString));
+					}
+					auto contextAt = [&contexts](uint32_t a_index) -> const std::string* {
+						auto it = contexts.find(a_index);
+						return it != contexts.end() ? &it->second : nullptr;
+					};
+
+					logger::error("[DRED] Breadcrumbs v1.2 list='{}' queue='{}' last={} total={} contexts={}",
+						WideToUtf8(node->pCommandListDebugNameW), WideToUtf8(node->pCommandQueueDebugNameW),
+						last, total, node->BreadcrumbContextsCount);
+
+					// Innermost unclosed BEGINEVENT up to the last completed breadcrumb.
+					std::vector<uint32_t> openEvents;
+					for (uint32_t i = 0; i <= last && i < total; ++i) {
+						const auto op = node->pCommandHistory[i];
+						if (op == D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT)
+							openEvents.push_back(i);
+						else if (op == D3D12_AUTO_BREADCRUMB_OP_ENDEVENT && !openEvents.empty())
+							openEvents.pop_back();
+					}
+					if (!openEvents.empty()) {
+						const uint32_t openIndex = openEvents.back();
+						const std::string* name = contextAt(openIndex);
+						logger::error("[DRED]   unclosed BEGINEVENT breadcrumb[{}] name='{}'", openIndex, name ? *name : "<none>");
+					}
+					else {
+						uint32_t markerIndex = UINT32_MAX;
+						for (uint32_t i = 0; i <= last && i < total; ++i) {
+							const auto op = node->pCommandHistory[i];
+							if (op == D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT || op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+								markerIndex = i;
+						}
+						if (markerIndex != UINT32_MAX) {
+							const std::string* name = contextAt(markerIndex);
+							logger::error("[DRED]   last marker breadcrumb[{}] op={} name='{}'", markerIndex,
+								static_cast<uint32_t>(node->pCommandHistory[markerIndex]), name ? *name : "<none>");
+						}
+						else {
+							logger::error("[DRED]   no open marker before last completed breadcrumb");
+						}
+					}
+
+					const uint32_t begin = last > 10 ? last - 10 : 0;
+					const uint32_t end = std::min(total, last + 11);
+					for (uint32_t op = begin; op < end; ++op) {
+						const auto code = node->pCommandHistory[op];
+						const std::string* ctx = contextAt(op);
+						logger::error("[DRED]   breadcrumb[{}] op={}({}) ctx='{}'{}", op,
+							static_cast<uint32_t>(code), DredOpName(code), ctx ? *ctx : "",
+							op == last ? " <-- last completed" : "");
+					}
+				}
+			}
+			else {
+				logger::warn("[DRED] GetAutoBreadcrumbsOutput1 returned no data");
+			}
+		}
+		else {
+			logger::warn("[DRED] ID3D12DeviceRemovedExtendedData1 unavailable");
+			if (hasDred) {
+				D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs{};
+				if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs)) && breadcrumbs.pHeadAutoBreadcrumbNode) {
+					for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node; node = node->pNext) {
+						const uint32_t total = node->BreadcrumbCount;
+						const uint32_t last = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0u;
+						if (last >= total || !node->pCommandHistory)
+							continue;
+						logger::error("[DRED] Breadcrumbs list='{}' queue='{}' last={} total={}",
+							WideToUtf8(node->pCommandListDebugNameW), WideToUtf8(node->pCommandQueueDebugNameW), last, total);
+						const uint32_t begin = last > 10 ? last - 10 : 0;
+						const uint32_t end = std::min(total, last + 11);
+						for (uint32_t op = begin; op < end; ++op) {
+							const auto code = node->pCommandHistory[op];
+							logger::error("[DRED]   breadcrumb[{}] op={}({}){}", op,
+								static_cast<uint32_t>(code), DredOpName(code),
+								op == last ? " <-- last completed" : "");
+						}
+					}
+				}
+			}
+		}
+	}
+
+	static void LogVramUsage(const char* a_tag)
+	{
+		auto* renderer = Renderer::GetSingleton();
+		auto* d3d12Device = renderer ? renderer->GetNativeD3D12Device() : nullptr;
+		if (!d3d12Device)
+			return;
+		IDXGIFactory4* factory = nullptr;
+		if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) || !factory)
+			return;
+		IDXGIAdapter* adapter = nullptr;
+		IDXGIAdapter3* adapter3 = nullptr;
+		if (SUCCEEDED(factory->EnumAdapterByLuid(d3d12Device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && adapter) {
+			adapter->QueryInterface(IID_PPV_ARGS(&adapter3));
+			adapter->Release();
+		}
+		factory->Release();
+		if (!adapter3)
+			return;
+		DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+		if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+			auto* scene = Scene::GetSingleton();
+			const bool remake = scene && scene->m_Settings.GeneralSettings.RemakePipeline;
+			logger::info("[VRAM] {} usage={:.1f} MB / budget={:.1f} MB (remake={})", a_tag,
+				static_cast<double>(info.CurrentUsage) / (1024.0 * 1024.0),
+				static_cast<double>(info.Budget) / (1024.0 * 1024.0), remake ? 1 : 0);
+		}
+		adapter3->Release();
+	}
+
+	static bool DeviceLost()
+	{
+		auto* device = Host::GetDevice();
+		const HRESULT reason = device ? device->GetDeviceRemovedReason() : S_OK;
+		if (SUCCEEDED(reason))
+			return false;
+
+		auto* renderer = Renderer::GetSingleton();
+		logger::error("[Host] D3D12 device lost (0x{:08X}), stopping CERT until restart; frame={} lastPass='{}' lastPassFrame={}",
+			static_cast<uint32_t>(reason), renderer ? renderer->GetFrameIndex() : 0,
+			GetLastExecutedPassName(), GetLastExecutedPassFrame());
+
+		const auto marker = GpuBreadcrumbs::ReadLast();
+		logger::error("[GPU-Breadcrumb] raw=0x{:X} passId={} name='{}' state={} frame={}",
+			marker.raw, marker.id, marker.name, marker.isEnd ? "OUT" : "IN", marker.frame);
+
+		std::vector<GpuBreadcrumbs::MarkerStatus> ring;
+		GpuBreadcrumbs::ReadRing(ring, 24);
+		for (size_t i = 0; i < ring.size(); ++i) {
+			logger::error("[GPU-Ring] [{}] name='{}' state={} frame={}",
+				i, ring[i].name, ring[i].isEnd ? "OUT" : "IN", ring[i].frame);
+		}
+
+		Host::PumpDebugLayerMessages();
+		LogDredDiagnostics(device);
+		LogVramUsage("on-device-lost");
+
+		g_active = false;
+		return true;
+	}
+
 	void FrameTick()
 	{
 		if (!g_active) {
@@ -514,12 +775,16 @@ namespace Host::Bootstrap
 		}
 		g_lastFrame = now;
 
+		if (DeviceLost())
+			return;
 		auto* certRenderer = Renderer::GetSingleton();
 		EnsureBootstrapRenderTargets(certRenderer->GetResolution());
 
 		auto* scene = Scene::GetSingleton();
 		scene->UpdateCameraData();
 		scene->Execute();
+		if (DeviceLost())
+			return;
 		certRenderer->PostExecution();
 
 		++g_frames;
@@ -527,6 +792,7 @@ namespace Host::Bootstrap
 			logger::info("[Host] bootstrap frames: {}", g_frames);
 		}
 		if (g_frames == 30 || g_frames % 120 == 0) {
+			LogVramUsage("frame");
 			LogCameraDiagnostics();
 			if (auto* sceneGraph = scene->GetSceneGraph()) {
 				sceneGraph->LogWorldDiagnostics(GetCertCameraPosition(), GetCertCameraForward());
@@ -543,6 +809,8 @@ namespace Host::Bootstrap
 		// (D3D11On12 contract), so flush first.
 		Host::D3D11On12::FlushD3D11();
 		FrameTick();
+		if (!g_active)
+			return;
 		if (auto* composite = Host::Preview::GetPathTracedComposite()) {
 			Host::D3D11On12::CompositePathTracedToEngine(composite);
 		}

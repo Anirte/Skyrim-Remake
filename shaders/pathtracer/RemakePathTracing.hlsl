@@ -24,6 +24,7 @@
 #include "interop/Transform.hlsli"
 #include "interop/Light.hlsli"
 #include "interop/RemakeProbeData.hlsli"
+#include "interop/Remake/GrassCoverData.hlsli"
 #include "interop/SHaRCData.hlsli"
 #include "interop/SharcTypes.h"
 #include "include/Vulkan.hlsli"
@@ -59,6 +60,9 @@ Texture2D<float4>               SkyHemisphere       : register(t1);
 ByteAddressBuffer               MeshSlotRemap       : register(t19);
 ByteAddressBuffer               PropertiesBuffer    : register(t20);
 StructuredBuffer<Transform>     InstanceTransforms  : register(t23);
+StructuredBuffer<uint>          ClusterTriOffsets   : register(t16); // [remake][RTXMG]
+StructuredBuffer<uint>          ClusterTriMap       : register(t17); // [remake][RTXMG]
+StructuredBuffer<GrassCoverMeta> GrassCoverMetas  : register(t29); // [remake][grasscover] spawned tuft payloads
 
 SamplerState DefaultSampler             : register(s0);
 SamplerState AtmosphereSkyViewSampler   : register(s3);
@@ -148,7 +152,9 @@ float2 EvalHemiUV(float3 dir)
 // aligned world transforms but live in disjoint instance masks.
 static bool gRemoteSide = false;
 bool OutsideWindow() { return (Atmosphere.OpenSky != 0u) != gRemoteSide; }
-uint WorldMask(bool remote) { return remote ? 8u : 7u; }
+// [remake] 51 = Default(1) | Water(2) | GrassCover(16) | Foliage(32); FrustumCulled(4) is excluded
+// exactly like the upstream primary ray (TraceRayStandard: INSTANCE_MASK & ~FRUSTUM_CULLED_MASK).
+uint WorldMask(bool remote) { return remote ? 8u : 51u; }
 
 bool CrossesRim(float3 origin, float3 dir, float3 center, float radius)
 {
@@ -226,6 +232,9 @@ struct TraceResult
 TraceResult TraceSegment(float3 origin, float3 dir, float tMin, float tMax, inout Rng rng, float mip, bool skipWater)
 {
     TraceResult res = (TraceResult)0;
+    // [remake] Reject non-finite / inverted / zero-length rays before touching the acceleration structure.
+    if (any(!isfinite(origin)) || any(!isfinite(dir)) || any(!isfinite(float2(tMin, tMax))) || !(tMax > tMin) || !(dot(dir, dir) > 1e-12f))
+        return res;
 
     RayDesc ray;
     ray.Origin = origin; ray.Direction = dir; ray.TMin = tMin; ray.TMax = tMax;
@@ -234,11 +243,14 @@ TraceResult TraceSegment(float3 origin, float3 dir, float tMin, float tMax, inou
     // БЕЗ коммита, и тот же query находит следующее пересечение. Перезапуск нового
     // RayQuery с tMin = hit+eps терял пересечения между ними — отсюда «дырявая» вода
     // и листва, просвечивающая сквозь дома.
-    RayQuery<RAY_FLAG_NONE> q;
+    // [remake] Same ray flags as upstream TraceRayStandard (Rays.hlsli):
+    // RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES.
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
     q.TraceRayInline(Scene, RAY_FLAG_NONE, WorldMask(gRemoteSide), ray);
 
+    uint iter = 0u;
     [loop]
-    while (q.Proceed())
+    while (q.Proceed() && iter++ < 64u)
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
@@ -249,7 +261,7 @@ TraceResult TraceSegment(float3 origin, float3 dir, float tMin, float tMax, inou
                 q.CandidateTriangleBarycentrics(),
                 mip,
                 skipWater,
-                NextFloat(rng))) // [remake] per-ray threshold for stochastic cutout
+                NextFloat(rng)))
             {
                 q.CommitNonOpaqueTriangleHit();
             }
@@ -288,16 +300,21 @@ TraceResult TraceAlphaTested(float3 origin, float3 dir, float tMin, float tMax, 
 
 float ShadowSegment(float3 origin, float3 dir, float tMin, float tMax, bool remote)
 {
+    // [remake] Reject non-finite / inverted / zero-length shadow rays; treat as unshadowed.
+    if (any(!isfinite(origin)) || any(!isfinite(dir)) || any(!isfinite(float2(tMin, tMax))) || !(tMax > tMin) || !(dot(dir, dir) > 1e-12f))
+        return 1.0f;
+
     RayDesc ray;
     ray.Origin = origin; ray.Direction = dir; ray.TMin = tMin; ray.TMax = tMax;
 
     // [remake] ACCEPT_FIRST_HIT не мешает кандидатам приходить: альфа-тест живёт здесь,
     // иначе водопад/трава целиком экранируют солнце.
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> q;
-    q.TraceRayInline(Scene, RAY_FLAG_NONE, WorldMask(remote), ray);
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(Scene, RAY_FLAG_NONE, WorldMask(remote) & ~16u, ray);
 
+    uint iter = 0u;
     [loop]
-    while (q.Proceed())
+    while (q.Proceed() && iter++ < 64u)
     {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
@@ -308,7 +325,7 @@ float ShadowSegment(float3 origin, float3 dir, float tMin, float tMax, bool remo
                 q.CandidateTriangleBarycentrics(),
                 0.0f,
                 true,
-                0.5f)) // [remake] fixed threshold: shadow rays must be temporally stable
+                0.5f))
             {
                 q.CommitNonOpaqueTriangleHit();
             }
@@ -326,9 +343,10 @@ float TraceShadow(float3 origin, float3 dir, float tMax)
         return 0.0;
     if (Atmosphere.WindowSide > 0u && Atmosphere.WindowSide < 3u && tMax >= 1e5 && (OutsideWindow() == (gate.y > 0.0)))
         return 0.0;
+    // [remake] All callers offset the shadow origin by safeEps, so TMin is exactly 0.
     if (gate.y <= 0.0)
-        return ShadowSegment(origin,dir,0.001,tMax,gRemoteSide);
-    if (gate.x > 0.001 && ShadowSegment(origin,dir,0.001,gate.x,gRemoteSide) == 0.0)
+        return ShadowSegment(origin,dir,0.0,tMax,gRemoteSide);
+    if (gate.x > 0.0 && ShadowSegment(origin,dir,0.0,gate.x,gRemoteSide) == 0.0)
         return 0.0;
     return gate.y < tMax ? ShadowSegment(origin,dir,gate.y,tMax,!gRemoteSide) : 1.0;
 }
@@ -412,20 +430,27 @@ float3 EvalDirectionalIrradianceIdx(uint li,float3 position)
 }
 
 // Offset a ray from the surface along the face normal (self-intersection guard).
+// [remake] The offset scales with the coordinate magnitude: at |p| ~ 16000 one FP32
+// ULP is ~0.002 units, so a fixed millimetre-sized shift rounds away and the ray
+// re-hits the same triangle.
 float3 OffsetRay(float3 p, float3 gn, float3 dir)
 {
-    // [remake] keep world-space ray offset ~0.25 units at 25k coords instead of 12.5
-    const float offset = max(0.05f, length(p) * 1e-5f);
+    const float posScale = max(max(abs(p.x), abs(p.y)), max(abs(p.z), 1.0f));
+    const float offset = max(0.05f, posScale * 1e-5f);
     return p + gn * (dot(dir, gn) >= 0.0f ? offset : -offset);
 }
 
 float3 OffsetRayOut(float3 p, float3 gn)
 {
-    const float offset = max(0.05f, length(p) * 1e-5f);
+    const float posScale = max(max(abs(p.x), abs(p.y)), max(abs(p.z), 1.0f));
+    const float offset = max(0.05f, posScale * 1e-5f);
     return p + gn * offset;
 }
 
 #include "pathtracer/RemakeLights.hlsli"
+#if !SHARC_UPDATE && (defined(WEATHER_PASS) || defined(LOCAL_WEATHER))
+#include "weather/LocalWeather.hlsli"
+#endif
 
 #if !SHARC_UPDATE
 // [remake] E2 - reference frame renderer (every NRD signal and the probe live here).
@@ -451,7 +476,16 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
     const float3 origin = Camera.Position.xyz;
 
     gRemoteSide = false;
+
     TraceResult primary = TraceAlphaTested(origin, dir, 0.1f, 1e10f, rng, 0.0f);
+#if defined(LOCAL_WEATHER)
+    // [remake] One representative primary ray per tile, including the exact center.
+    const uint2 tiles=uint2(41,23);
+    const uint2 tile=(idx*tiles)/size;
+    const bool observe=all(idx==((tile*2+1)*size)/(tiles*2));
+    const uint sampleSlot=24577u+2u*(tile.x+41u*tile.y);
+    float cloudOpacity=0, hazeOpacity=0;
+#endif
 
     // ---- промах: небо (ФИКС §3.16) ----
     if (!primary.hit)
@@ -476,8 +510,19 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
             const float3 background = ClearBackground.SampleLevel(AtmosphereSkyViewSampler,DirToSkyViewUV(dir),0).rgb;
             const float3 bodies = EvalCelestialBodies(dir,Atmosphere,AtmosphereTransmittance,ClampSampler);
             sky = (cloud.rgb+saturate(cloud.a)*(background+bodies))*Raytracing.Sky;
+#if defined(LOCAL_WEATHER)
+            cloudOpacity=1-saturate(cloud.a);
+#endif
         }
         else sky = EvalSky(dir)+VisibleBodies(dir);
+#if defined(LOCAL_WEATHER)
+        if (observe) {
+            WeatherCells[sampleSlot]=float4(-1,0,0,cloudOpacity);
+            WeatherCells[sampleSlot+1]=float4(dir,-1);
+        }
+        float skyTransmission=1;
+        sky=CompositeWeather(idx,65536,sky,skyTransmission);
+#endif
         Output[idx]           = float4(sky, 1.0f);
         // [remake] формат неба как в old: albedo=0, normal=0, оба NRD-сигнала пустые
         // (небо целиком в Output; иначе NRD «денойзит» небо и плодит мигание)
@@ -538,6 +583,9 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
         float3 air=EvalSky(horizon);
         volume.rgb=lerp(air,volume.rgb,trans);
         volume.a*=trans;
+#if defined(LOCAL_WEATHER)
+        hazeOpacity=1-trans;
+#endif
     }
     Surface s = DecodeSurface(h, NextFloat(rng), false);
     if (HasFlag(s, SurfaceFlag::TwoSided) && dot(s.Normal, dir) > 0.0f)
@@ -545,6 +593,14 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
     if (dot(s.FaceNormal, dir) > 0.0f)
         s.FaceNormal = -s.FaceNormal;
 
+#if defined(LOCAL_WEATHER)
+    if (observe) {
+        WeatherCells[sampleSlot]=float4(h.hitT/70,HasFlag(s,SurfaceFlag::Water)?1:0,hazeOpacity,1-volume.a);
+        WeatherCells[sampleSlot+1]=float4(h.positionWS,float(h.mesh.MeshID));
+    }
+    WeatherSurface(s);
+    volume.rgb=CompositeWeather(idx,h.hitT,volume.rgb,volume.a);
+#endif
     const float3 V = -dir;
     const float NoV = max(dot(s.Normal, V), 1e-4f);
 
@@ -614,7 +670,12 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
         const float3 skyDirSunSide = normalize(float3(sunDir.x, sunDir.y, 0.35f));
         const float3 canopySky = 0.50f * SafeRadiance(EvalSky(float3(0.0f, 0.0f, 1.0f)))
                                + 0.50f * SafeRadiance(EvalSky(skyDirSunSide));
-        const float downWeight = saturate(-s.Normal.z) * 0.45f + 0.25f;
+        float downWeight = saturate(-s.Normal.z) * 0.45f + 0.25f;
+        // [remake] GrassCover tufts (mesh Type 8u) are two-sided blades: a flipped underside
+        // normal would push downWeight toward 0.7 and flood shadowed grass with blue sky.
+        // Keep the grass canopy fill a flat warm-neutral 0.25 instead.
+        if (h.mesh.Type == 8u)
+            downWeight = 0.25f;
         directDiff += kd * canopySky * s.FoliageTranslucency * downWeight * Features.LinearLighting.ambientMult;
     }
 
@@ -644,7 +705,7 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
         float bounceHitDist = NRD_FP16_MAX;
         {
             const float3 Po = OffsetRay(s.Position, s.FaceNormal, R);
-            TraceResult bounce = TraceAlphaTested(Po, R, 1e-3f, 1e10f, rng, 0.0f, false);
+            TraceResult bounce = TraceAlphaTested(Po, R, 0.0f, 1e10f, rng, 0.0f, false);
             if (bounce.hit)
             {
                 bounceHitDist = bounce.info.hitT;
@@ -697,9 +758,11 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
         float waterDist = 2000.0f;
         float3 underRadiance = 0;
         {
-            // [remake] skipWater=true already ignores water sheets; keep offset tiny so shallow beds are not punched through
-            const float3 Pu = s.Position - s.FaceNormal * 0.05f;
-            TraceResult underHit = TraceAlphaTested(Pu, T_dir, 1e-3f, 1e10f, rng, 0.0f, true);
+            // [remake] skipWater=true already ignores water sheets; the offset scales with
+            // world coordinates so it stays above FP32 ULP at |x|, |y| ~ 16000.
+            const float underScale = max(max(abs(s.Position.x), abs(s.Position.y)), max(abs(s.Position.z), 1.0f));
+            const float3 Pu = s.Position - s.FaceNormal * max(0.05f, underScale * 1e-5f);
+            TraceResult underHit = TraceAlphaTested(Pu, T_dir, 0.0f, 1e10f, rng, 0.0f, true);
             if (underHit.hit)
             {
                 waterDist = underHit.info.hitT;
@@ -842,11 +905,10 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
             // 95% specular-отражений неба -> чёрная дрожащая вода.
             {
                 const float3 P = OffsetRayOut(s.Position, rayFaceNormal);
-                TraceResult bounce = TraceAlphaTested(P, bs.L, 1e-3f, 1e10f, rng, 0.0f);
+                TraceResult bounce = TraceAlphaTested(P, bs.L, 0.0f, 1e10f, rng, 0.0f);
                 if (bounce.hit)
                 {
                     bounceHitDist = bounce.info.hitT;
-
                     // [remake] E2 early SHaRC query: resolve the secondary hit straight from
                     // the cache and skip DecodeSurface, the shadow rays and the local-light
                     // RIS whenever the voxel is already warm. On a miss the 1-bounce estimate
@@ -889,6 +951,7 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
                         const float3 skySampleDir2 = normalize(float3(s2.Normal.xy * 0.40f + sunDir.xy * 0.60f, 0.35f));
                         const float3 skyIrr = (0.50f * SafeRadiance(EvalSky(s2.Normal)) + 0.50f * SafeRadiance(EvalSky(skySampleDir2))) * Features.LinearLighting.ambientMult;
                         float3 bounceSun = 0;
+                        float3 bounceLocal = 0;
                         [loop]
                         for (uint li2 = 0u; li2 < numDir && li2 < 2u; ++li2)
                         {
@@ -903,7 +966,7 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
                             bounceSun += l2Irr * l2NoL * TraceShadow(P2, l2Dir, 1e5f) / PI;
                         }
                         // [remake] E2: local lights on the secondary hit.
-                        const float3 bounceLocal = EvalBounceLocalLightsRIS(s2, bounce.info.instance, rng);
+                        bounceLocal = EvalBounceLocalLightsRIS(s2, bounce.info.instance, rng);
                         indirect = throughput * (s2.DiffuseAlbedo * (skyIrr + bounceSun + bounceLocal) + s2.Emissive);
                         if (OutsideWindow() && HasFlag(s2, SurfaceFlag::Foliage) && s2.FoliageTranslucency > 0.0f)
                         {
@@ -946,6 +1009,21 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
     }
     if (bounceIsSpecular) demodSpec = demod; else demodDiff = demod;
 
+    // [remake][grasscover] Demodulate direct diffuse of grass tufts into NRD so 1-SPP wind
+    // flicker is smoothed while the full wind animation stays on every distance.
+    const bool isGrassCover = (h.mesh.Type == 8u);
+    const bool grassDirect = isGrassCover && any(directDiff > 0.0f);
+    if (grassDirect)
+    {
+        float3 dd = directDiff / max(diffFactor, 1e-5f);
+        if (any(!isfinite(dd)))
+            dd = float3(0.0f, 0.0f, 0.0f);
+        const float ddPeak = max(max(dd.r, dd.g), dd.b);
+        if (ddPeak > 15.0f)
+            dd *= 15.0f / ddPeak;
+        demodDiff += dd;
+    }
+
     // [remake] E2: demodulated local-light NRD signals (same peak clamp as indirect).
     {
         float3 ld = localDiff / max(diffFactor, 1e-5f);
@@ -971,7 +1049,10 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
 
     // [remake] Output = прямой свет + эмиссия (PTComposite добавляет к нему
     // денойзенные Diffuse/Specular). Непрямое НЕ пишем в Output — иначе удвоение.
-    Output[idx]           = float4(volume.rgb + volume.a*SafeRadiance(directDiff + directSpec + s.Emissive), 1.0f); // [remake]
+    // [remake][grasscover] Grass tufts route directDiff through NRD; keep only directSpec+emission here.
+    Output[idx]           = isGrassCover
+        ? float4(volume.rgb + volume.a * SafeRadiance(directSpec + s.Emissive), 1.0f)
+        : float4(volume.rgb + volume.a * SafeRadiance(directDiff + directSpec + s.Emissive), 1.0f);
     NormalRoughness[idx]  = NRD_FrontEnd_PackNormalAndRoughness(s.Normal, s.Roughness, 0.0f);
     DiffuseAlbedo[idx]    = s.DiffuseAlbedo * (1.0f - s.Metallic);
     // В NRD-сигналы — только НЕПРЯМОЕ (прямое идёт через Output), разнесённое по
@@ -982,7 +1063,9 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
     float effDiffDist = bounceIsSpecular ? NRD_FP16_MAX : bounceHitDist;
     if (any(localDiff > 0.0f))
         effDiffDist = min(effDiffDist, localHitDist);
-    if (!bounceIsSpecular || any(localDiff > 0.0f))
+    if (grassDirect)
+        effDiffDist = min(effDiffDist, max(h.hitT, 200.0f));
+    if (!bounceIsSpecular || any(localDiff > 0.0f) || grassDirect)
     {
         diffNormHitDist = (Raytracing.UseReblur != 0)
             ? REBLUR_FrontEnd_GetNormHitDist(effDiffDist, viewZ, Raytracing.HitDistSettings.xyz, 1.0f)
@@ -1120,7 +1203,8 @@ void RunSharcUpdate(uint2 sharcIdx)
     [loop]
     for (uint depth = 0u; depth < maxDepth; ++depth)
     {
-        const float tMin = (depth == 0u) ? 0.1f : 1e-3f;
+        // [remake] Bounce origins are offset by OffsetRayOut, so TMin is exactly 0.
+        const float tMin = (depth == 0u) ? 0.1f : 0.0f;
         TraceResult tr = TraceAlphaTested(origin, dir, tMin, 1e10f, rng, 0.0f, false);
         if (!tr.hit)
         {
@@ -1234,6 +1318,8 @@ void Main(uint3 dtid : SV_DispatchThreadID)
 {
 #if SHARC_UPDATE
     RunSharcUpdate(dtid.xy);
+#elif defined(WEATHER_PASS)
+    UpdateWeather(dtid.xy);
 #else
     MainRender(dtid);
 #endif

@@ -141,6 +141,16 @@ if(TARGET omm-gpu-nvrhi) # [remake] GPU OMM baker (omm::GpuBakeNvrhi)
     target_link_libraries(${PROJECT_NAME} PRIVATE omm-gpu-nvrhi)
 endif()
 
+# meshoptimizer: spatial clusterization (meshlets <= 256 tris) for RTX Mega Geometry (CLAS)
+set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)
+set(MESHOPT_BUILD_GLTFPACK OFF CACHE BOOL "" FORCE)
+set(MESHOPT_BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory(extern/meshoptimizer EXCLUDE_FROM_ALL)
+target_link_libraries(${PROJECT_NAME} PRIVATE meshoptimizer)
+
+# [remake] Camera-centred TESObjectLAND heightfield extraction for future terrain-aware GPU passes.
+target_sources("${PROJECT_NAME}" PRIVATE "src/Remake/Terrain/HeightfieldClipmap.cpp")
+
 target_compile_definitions(
     ${PROJECT_NAME}
     PRIVATE 

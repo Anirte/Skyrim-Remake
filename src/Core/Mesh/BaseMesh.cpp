@@ -1,4 +1,5 @@
 #include "Core/Mesh/BaseMesh.h"
+#include "Core/ClusterManager.h"
 #include "Core/Mesh/Mesh.h"
 #include "Core/Mesh/LandLODMesh.h"
 #include "Core/Mesh/TreeAnimMesh.h"
@@ -30,8 +31,10 @@ BaseMesh::~BaseMesh()
 		if (entry.geometryIndex != UINT16_MAX)
 			meshManager->ReleaseGeometryIndex(entry.geometryIndex);
 
-	if (m_MeshIndex != UINT16_MAX)
+	if (m_MeshIndex != UINT16_MAX) {
+		ClusterManager::GetSingleton()->UnregisterStaticMesh(m_MeshIndex);
 		meshManager->ReleaseMeshIndex(m_MeshIndex);
+	}
 
 	// [remake] Pending GPU OMM bakes must never touch a destroyed mesh.
 	if (m_AliveToken)
@@ -43,6 +46,7 @@ eastl::unique_ptr<BaseMesh> BaseMesh::Create(RE::BSTriShape* bsTriShape, nvrhi::
 	auto validate = [](eastl::unique_ptr<BaseMesh> mesh) -> eastl::unique_ptr<BaseMesh> {
 		if (!mesh->IsReady())
 			return nullptr;
+		mesh->RefreshLandscapeFlag(); // [remake]
 		return mesh;
 	};
 
@@ -438,6 +442,13 @@ void BaseMesh::SetHidden(bool hidden)
 		MarkDirty(DirtyFlags::Visibility);
 }
 
+void BaseMesh::RefreshLandscapeFlag()
+{
+	// [remake] Properties and the debug name are complete when mesh creation is validated.
+	m_IsLandscape = (m_Properties.GetData().ShaderFlags & Properties::ShaderFlags::kMultiTextureLandscape) != 0u ||
+		m_Name.find("Block (") == 0;
+}
+
 bool BaseMesh::IsTwoSided()
 {
 	return m_Properties.GetData().ShaderFlags & Properties::ShaderFlags::kTwoSided;
@@ -450,6 +461,7 @@ bool BaseMesh::IsHidden() const
 
 void BaseMesh::OnDestroy() {
 	std::scoped_lock lock(m_BSTriShapeMutex);
+	m_State.set(State::Destroyed); // [remake] Exclude immediately from TTL retention.
 	m_BSTriShape = nullptr;
 
 	// [remake] Pending GPU OMM bakes must never touch a destroyed mesh.

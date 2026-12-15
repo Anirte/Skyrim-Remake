@@ -1,4 +1,7 @@
 #include "PerfMenu.h"
+#include "Core/ClusterManager.h"
+#include "Mcp/TestHarness.h"
+#include "Mcp/McpBridge.h"
 #include "Pass/Utility/Atmosphere.h" // [remake]
 
 #include "Bootstrap.h"
@@ -9,6 +12,11 @@
 #include "Renderer.h"
 #include "Renderer/RenderGraph.h"
 #include "Pass/Raytracing/PathTracing.h"
+
+#include <unordered_map>
+
+#include "RE/B/ButtonEvent.h"
+#include "RE/I/InputEvent.h"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +47,335 @@ namespace Host
 		namespace
 		{
 			constexpr int kToggleKey = VK_END;
+			constexpr const char* kUserSettingsPath = "Data/SKSE/Plugins/CreationEngineRaytracing_User.ini";
+
+			struct Hotkey
+			{
+				int key = 0;
+				bool ctrl = false;
+				bool alt = false;
+				bool shift = false;
+				bool systemConflict = false;
+				bool gameConflict = false;
+			};
+			Hotkey g_probeHotkey{ VK_F8, false, false, false };
+			Hotkey g_observeHotkey{ VK_F9, false, false, false };
+				std::unordered_map<int, std::string> g_gameKeyEvents;
+			int g_captureHotkey = 0; // 1 = probe, 2 = observe
+			bool g_probeHotkeyDown = false;
+			bool g_observeHotkeyDown = false;
+
+			const char* KeyName(int a_key)
+			{
+				switch (a_key) {
+				case 0: return "None";
+				case VK_F1: return "F1";
+				case VK_F2: return "F2";
+				case VK_F3: return "F3";
+				case VK_F4: return "F4";
+				case VK_F5: return "F5";
+				case VK_F6: return "F6";
+				case VK_F7: return "F7";
+				case VK_F8: return "F8";
+				case VK_F9: return "F9";
+				case VK_F10: return "F10";
+				case VK_F11: return "F11";
+				case VK_F12: return "F12";
+				case VK_F13: return "F13";
+				case VK_F14: return "F14";
+				case VK_F15: return "F15";
+				case VK_F16: return "F16";
+				case VK_F17: return "F17";
+				case VK_F18: return "F18";
+				case VK_F19: return "F19";
+				case VK_F20: return "F20";
+				case VK_F21: return "F21";
+				case VK_F22: return "F22";
+				case VK_F23: return "F23";
+				case VK_F24: return "F24";
+				case VK_RETURN: return "Enter";
+				case VK_SPACE: return "Space";
+				case VK_TAB: return "Tab";
+				case VK_BACK: return "Backspace";
+				case VK_LEFT: return "Left";
+				case VK_UP: return "Up";
+				case VK_RIGHT: return "Right";
+				case VK_DOWN: return "Down";
+				case VK_NUMPAD0: return "Num0";
+				case VK_NUMPAD1: return "Num1";
+				case VK_NUMPAD2: return "Num2";
+				case VK_NUMPAD3: return "Num3";
+				case VK_NUMPAD4: return "Num4";
+				case VK_NUMPAD5: return "Num5";
+				case VK_NUMPAD6: return "Num6";
+				case VK_NUMPAD7: return "Num7";
+				case VK_NUMPAD8: return "Num8";
+				case VK_NUMPAD9: return "Num9";
+				case VK_INSERT: return "Insert";
+				case VK_DELETE: return "Delete";
+				case VK_HOME: return "Home";
+				case VK_END: return "End";
+				case VK_PRIOR: return "PageUp";
+				case VK_NEXT: return "PageDown";
+				case VK_OEM_3: return "~";
+				case VK_OEM_MINUS: return "-";
+				case VK_OEM_PLUS: return "=";
+				case VK_OEM_4: return "[";
+				case VK_OEM_6: return "]";
+				case VK_OEM_1: return ";";
+				case VK_OEM_7: return "'";
+				case VK_OEM_COMMA: return ",";
+				case VK_OEM_PERIOD: return ".";
+				case VK_OEM_2: return "/";
+				case VK_OEM_5: return "\\";
+				default:
+					if ((a_key >= 'A' && a_key <= 'Z') || (a_key >= '0' && a_key <= '9')) {
+						static thread_local char name[2] = {};
+						name[0] = static_cast<char>(a_key);
+						name[1] = '\0';
+						return name;
+					}
+					return "Key";
+				}
+			}
+
+			std::string HotkeyName(const Hotkey& a_hotkey)
+			{
+				if (a_hotkey.key == 0)
+					return "None";
+				std::string name;
+				if (a_hotkey.ctrl) name += "Ctrl+";
+				if (a_hotkey.alt) name += "Alt+";
+				if (a_hotkey.shift) name += "Shift+";
+				name += KeyName(a_hotkey.key);
+				return name;
+			}
+
+			bool HotkeyMatches(const Hotkey& a_hotkey)
+			{
+				if (a_hotkey.key == 0 || (::GetAsyncKeyState(a_hotkey.key) & 0x8000) == 0)
+					return false;
+				return a_hotkey.ctrl == ((::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+					a_hotkey.alt == ((::GetAsyncKeyState(VK_MENU) & 0x8000) != 0) &&
+					a_hotkey.shift == ((::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+			}
+
+			int VirtualKeyToDirectInput(int a_key)
+			{
+				if (a_key >= 'A' && a_key <= 'Z')
+					return 0x10 + (a_key - 'A');
+				if (a_key >= '0' && a_key <= '9')
+					return a_key == '0' ? 0x0B : 0x02 + (a_key - '1');
+				switch (a_key) {
+				case VK_ESCAPE: return 0x01;
+				case VK_OEM_MINUS: return 0x0C;
+				case VK_OEM_PLUS: return 0x0D;
+				case VK_BACK: return 0x0E;
+				case VK_TAB: return 0x0F;
+				case 'Q': return 0x10;
+				case VK_OEM_4: return 0x1A;
+				case VK_OEM_6: return 0x1B;
+				case VK_RETURN: return 0x1C;
+				case VK_LCONTROL: return 0x1D;
+				case VK_OEM_1: return 0x27;
+				case VK_OEM_7: return 0x28;
+				case VK_OEM_COMMA: return 0x29;
+				case VK_OEM_PERIOD: return 0x2A;
+				case VK_OEM_2: return 0x2B;
+				case VK_RSHIFT: return 0x36;
+				case VK_OEM_5: return 0x2C;
+				case VK_LSHIFT: return 0x2D;
+				case VK_SPACE: return 0x39;
+				case VK_LMENU: return 0x38;
+				case VK_RMENU: return 0xB8;
+				case VK_LEFT: return 0xCB;
+				case VK_RIGHT: return 0xCD;
+				case VK_UP: return 0xC8;
+				case VK_DOWN: return 0xD0;
+				case VK_INSERT: return 0xD2;
+				case VK_DELETE: return 0xD3;
+				case VK_HOME: return 0xC7;
+				case VK_END: return 0xCF;
+				case VK_PRIOR: return 0xC9;
+				case VK_NEXT: return 0xD1;
+				case VK_RCONTROL: return 0x9D;
+				default: break;
+				}
+				if (a_key >= VK_F1 && a_key <= VK_F12) {
+					if (a_key >= VK_F9)
+						return 0x43 + (a_key - VK_F9);
+					return 0x3B + (a_key - VK_F1);
+			}
+				if (a_key >= VK_F13 && a_key <= VK_F24)
+					return 0x64 + (a_key - VK_F13);
+				if (a_key >= VK_NUMPAD0 && a_key <= VK_NUMPAD9)
+					return 0x52 + (a_key - VK_NUMPAD0);
+				return 0;
+			}
+
+			int DirectInputToVirtualKey(int a_key)
+			{
+				for (int key = 1; key <= 255; ++key) {
+					if (VirtualKeyToDirectInput(key) == a_key)
+						return key;
+				}
+				return 0;
+			}
+
+			void RememberGameKeyEvents(RE::InputEvent* const* a_events)
+			{
+				if (!a_events)
+					return;
+				for (auto* event = *a_events; event; event = event->next) {
+					if (event->GetEventType() != RE::INPUT_EVENT_TYPE::kButton)
+						continue;
+					const auto* button = event->AsButtonEvent();
+					if (!button || !button->IsPressed() || button->GetDevice() != RE::INPUT_DEVICE::kKeyboard)
+						continue;
+					const int key = DirectInputToVirtualKey(static_cast<int>(button->GetIDCode()));
+					if (key == 0)
+						continue;
+					const std::string name = button->GetUserEvent().c_str();
+					auto [it, inserted] = g_gameKeyEvents.try_emplace(key, name);
+					if (!inserted && it->second.empty())
+						it->second = name;
+				}
+			}
+
+			HWND g_window = nullptr;
+
+			void UpdateHotkeyConflicts()
+			{
+				static auto lastCheck = std::chrono::steady_clock::time_point{};
+				const auto now = std::chrono::steady_clock::now();
+				if (now - lastCheck < std::chrono::milliseconds(500))
+					return;
+				lastCheck = now;
+				for (Hotkey* hotkey : { &g_probeHotkey, &g_observeHotkey }) {
+					hotkey->systemConflict = false;
+					hotkey->gameConflict = hotkey->key != 0 && g_gameKeyEvents.contains(hotkey->key);
+					if (hotkey->key == 0)
+						continue;
+					const UINT modifiers = (hotkey->ctrl ? MOD_CONTROL : 0) |
+						(hotkey->alt ? MOD_ALT : 0) | (hotkey->shift ? MOD_SHIFT : 0) | MOD_NOREPEAT;
+					if (::RegisterHotKey(g_window, 0x4352, modifiers, static_cast<UINT>(hotkey->key)))
+						::UnregisterHotKey(g_window, 0x4352);
+					else
+						hotkey->systemConflict = true;
+				}
+			}
+
+			bool HotkeyConflicts(const Hotkey& a_hotkey, const Hotkey& a_other)
+			{
+				return a_hotkey.key != 0 && a_hotkey.key == a_other.key &&
+					a_hotkey.ctrl == a_other.ctrl && a_hotkey.alt == a_other.alt &&
+					a_hotkey.shift == a_other.shift;
+			}
+
+			void WriteHotkeys(std::ostream& a_out)
+			{
+				a_out << "\n[Hotkeys]\n";
+				a_out << "ProbeKey=" << g_probeHotkey.key << '\n';
+				a_out << "ProbeCtrl=" << (g_probeHotkey.ctrl ? 1 : 0) << '\n';
+				a_out << "ProbeAlt=" << (g_probeHotkey.alt ? 1 : 0) << '\n';
+				a_out << "ProbeShift=" << (g_probeHotkey.shift ? 1 : 0) << '\n';
+				a_out << "ObserveKey=" << g_observeHotkey.key << '\n';
+				a_out << "ObserveCtrl=" << (g_observeHotkey.ctrl ? 1 : 0) << '\n';
+				a_out << "ObserveAlt=" << (g_observeHotkey.alt ? 1 : 0) << '\n';
+				a_out << "ObserveShift=" << (g_observeHotkey.shift ? 1 : 0) << '\n';
+			}
+
+			void SaveHotkeys()
+			{
+				std::ifstream in(kUserSettingsPath);
+				std::vector<std::string> kept;
+				std::string line;
+				bool inHotkeys = false;
+				while (std::getline(in, line)) {
+					if (!line.empty() && line.back() == '\r')
+						line.pop_back();
+					if (!line.empty() && line.front() == '[' && line.back() == ']') {
+						inHotkeys = line == "[Hotkeys]";
+						if (inHotkeys)
+							continue;
+					}
+					if (!inHotkeys)
+						kept.push_back(line);
+				}
+				std::ofstream out(kUserSettingsPath, std::ios::trunc);
+				if (!out)
+					return;
+				for (const auto& keptLine : kept)
+					out << keptLine << '\n';
+				WriteHotkeys(out);
+			}
+
+			void LoadHotkeys()
+			{
+				std::ifstream in(kUserSettingsPath);
+				if (!in)
+					return;
+				std::string line, section;
+				while (std::getline(in, line)) {
+					if (!line.empty() && line.back() == '\r')
+						line.pop_back();
+					if (!line.empty() && line.front() == '[' && line.back() == ']') {
+						section = line;
+						continue;
+					}
+					if (section != "[Hotkeys]")
+						continue;
+					const auto eq = line.find('=');
+					if (eq == std::string::npos)
+						continue;
+					const std::string key = line.substr(0, eq), val = line.substr(eq + 1);
+					auto* target = key.rfind("Probe", 0) == 0 ? &g_probeHotkey :
+						(key.rfind("Observe", 0) == 0 ? &g_observeHotkey : nullptr);
+					if (!target)
+						continue;
+					int value = 0;
+					std::istringstream(val) >> value;
+					if (key.ends_with("Key")) target->key = std::clamp(value, 0, 255);
+					else if (key.ends_with("Ctrl")) target->ctrl = value != 0;
+					else if (key.ends_with("Alt")) target->alt = value != 0;
+					else if (key.ends_with("Shift")) target->shift = value != 0;
+				}
+			}
+
+			bool DrawHotkey(const char* a_label, Hotkey& a_hotkey, int a_captureId)
+			{
+				const std::string name = HotkeyName(a_hotkey);
+				const std::string label = a_label + std::string(": ") +
+					(g_captureHotkey == a_captureId ? "press keys... (Esc cancels)" : name);
+				ImGui::PushID(a_captureId);
+				const bool conflict = a_hotkey.systemConflict || a_hotkey.gameConflict ||
+					HotkeyConflicts(a_hotkey, a_captureId == 1 ? g_observeHotkey : g_probeHotkey);
+				if (conflict)
+					ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.55f, 0.08f, 0.08f, 1.0f));
+				if (ImGui::Button(label.c_str()))
+					g_captureHotkey = g_captureHotkey == a_captureId ? 0 : a_captureId;
+				if (conflict) {
+					ImGui::PopStyleColor();
+					if (ImGui::IsItemHovered()) {
+						if (a_hotkey.systemConflict)
+							ImGui::SetTooltip("Reserved by Windows or another application");
+						else if (a_hotkey.gameConflict)
+							ImGui::SetTooltip("Game binding: %s", g_gameKeyEvents[a_hotkey.key].c_str());
+						else
+							ImGui::SetTooltip("Already assigned to the other diagnostic action");
+					}
+				}
+				ImGui::SameLine();
+				bool changed = false;
+				if (ImGui::Button("Clear")) {
+					a_hotkey = {};
+					if (g_captureHotkey == a_captureId)
+						g_captureHotkey = 0;
+					changed = true;
+				}
+				ImGui::PopID();
+				return changed;
+			}
 
 			enum class MenuTab
 			{
@@ -57,7 +394,6 @@ namespace Host
 			bool g_keyDown = false;
 			MenuTab g_activeTab = MenuTab::RayTracing;
 			ID3D11DeviceContext* g_context = nullptr;
-			HWND g_window = nullptr;
 			std::chrono::steady_clock::time_point g_lastFrame{};
 
 			constexpr size_t kHistorySize = 120;
@@ -172,8 +508,6 @@ namespace Host
 				return ImGui::IsItemDeactivatedAfterEdit();
 			}
 
-			constexpr const char* kUserSettingsPath = "Data/SKSE/Plugins/CreationEngineRaytracing_User.ini";
-
 			void SaveUserSettings(const Settings& a_settings)
 			{
 				try {
@@ -200,6 +534,8 @@ namespace Host
 					out << "GlobalLights=" << (a_settings.ExperimentalSettings.GlobalLights ? 1 : 0) << "\n";
 					out << "RenderTreeLOD=" << (a_settings.ExperimentalSettings.RenderTreeLOD ? 1 : 0) << "\n";
 					out << "RenderGrass=" << (a_settings.ExperimentalSettings.RenderGrass ? 1 : 0) << "\n";
+	out << "Grass3D=" << (a_settings.ExperimentalSettings.Grass3D ? 1 : 0) << "\n";
+	out << "GrassCover=" << (a_settings.ExperimentalSettings.GrassCover ? 1 : 0) << "\n";
 					out << "ReSTIRGI=" << (a_settings.ReSTIRGI.Enabled ? 1 : 0) << "\n";
 					out << "SHaRC=" << (a_settings.SHaRCSettings.Enabled ? 1 : 0) << "\n";
 					out << "StablePlanes=" << (a_settings.AdvancedSettings.StablePlanes ? 1 : 0) << "\n";
@@ -217,6 +553,8 @@ namespace Host
 					out << "ConvertAP1ToSRGB=" << (tm.convertAP1ToSRGB ? 1 : 0) << "\n";
 					out << "ApplyGamma=" << (tm.applyGamma ? 1 : 0) << "\n";
 					out << "ExposureBiasEV=" << tm.exposureBiasEV << "\n";
+				WriteHotkeys(out);
+					WriteHotkeys(out);
 				} catch (...) {
 					logger::warn("[PerfMenu] failed to save user settings to {}", kUserSettingsPath);
 				}
@@ -225,6 +563,7 @@ namespace Host
 			void LoadUserSettingsFromFile(Settings* a_settings)
 			{
 				std::ifstream in(kUserSettingsPath);
+				LoadHotkeys();
 				if (!in.is_open()) {
 					return;
 				}
@@ -318,6 +657,8 @@ namespace Host
 					else if (key == "GlobalLights") { parseInt(val, iv); a_settings->ExperimentalSettings.GlobalLights = (iv != 0); }
 					else if (key == "RenderTreeLOD") { parseInt(val, iv); a_settings->ExperimentalSettings.RenderTreeLOD = (iv != 0); }
 					else if (key == "RenderGrass") { parseInt(val, iv); a_settings->ExperimentalSettings.RenderGrass = (iv != 0); }
+			else if (key == "Grass3D") { parseInt(val, iv); a_settings->ExperimentalSettings.Grass3D = (iv != 0); }
+			else if (key == "GrassCover") { parseInt(val, iv); a_settings->ExperimentalSettings.GrassCover = (iv != 0); }
 					else if (key == "ReSTIRGI") { parseInt(val, iv); a_settings->ReSTIRGI.Enabled = (iv != 0); }
 					else if (key == "SHaRC") { parseInt(val, iv); a_settings->SHaRCSettings.Enabled = (iv != 0); }
 					else if (key == "StablePlanes") { parseInt(val, iv); a_settings->AdvancedSettings.StablePlanes = (iv != 0); }
@@ -461,6 +802,8 @@ namespace Host
 					changed |= ImGui::Checkbox("Global lights", &g_settings.ExperimentalSettings.GlobalLights);
 					changed |= ImGui::Checkbox("Render tree LOD", &g_settings.ExperimentalSettings.RenderTreeLOD);
 					changed |= ImGui::Checkbox("Render grass", &g_settings.ExperimentalSettings.RenderGrass);
+			changed |= ImGui::Checkbox("Grass 3D (procedural, opaque)", &g_settings.ExperimentalSettings.Grass3D);
+			changed |= ImGui::Checkbox("GPU Grass Cover (dense 3D)", &g_settings.ExperimentalSettings.GrassCover);
 
 					ImGui::PopItemWidth();
 					ImGui::EndTable();
@@ -601,6 +944,21 @@ namespace Host
 						ApplySettingsToScene();
 					}
 				}
+
+				ImGui::Spacing();
+				ImGui::TextDisabled("DIAGNOSTIC HOTKEYS");
+				ImGui::Separator();
+				ImGui::Spacing();
+				bool hotkeysChanged = false;
+				hotkeysChanged |= DrawHotkey("Probe", g_probeHotkey, 1);
+				ImGui::SameLine();
+				ImGui::TextDisabled("Probe 5s -> CreationEngineRaytracing.log [Probe]");
+				hotkeysChanged |= DrawHotkey("Observe", g_observeHotkey, 2);
+				ImGui::SameLine();
+				ImGui::TextDisabled("CERT_MCP/responses/hotkey_observe.txt");
+				ImGui::TextDisabled("Click a binding, then press a key combination. Esc cancels. Works while the menu is closed.");
+				if (hotkeysChanged)
+					SaveHotkeys();
 
 				ImGui::Spacing();
 				ImGui::TextDisabled("REMAKE PIXEL PROBE");
@@ -966,6 +1324,7 @@ namespace Host
 			{
 				static void thunk(RE::BSTEventSource<RE::InputEvent*>* a_dispatcher, RE::InputEvent* const* a_events)
 				{
+					RememberGameKeyEvents(a_events);
 					if (g_visible || Host::Bootstrap::GetWarmupProgress().active) {
 						// Feed an empty input list to Skyrim while the CERT menu or startup shader compilation is active.
 						constexpr RE::InputEvent* const dummy = nullptr;
@@ -1063,6 +1422,12 @@ namespace Host
 				Host::D3D11On12::SetToneMapSettings(tm);
 				return true;
 			}
+			if (key == "timings" || key == "timerqueries") {
+				g_settings.DebugSettings.Timings = static_cast<TimingMode>(std::clamp(i, 0, 2));
+				if (auto* scene = Scene::GetSingleton())
+					scene->m_Settings.DebugSettings.Timings = g_settings.DebugSettings.Timings;
+				return true;
+			}
 			if (key == "showperformance") {
 				SetOverlayEnabled("perf", b);
 				return true;
@@ -1111,6 +1476,12 @@ namespace Host
 				g_settings.ExperimentalSettings.RenderTreeLOD = b;
 			} else if (key == "rendergrass") {
 				g_settings.ExperimentalSettings.RenderGrass = b;
+			} else if (key == "grass3d") {
+				g_settings.ExperimentalSettings.Grass3D = b;
+			} else if (key == "grasscover") {
+				g_settings.ExperimentalSettings.GrassCover = b;
+			} else if (key == "clusterblas") {
+				ClusterManager::GetSingleton()->SetEnabled(b);
 			} else if (key == "restirgi" || key == "restir") {
 				g_settings.ReSTIRGI.Enabled = b;
 			} else if (key == "sharc") {
@@ -1181,6 +1552,9 @@ namespace Host
 			lines.push_back(std::format("globallights={}", s.ExperimentalSettings.GlobalLights ? 1 : 0));
 			lines.push_back(std::format("rendertreelod={}", s.ExperimentalSettings.RenderTreeLOD ? 1 : 0));
 			lines.push_back(std::format("rendergrass={}", s.ExperimentalSettings.RenderGrass ? 1 : 0));
+			lines.push_back(std::format("grass3d={}", s.ExperimentalSettings.Grass3D ? 1 : 0));
+			lines.push_back(std::format("grasscover={}", s.ExperimentalSettings.GrassCover ? 1 : 0));
+			lines.push_back(std::format("clusterblas={}", ClusterManager::GetSingleton()->IsEnabled() ? 1 : 0));
 			lines.push_back(std::format("restirgi={}", s.ReSTIRGI.Enabled ? 1 : 0));
 			lines.push_back(std::format("sharc={}", s.SHaRCSettings.Enabled ? 1 : 0));
 			lines.push_back(std::format("stableplanes={}", s.AdvancedSettings.StablePlanes ? 1 : 0));
@@ -1192,6 +1566,7 @@ namespace Host
 			lines.push_back(std::format("effectmult={:.2f}", s.LightingSettings.Effect));
 			lines.push_back(std::format("ptdebugview={}", s.DebugSettings.PTDebugView));
 			lines.push_back(std::format("albedodebug={}", s.DebugSettings.AlbedoDebug));
+			lines.push_back(std::format("timings={}", static_cast<int>(s.DebugSettings.Timings)));
 
 			const auto tm = Host::D3D11On12::GetToneMapSettings();
 			lines.push_back(std::format("tonemap={}", tm.tonemapMode));
@@ -1279,7 +1654,12 @@ namespace Host
 
 		bool HandleWindowMessage(HWND a_window, UINT a_message, WPARAM a_wParam, LPARAM a_lParam)
 		{
-			if (!g_initialized || !g_visible || a_window != g_window) {
+			if (g_initialized && a_window==g_window && a_message==WM_KEYDOWN && a_wParam==VK_PAUSE &&
+                ::GetForegroundWindow()==g_window) {
+                Harness::Stop();
+                return true;
+            }
+            if (!g_initialized || !g_visible || a_window != g_window) {
 				return false;
 			}
 
@@ -1332,11 +1712,32 @@ namespace Host
 				return;
 			}
 
-			const bool keyDown = (GetAsyncKeyState(kToggleKey) & 0x8000) != 0;
+			if (g_window && ::GetForegroundWindow()==g_window && (::GetAsyncKeyState(VK_PAUSE)&0x8000))
+                Harness::Stop();
+            const bool showHarness=g_visible || Harness::stopped || Harness::Now()<Harness::showUntil;
+            const bool keyDown = g_captureHotkey == 0 && (GetAsyncKeyState(kToggleKey) & 0x8000) != 0;
 			if (keyDown && !g_keyDown) {
 				SetVisible(!g_visible);
 			}
 			g_keyDown = keyDown;
+
+			if (g_window && ::GetForegroundWindow() == g_window && !g_visible && g_captureHotkey == 0) {
+				const bool probeDown = HotkeyMatches(g_probeHotkey);
+				if (probeDown && !g_probeHotkeyDown) {
+					auto* graph = Renderer::GetSingleton() ? Renderer::GetSingleton()->GetRenderGraph() : nullptr;
+					auto* pt = graph ? graph->GetPass<Pass::PathTracing>() : nullptr;
+					if (pt)
+						pt->TriggerProbe(5.0f);
+				}
+				g_probeHotkeyDown = probeDown;
+				const bool observeDown = HotkeyMatches(g_observeHotkey);
+				if (observeDown && !g_observeHotkeyDown)
+					McpBridge::Get().TriggerHotkeyObserve();
+				g_observeHotkeyDown = observeDown;
+			} else {
+				g_probeHotkeyDown = false;
+				g_observeHotkeyDown = false;
+			}
 
 			const auto snapshot = Perf::Get();
 			RecordFrameHistory(snapshot);
@@ -1347,7 +1748,7 @@ namespace Host
 			}
 
 			const auto warmup = Host::Bootstrap::GetWarmupProgress();
-			if (!g_visible && !g_showPerformance && !g_showFrameInspector && !warmup.active) {
+			if (!g_visible && !g_showPerformance && !g_showFrameInspector && !warmup.active && !showHarness) {
 				return;
 			}
 
@@ -1418,7 +1819,43 @@ namespace Host
 			if (trace) {
 				logger::info("[PerfMenu] render {}: ImGui::NewFrame", s_renderedFrames);
 			}
+			UpdateHotkeyConflicts();
 			ImGui::NewFrame();
+
+			if (g_visible && g_captureHotkey != 0 && g_window && ::GetForegroundWindow() == g_window) {
+				Hotkey& target = g_captureHotkey == 1 ? g_probeHotkey : g_observeHotkey;
+				target.ctrl = (::GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+				target.alt = (::GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+				target.shift = (::GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+				int captured = 0;
+				if ((::GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
+					captured = VK_ESCAPE;
+				else {
+					for (int key = 1; key <= 255; ++key) {
+						if (key == VK_END || key == VK_CONTROL || key == VK_LCONTROL || key == VK_RCONTROL ||
+							key == VK_MENU || key == VK_LMENU || key == VK_RMENU || key == VK_SHIFT ||
+							key == VK_LSHIFT || key == VK_RSHIFT || key == VK_LBUTTON || key == VK_RBUTTON)
+							continue;
+						if ((::GetAsyncKeyState(key) & 0x8000) != 0) {
+							captured = key;
+							break;
+						}
+					}
+				}
+				if (captured != 0) {
+					if (captured == VK_ESCAPE)
+						LoadHotkeys();
+					else {
+						target.key = captured;
+						target.systemConflict = false;
+						target.gameConflict = g_gameKeyEvents.contains(captured);
+						SaveHotkeys();
+					}
+					g_captureHotkey = 0;
+					g_probeHotkeyDown = false;
+					g_observeHotkeyDown = false;
+				}
+			}
 
 			if (g_visible && !warmup.active) {
 				const float winW = static_cast<float>(a_width) * 0.90f;
@@ -1582,7 +2019,32 @@ namespace Host
 			if (trace) {
 				logger::info("[PerfMenu] render {}: ImGui::Render", s_renderedFrames);
 			}
-			ImGui::Render();
+			if (showHarness) {
+                const bool locked=Harness::stopped.load();
+                ImGui::SetNextWindowPos(ImVec2(a_width*0.5f,10),ImGuiCond_Always,ImVec2(0.5f,0));
+                ImGui::SetNextWindowBgAlpha(0.92f);
+                ImGui::Begin("##testHarness",nullptr,ImGuiWindowFlags_AlwaysAutoResize |
+                    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                    (g_visible ? 0 : ImGuiWindowFlags_NoInputs));
+                ImGui::TextColored(locked ? ImVec4(1,.35f,.26f,1) : ImVec4(.4f,.9f,1,1),
+                    "%s",locked ? "CERT   /   REMOTE STOPPED" : "CERT   /   TEST SESSION");
+                ImGui::SameLine();
+                if (g_visible) {
+                    if (!locked) {
+                        ImGui::PushStyleColor(ImGuiCol_Button,ImVec4(.8f,.12f,.09f,1));
+                        if (ImGui::Button("STOP  [Pause]")) Harness::Stop();
+                        ImGui::PopStyleColor();
+                    } else if (Harness::drained && ImGui::Button("Resume remote control")) Harness::resumeRequested=true;
+                } else ImGui::TextUnformatted(locked ? "End: controls" : "Pause: STOP   End: controls");
+                {
+                    std::lock_guard lock(Harness::guard);
+                    ImGui::TextUnformatted(Harness::location.c_str());
+                    ImGui::Separator();
+                    for (auto& line:Harness::events) ImGui::TextUnformatted(line.c_str());
+                }
+                ImGui::End();
+            }
+            ImGui::Render();
 
 			// ImGui's D3D11 backend renders into whatever render target is bound to the context and
 			// restores the state it changed afterwards, so bind the presented backbuffer here.

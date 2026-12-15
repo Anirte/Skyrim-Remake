@@ -11,11 +11,13 @@ CreationEngineRaytracing/
     old/            ← ВЕСЬ upstream CERT (Gistix/Jiaye/merge): include/, raytracing/, *.hlsl
     surface/        ← НАШ Э1: RemakeSurface.hlsli (контракт), RemakeSurfaceAdapter.hlsli (мост)
     pathtracer/     ← НАШ Э2: RemakePathTracing.hlsl + BSDF/Geometry/Material/Sampling
-    atmosphere/     ← НАША атмосфера Hillaire: LUT-пассы + SkyHemisphere
+    atmosphere/     ← НАША атмосфера Hillaire: LUT-пассы, облака, SkyHemisphere (21 файл)
+    weather/        ← НАША локальная погода (3 файла)
     include/        ← НАШ RemakeConfig.hlsli
     Tonemap.hlsl, PreviewComposite.hlsl  ← НАШИ пост-шейдеры (корень)
-  docs/             ← документация ремейка (E0/E1-аудиты, TECH-2026, этот файл)
+  docs/             ← документация ремейка (E0/E1-аудиты, TECH-2026, WEATHER_SYSTEM_PLAN, этот файл)
   src/Remake/       ← НАШ C++: Extract (слой решений поверх CommonLib)
+  src/Weather/      ← НАШ C++: WeatherField, LocalWeather, LocalState
   src/Core, src/Pass, src/Host, ... ← C++ CERT: extraction-слой оставляем и наращиваем
 ```
 
@@ -40,11 +42,19 @@ CreationEngineRaytracing/
 - C++ extraction (`src/Core`, `Scene`, `Hooks`, `Host`) **не удаляется** — это мост к движку,
   аудируется и наращивается (см. docs/E1-layer1-inventory.md).
 
-## Статус
+## Статус (13.12.2026)
 
-- Э0 ✅ каркас, аудиты, флаг
-- Э1 ✅ контракт поверхности + адаптер + C++ RemakeExtract (собран в DLL)
-- Э2 🟡 RemakePathTracing.hlsl компилируется (DXC cs_6_6, exit 0): compute + inline RayQuery,
-  GGX/Kulla-Conty, небо из SkyView LUT на промахе; осталось: C++-пасс-диспатч + переключение
-  в меню + регрессия против old/
-- Э6–Э9 ⬜ погода/деформация/vertex-paint (план: weather-surfaces)
+- Э0 ✅ каркас, аудиты, флаг `RemakePipeline` (`src/Types/Settings.h`, чекбокс в `src/Host/PerfMenu.cpp`).
+- Э1 ✅ контракт поверхности + адаптер + C++ `src/Remake/Extract` (собран в DLL).
+- Э2 ✅ свой трейсер работает: `shaders/pathtracer/RemakePathTracing.hlsl` (compute + inline RayQuery,
+  GGX/Kulla-Conty, небо из SkyView LUT) + `shaders/pathtracer/RemakeSharc.hlsli` (кэш-вид SHaRC,
+  `SharcGetCachedRadiance`). C++-диспатч и переключение — `src/Pass/Raytracing/PathTracing.cpp` по
+  `GeneralSettings.RemakePipeline`, чекбокс «Remake PT (own pipeline)» в `src/Host/PerfMenu.cpp`.
+  Зонд центрального пикселя работает только при `RemakePipeline=1` (`PathTracing.cpp:651-665`).
+  Осталось: паритетный прогон против `old/` (luma/G-R/FPS) и отказ от old-ветки (Э5).
+- Атмосфера 🟡: `shaders/atmosphere/` (LUT, облака, SDF, `SkyHemisphere.hlsl`), `src/Pass/Utility/Atmosphere.cpp`.
+- Погода 🟡 прототип: `src/Weather/`, `shaders/weather/`, `interop/AtmosphereData.hlsli`; собрано, но
+  поведение и цена кадра в игре не измерялись (`WEATHER_SYSTEM_PLAN.md`, §1).
+- Э3 (meshlet DAG), Э4 (voxel/HLOD), Э8 (sidecar/OpenPBR/NTC) ⬜ не начато — см. `TECH-2026.md` §7.
+- Ускорение непрямого света («свет навстречу» + фокальные авто-порталы) ⬜ не начато — `TECH-2026.md` §5.
+- Сверка пунктов аудита `Base Fixes.md` — `TECH-2026.md` §8.

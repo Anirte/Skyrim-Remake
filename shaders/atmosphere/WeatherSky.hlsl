@@ -352,6 +352,17 @@ float4 WeatherRadiance(float3 dir,float3 sky,uint2 pixelCoord,out float4 depths,
     // [remake] Approximate the narrow 22 degree ice-crystal scattering lobe.
     const float halo = (mu-0.92718)/0.0065;
     light += solar*0.13*iceTau*exp(-0.5*halo*halo);
+    // Broad intra-cloud flashes, shared by the sky and indirect lighting.
+    if (Atmosphere.WeatherEnabled && Atmosphere.Thunder>0)
+    {
+        float cycle=Atmosphere.Time/18;
+        float seed=frac(sin(floor(cycle)*73.7+17)*873.3);
+        float age=18*(frac(cycle)-0.25-0.5*seed);
+        float flash=smoothstep(-0.09,0,age)*exp(-max(0,age)*5);
+        float3 axis=float3(cos(seed*6.283),sin(seed*6.283),0.42);
+        float lobe=pow(saturate(dot(dir,normalize(axis))),8);
+        light+=float3(0.28,0.36,0.52)*flash*lobe*(1-T)*Atmosphere.Thunder*Atmosphere.SurfaceRates.w;
+    }
     // [remake] Keep separate distance moments for visible sky and terrain.
     depths.z = T<0.995 ? depths.y/max(1.0-T,1e-5) : 14.0;
     depths.w = 1.0-T;

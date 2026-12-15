@@ -1,4 +1,5 @@
 #include "NRDIntegration.h"
+#include "Utils/DredMarkers.h"
 
 #include <chrono>
 
@@ -837,7 +838,7 @@ namespace Pass::NRD
 				continue;
 			}
 
-			commandList->beginMarker(dispatchDesc.name);
+			DredMarkers::Begin(commandList, dispatchDesc.name);
 
 			const nrd::PipelineDesc& pipelineDesc = instanceDesc.pipelines[dispatchDesc.pipelineIndex];
 
@@ -938,7 +939,7 @@ namespace Pass::NRD
 				if (!cache.bindingSet) {
 					logger::error("NRDIntegration: failed to create dispatch binding set for {} (dispatch: {})",
 						dispatchDesc.name ? dispatchDesc.name : "", dispatchIndex);
-					commandList->endMarker();
+					DredMarkers::End(commandList);
 					continue;
 				}
 				cache.textures.clear();
@@ -952,7 +953,7 @@ namespace Pass::NRD
 			commandList->setComputeState(state);
 			commandList->dispatch(dispatchDesc.gridWidth, dispatchDesc.gridHeight);
 
-			commandList->endMarker();
+			DredMarkers::End(commandList);
 		}
 	}
 

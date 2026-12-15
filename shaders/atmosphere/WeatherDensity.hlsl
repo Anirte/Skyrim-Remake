@@ -1,6 +1,7 @@
 // [remake] Authored realm skies and the weather-dependent environment shared by PT rays.
 #include "atmosphere/AtmosphereCommon.hlsli"
 ConstantBuffer<AtmosphereData> Atmosphere : register(b0);
+#include "weather/LocalWind.hlsli"
 Texture2D<float4> ClearSky : register(t0);
 Texture3D<float4> AirField : register(t1);
 Texture3D<float4> WindField : register(t2);
@@ -79,7 +80,15 @@ void Main(uint3 id : SV_DispatchThreadID)
             float4 water=FluidWater.SampleLevel(FieldSampler,fluid,0)*FluidWeight(fluid);
             density+=min(2.0,water.z*3)*exp(-p.z*5)+min(1.2,water.w*2);
             float humid = smoothstep(0.76,0.99,air.y);
-            float bank = CloudNoise(float3(q*3.1,p.z*4.2));
+            float dispersion=1;
+            if (Atmosphere.WeatherEnabled && distance(p.xy,Atmosphere.WeatherOriginKm)<0.12 && p.z<0.7)
+            {
+                float3 pos=(p-float3(0,0,0.10))*70000;
+                float3 flowLocal=LocalFlow(pos,WeatherRules(pos));
+                dispersion-=0.32*smoothstep(2,15,length(flowLocal.xy))*
+                    (1-smoothstep(0.04,0.12,distance(p.xy,Atmosphere.WeatherOriginKm)));
+            }
+            float bank = CloudNoise(float3(q*3.1,p.z*4.2))*dispersion;
             density += humid*1.6*bank*exp(-max(0.0,p.z-0.09)*7.5)*(1.0-smoothstep(0.5,0.7,p.z));
             if (Atmosphere.Storm>0.001)
             {

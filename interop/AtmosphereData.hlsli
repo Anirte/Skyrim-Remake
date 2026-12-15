@@ -67,6 +67,19 @@ INTEROP_STRUCT(AtmosphereData, 16)
     float2 FluidShiftKm;
     float FluidDt;
     uint FluidReset;
+    // Local weather uses world positions in Skyrim units and velocity in m/s.
+    float3 LocalWind;
+    float Rain;
+    float4 SpawnRates; // rain, snow, dust, insects
+    float4 SurfaceRates; // film, snow, leaves, lightning
+    uint WeatherEnabled;
+    uint ZoneCount;
+    float WeatherSeason;
+    float WeatherHeat;
+    float4 ZoneCenter[16]; // xyz center, yaw in radians
+    float4 ZoneExtent[16]; // xyz half-size, outer feather
+    float4 ZoneRules[16];  // wind, sky, ground, heat source
+
 };
 VALIDATE_CBUFFER(AtmosphereData, 16);
 #endif

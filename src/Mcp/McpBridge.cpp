@@ -1,5 +1,9 @@
 #include "Mcp/McpBridge.h"
+#include "Mcp/TestHarness.h"
+#include "Weather/SharedWind.h"
+#include "Weather/LocalState.h"
 #include "Mcp/McpNpcTools.h"
+#include "Mcp/McpPlayerNav.h"
 
 #include "DeveloperSettings.h"
 #include "Scene.h"
@@ -292,22 +296,31 @@ void McpBridge::TickOnMainThread()
 	// Step 3 of dropping CS: when Community Shaders is absent, CERT initializes itself here.
 	Host::Bootstrap::TryStart();
 
-	ResetIdleCameraTimer();
+    if (Harness::cancel.exchange(false)) {
+        McpNpc::CancelDeferredAim();
+        McpNav::Cancel();
+        ReleaseMcpPause();
+    }
+    if (!Harness::stopped) ResetIdleCameraTimer();
 
-	// [remake] Finish an npc_* shot whose teleport moved the camera this tick.
-	McpNpc::TickDeferredAim();
+    // [remake] Finish an npc_* shot whose teleport moved the camera this tick.
+	if (!Harness::stopped) McpNpc::TickDeferredAim();
 
 	// Never hold the MCP pause across a loading screen or the main menu (same rule as PerfMenu).
-	if (g_mcpPaused && IsInMenuOrLoading()) {
-		ReleaseMcpPause();
+	if (IsInMenuOrLoading()) {
+		McpNav::Cancel();
+		if (g_mcpPaused) {
+			ReleaseMcpPause();
+		}
 	}
 
 	// Any modal message box (survival mode, missing plugins, script warnings) blocks the game for
 	// unattended runs, so answer it as soon as the bridge sees it.
-	if (DeveloperSettings::Get().mcpAutoAnswerSurvival) {
+	if (!Harness::stopped && DeveloperSettings::Get().mcpAutoAnswerSurvival) {
 		if (const auto answer = AutoAnswerAnyMessageBox(); !answer.empty()) {
 			logger::info("[MCP] message box: {}", answer);
-			g_lastSurvivalAnswer = answer;
+			Harness::Log("Dialog: "+answer);
+            g_lastSurvivalAnswer = answer;
 			g_survivalAnswers++;
 		}
 	}
@@ -329,14 +342,32 @@ void McpBridge::TickOnMainThread()
 		}
 	}
 
-	if (!commands.empty()) {
+	if (Harness::stopped) {
+        for (const auto& file:commands) {
+            WriteResponse(file,false,{"error=Stopped locally. Resume in Skyrim only."});
+            std::error_code ignored;
+            std::filesystem::remove(file,ignored);
+        }
+        Harness::drained=commands.empty() && !ec && !Harness::cancel;
+        if (Harness::drained && Harness::resumeRequested.exchange(false)) {
+            Harness::stopped=false;
+            Harness::Log("Local user resumed remote control");
+        }
+    } else if (!commands.empty()) {
 		std::sort(commands.begin(), commands.end());
 
 		std::string name;
 		std::vector<std::string> args;
 		const auto commandPath = commands.front();
 		if (ReadCommandFile(commandPath, name, args)) {
-			HandleCommand(name, args, commandPath);
+			if (Harness::stopped) WriteResponse(commandPath,false,{"error=Stopped locally"});
+            else {
+                if (name!="ping" && name!="status" && name!="perf_stats" && name!="shader_stats") {
+                    auto label=(name=="console" ? "" : name+" ")+JoinArgs(args);
+                    Harness::Log("> "+label.substr(0,72));
+                }
+                HandleCommand(name, args, commandPath);
+            }
 		}
 		std::error_code removeEc;
 		std::filesystem::remove(commandPath, removeEc);
@@ -368,7 +399,8 @@ bool McpBridge::ReadCommandFile(const std::filesystem::path& a_path, std::string
 void McpBridge::WriteResponse(const std::filesystem::path& a_commandPath, bool a_ok, const std::vector<std::string>& a_lines) const
 {
 	std::vector<std::string> lines;
-	lines.reserve(a_lines.size() + 1);
+	if (!a_ok && !Harness::stopped) Harness::Log("Failed: "+(a_lines.empty()?std::string("command"):a_lines.front().substr(0,64)));
+    lines.reserve(a_lines.size() + 1);
 	lines.push_back(a_ok ? "ok" : "error");
 	lines.insert(lines.end(), a_lines.begin(), a_lines.end());
 	WriteLines(m_ResponseDir / a_commandPath.filename(), lines);
@@ -392,6 +424,7 @@ std::vector<std::string> McpBridge::BuildStatusLines() const
 	const auto now = std::chrono::system_clock::now().time_since_epoch();
 	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(now).count();
 	lines.push_back(std::format("time={}", seconds));
+    lines.push_back(std::format("remoteStopped={}",int(Harness::stopped.load())));
 
 	auto* scene = Scene::GetSingleton();
 	lines.push_back(std::format("mode={}", static_cast<int>(scene->m_Settings.GeneralSettings.Mode)));
@@ -445,6 +478,12 @@ std::vector<std::string> McpBridge::BuildStatusLines() const
 
 	if (auto* calendar = RE::Calendar::GetSingleton()) {
 		lines.push_back(std::format("hour={:.2f}", calendar->GetHour()));
+        const auto pos=player ? player->GetPosition() : RE::NiPoint3{};
+        const int minutes=int(calendar->GetHour()*60)%1440;
+        auto label=std::format("{:02}:{:02}  {}  [{:.0f} {:.0f} {:.0f}]",minutes/60,minutes%60,
+            cell ? SafeCString(cell->GetFormEditorID()) : "Loading",pos.x,pos.y,pos.z);
+        std::lock_guard lock(Harness::guard);
+        Harness::location=std::move(label);
 	}
 
 	if (auto* sceneGraph = scene->GetSceneGraph()) {
@@ -473,7 +512,18 @@ std::vector<std::string> McpBridge::BuildStatusLines() const
 	auto* pt = graph ? graph->GetPass<Pass::PathTracing>() : nullptr;
 	lines.push_back(std::format("probeActive={}", (pt && pt->IsProbeActive()) ? 1 : 0));
 
+	McpNav::AppendStatusLines(lines);
+
 	return lines;
+}
+
+void McpBridge::TriggerHotkeyObserve() const
+{
+	if (!m_Initialized)
+		return;
+	const_cast<McpBridge*>(this)->HandleCommand("observe", {}, "hotkey_observe.txt");
+	logger::info("[ObserveHotkey] response={}",
+		stl::utf16_to_utf8((m_ResponseDir / "hotkey_observe.txt").wstring()).value_or("<unicode error>"));
 }
 
 void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::string>& a_args, const std::filesystem::path& a_commandPath)
@@ -485,7 +535,306 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 		return;
 	}
 
-	if (a_name == "perf_stats") {
+	if (a_name=="harness_stop") {
+        Harness::Stop();
+        WriteResponse(a_commandPath,true,{"remoteStopped=1"});
+        return;
+    }
+    if (a_name=="observe") {
+        auto* player=RE::PlayerCharacter::GetSingleton();
+        auto* world=player ? player->GetWorldspace() : nullptr;
+        auto* cell=player ? player->GetParentCell() : nullptr;
+        if (!player || IsInMenuOrLoading()) {
+            WriteResponse(a_commandPath,false,{"error=No active scene"});
+            return;
+        }
+        const auto eye=CameraPosition(),dir=CameraForward();
+        auto az=[](float x,float y){return std::fmod(360.f+std::atan2(x,y)*57.29578f,360.f);};
+        const float pitchDeg=std::atan2(dir.z,std::hypot(dir.x,dir.y))*57.29578f;
+        float fovDeg=0.f;
+        if (auto* cam=RE::PlayerCamera::GetSingleton())
+            fovDeg=cam->GetRuntimeData2().worldFOV;
+
+        std::vector<std::string> out;
+        const auto now=Harness::Now();
+
+        out.push_back(std::format("eye={:.1f},{:.1f},{:.1f} yawDeg:{:.1f} pitchDeg:{:.1f} fovDeg:{:.1f}",
+            eye.x,eye.y,eye.z,az(dir.x,dir.y),pitchDeg,fovDeg));
+
+        const auto tm=Host::D3D11On12::GetToneMapTelemetry();
+        out.push_back(std::format("photometry=avgLuma:{:.4f} targetEV:{:.3f} adaptedEV:{:.3f} gain:{:.3f} mode:{} autoExp:{} ap1ToSrgb:{} gamma:{}",
+            tm.avgLuminance,tm.targetEV,tm.adaptedEV,tm.appliedExposure,tm.tonemapMode,
+            tm.autoExposure?1:0,tm.acesCgToSrgb?1:0,tm.gammaEncoded?1:0));
+
+        const auto perf=Host::Perf::Get();
+        out.push_back(std::format("perf=frame:{} gpuMs:{:.3f} cpuMs:{:.3f} gpuFps:{:.1f} lightsActive:{} lightsWritten:{} shadowLights:{}",
+            perf.frameIndex,perf.frameGpuMs,perf.frameCpuMs,
+            perf.frameGpuMs>0.f ? 1000.f/perf.frameGpuMs : 0.f,
+            perf.lightsActive,perf.lightsWritten,perf.shadowLights));
+
+        const bool isInterior=cell && cell->IsInteriorCell();
+        auto* ptScene=Scene::GetSingleton();
+        const auto* ll=ptScene && ptScene->m_FeatureData ? &ptScene->m_FeatureData->LinearLighting : nullptr;
+        out.push_back(std::format("weatherState=interior:{} linearLight:{} nativeReplacing:{} forceNative:{} profile:{}",
+            isInterior?1:0,(ll && ll->enableLinearLighting)?1:0,
+            RemakeWeather::replacingPrecipitation.load()?1:0,
+            RemakeWeather::forceNative.load()?1:0,
+            RemakeWeather::profile.load()));
+
+        if (auto* pick=RE::CrosshairPickData::GetSingleton()) {
+            if (auto refPtr=pick->target.get()) {
+                auto* ref=refPtr.get();
+                std::string nif;
+                if (auto* base=ref->GetBaseObject()) {
+                    if (auto* model=base->As<RE::TESModel>()) {
+                        if (const char* m=model->GetModel()) nif=m;
+                    }
+                }
+                const char* cname=ref->GetDisplayFullName();
+                out.push_back(std::format("crosshair=formID:0x{:08X} editorID:{} name:\"{}\" nif:{}",
+                    ref->GetFormID(),SafeCString(ref->GetFormEditorID()),cname?cname:"",nif));
+            } else {
+                out.push_back("crosshair=none");
+            }
+        }
+
+        auto resolveMesh=[&](const char* key,int meshID) {
+            if (meshID<0 || !ptScene) return;
+            auto* sg=ptScene->GetSceneGraph();
+            if (!sg) return;
+            for (const auto& [tri,mesh] : sg->GetDirectMeshes()) {
+                if (!mesh || static_cast<int>(mesh->GetMeshIndex())!=meshID) continue;
+                std::string ownerStr="orphan";
+                if (auto* owner=mesh->GetOwner()) {
+                    const char* n=owner->GetDisplayFullName();
+                    ownerStr=std::format("0x{:08X}:{}",owner->GetFormID(),n?n:"");
+                }
+                std::string texName="unknown";
+                if (auto* mat=dynamic_cast<LightingMaterial*>(mesh->GetMaterial().get())) {
+                    if (mat->m_DiffuseTexture.sourceTexture) {
+                        if (auto* src=netimmerse_cast<RE::NiSourceTexture*>(mat->m_DiffuseTexture.sourceTexture))
+                            texName=src->name.c_str()?src->name.c_str():"unnamed";
+                    }
+                }
+                out.push_back(std::format("{}=mesh:{} name:\"{}\" owner:\"{}\" tex:{}",
+                    key,meshID,mesh->GetName().c_str(),ownerStr,texName));
+                break;
+            }
+        };
+
+        const auto view=RemakeWeather::sceneSample.load();
+        if (view && now-view->publishedMs<1000) {
+            using View=RemakeWeather::SceneSample;
+            unsigned sky=0,water=0,solid=0,nearest=0;
+            unsigned topSky=0,topN=0,midSky=0,midN=0,botSky=0,botN=0;
+            float cloud=0,haze=0,maxHaze=0,dist=1.e30f;
+            float minDepth=1.e30f,maxDepth=0.f,sumDepth=0.f;
+            for (unsigned i=0;i<View::count;++i) {
+                const unsigned row=i/View::width;
+                auto& a=view->rays[2*i];
+                if (row<7) ++topN; else if (row<16) ++midN; else ++botN;
+                if (a.x<0) {
+                    ++sky; cloud+=a.w;
+                    if (row<7) ++topSky; else if (row<16) ++midSky; else ++botSky;
+                    continue;
+                }
+                ++solid; haze+=a.z; maxHaze=std::max(maxHaze,a.z);
+                minDepth=std::min(minDepth,a.x);
+                maxDepth=std::max(maxDepth,a.x);
+                sumDepth+=a.x;
+                if (a.y>0) {
+                    ++water;
+                    if (a.x<dist) { nearest=i;dist=a.x; }
+                }
+            }
+            out.push_back(std::format("gpuView=frame:{} ageMs:{} grid:41x23 sky:{} surface:{} water:{} minDepthM:{:.2f} meanDepthM:{:.2f} maxDepthM:{:.2f}",
+                view->frame,now-view->publishedMs,sky,solid,water,
+                solid?minDepth:0.f,solid?(sumDepth/solid):0.f,maxDepth));
+            out.push_back(std::format("viewBands=topSkyPct:{:.0f} midSkyPct:{:.0f} botSkyPct:{:.0f}",
+                topN?(100.f*topSky/topN):0.f,midN?(100.f*midSky/midN):0.f,botN?(100.f*botSky/botN):0.f));
+            {
+                static std::shared_ptr<const RemakeWeather::SceneSample> s_prevView{};
+                static RE::NiPoint3 s_prevEye{};
+                static float s_prevYaw = 0.f, s_prevPitch = 0.f;
+                const float curYaw = az(dir.x, dir.y);
+                const bool cameraStill = s_prevView && s_prevView->frame != view->frame &&
+                    (eye - s_prevEye).Length() < 5.0f &&
+                    std::abs(WrapDeg180(curYaw - s_prevYaw)) < 0.5f &&
+                    std::abs(pitchDeg - s_prevPitch) < 0.5f;
+                if (cameraStill) {
+                    unsigned meshFlip = 0, depthFlip = 0, skyFlip = 0, surfPairs = 0;
+                    for (unsigned i = 0; i < View::count; ++i) {
+                        const auto& a0 = s_prevView->rays[2 * i];
+                        const auto& b0 = s_prevView->rays[2 * i + 1];
+                        const auto& a1 = view->rays[2 * i];
+                        const auto& b1 = view->rays[2 * i + 1];
+                        const bool s0 = a0.x >= 0.f, s1 = a1.x >= 0.f;
+                        if (s0 != s1) { ++skyFlip; continue; }
+                        if (s0 && s1) {
+                            ++surfPairs;
+                            if (static_cast<int>(b0.w) != static_cast<int>(b1.w)) ++meshFlip;
+                            if (std::abs(a0.x - a1.x) > 0.35f) ++depthFlip;
+                        }
+                    }
+                    out.push_back(std::format("flicker=meshPct:{:.1f} depthPct:{:.1f} skyPct:{:.1f}",
+                        surfPairs ? (100.f * meshFlip / surfPairs) : 0.f,
+                        surfPairs ? (100.f * depthFlip / surfPairs) : 0.f,
+                        100.f * skyFlip / View::count));
+                }
+                s_prevView = view;
+                s_prevEye = eye;
+                s_prevYaw = curYaw;
+                s_prevPitch = pitchDeg;
+            }
+            auto ray=[&](const char* name,const char* objKey,unsigned i) {
+                const auto& a=view->rays[2*i];
+                const auto& b=view->rays[2*i+1];
+                out.push_back(std::format("{}=tile:{},{} {} depthM:{:.2f} mesh:{:.0f} {}:{:.2f},{:.2f},{:.2f} haze:{:.3f} volume:{:.3f}",
+                    name,i%View::width,i/View::width,a.x<0?"sky":a.y>0?"water":"surface",a.x,b.w,
+                    a.x<0?"dir":"pos",b.x,b.y,b.z,a.z,a.w));
+                if (a.x>=0 && objKey) resolveMesh(objKey,static_cast<int>(b.w));
+            };
+            ray("center","centerObj",View::count/2);
+            if (water) ray("nearestWater",nullptr,nearest);
+            if (solid) out.push_back(std::format("gpuHaze=meanOpacity:{:.4f} max:{:.4f}",haze/solid,maxHaze));
+            if (sky) out.push_back(std::format("gpuCloud=skyMeanOpacity:{:.4f}",cloud/sky));
+            if (a_args.size()==2) {
+                int x=std::atoi(a_args[0].c_str()),y=std::atoi(a_args[1].c_str());
+                if (x>=0 && x<41 && y>=0 && y<23) ray("target","targetObj",unsigned(y*41+x));
+            }
+        } else out.push_back("gpuView=unknown");
+
+        for (bool smoke:{false,true}) {
+            Harness::Emitter best{};
+            float nearest=1.e30f;
+            unsigned n=0;
+            {
+                std::lock_guard lock(Harness::emitterGuard);
+                for (auto& e:Harness::emitters) {
+                    if (!e.count || e.smoke!=smoke || now-e.at>500) continue;
+                    float d=std::hypot(e.x-eye.x,e.y-eye.y,e.z-eye.z);
+                    if (d>7000) continue;
+                    ++n;
+                    if (d<nearest) { best=e; nearest=d; }
+                }
+            }
+            const char* key=smoke ? "smoke":"fire";
+            if (!n) out.push_back(std::string(key)+"=unknown");
+            else out.push_back(std::format("{}=emitters:{} nearestM:{:.2f} live:{} ageMs:{} pos:{:.1f},{:.1f},{:.1f} youngToOldCm:{:.2f},{:.2f},{:.2f} ageSpanS:{:.3f} bearing:{:.1f}",
+                key,n,nearest/70,best.count,now-best.at,best.x,best.y,best.z,best.dx/0.7f,best.dy/0.7f,best.dz/0.7f,best.ageSpan,az(best.x-eye.x,best.y-eye.y)));
+        }
+
+        {
+            unsigned grassCount=0;
+            float grassNearestM=1.e30f,grassMaxWind=0.f;
+            {
+                std::lock_guard lock(Harness::grassGuard);
+                for (const auto& g:Harness::grassRing) {
+                    if (!g.at || now-g.at>600) continue;
+                    ++grassCount;
+                    grassNearestM=std::min(grassNearestM,g.distM);
+                    grassMaxWind=std::max(grassMaxWind,g.windMps);
+                }
+            }
+            if (!grassCount) out.push_back("grass=unknown");
+            else out.push_back(std::format("grass=batches:{} nearestM:{:.2f} maxWindMps:{:.2f}",
+                grassCount,grassNearestM,grassMaxWind));
+        }
+
+        if (auto* tes=RE::TES::GetSingleton()) {
+            struct Nearby { float distM; RE::FormID id; std::string name; };
+            std::vector<Nearby> npcs,lights;
+            tes->ForEachReferenceInRange(player,3500.f,[&](RE::TESObjectREFR* ref) {
+                if (!ref || ref->IsDisabled() || ref->IsDeleted() || ref==player)
+                    return RE::BSContainer::ForEachResult::kContinue;
+                auto* base=ref->GetBaseObject();
+                if (!base) return RE::BSContainer::ForEachResult::kContinue;
+                const float dM=(ref->GetPosition()-eye).Length()/70.f;
+                if (ref->As<RE::Actor>()) {
+                    const char* n=ref->GetDisplayFullName();
+                    npcs.push_back({dM,ref->GetFormID(),n?n:SafeCString(ref->GetFormEditorID())});
+                } else if (base->As<RE::TESObjectLIGH>()) {
+                    lights.push_back({dM,ref->GetFormID(),SafeCString(base->GetFormEditorID())});
+                }
+                return RE::BSContainer::ForEachResult::kContinue;
+            });
+            auto byDist=[](const Nearby& a,const Nearby& b){return a.distM<b.distM;};
+            std::sort(npcs.begin(),npcs.end(),byDist);
+            std::sort(lights.begin(),lights.end(),byDist);
+            if (npcs.empty()) out.push_back("nearbyNpcs=count:0");
+            else out.push_back(std::format("nearbyNpcs=count:{} nearest:0x{:08X}:\"{}\"@{:.1f}m",
+                npcs.size(),npcs[0].id,npcs[0].name,npcs[0].distM));
+            if (lights.empty()) out.push_back("nearbyLights=count:0");
+            else out.push_back(std::format("nearbyLights=count:{} nearest:0x{:08X}:\"{}\"@{:.1f}m",
+                lights.size(),lights[0].id,lights[0].name,lights[0].distM));
+        }
+
+        const auto grid=RemakeWeather::windGrid.load();
+        if (!world || !grid || world->GetFormID()!=grid->weather.WeatherWorld ||
+            IsInMenuOrLoading() || Harness::Now()-grid->publishedMs>1000) {
+            out.push_back("weather=unknown"); WriteResponse(a_commandPath,true,out);
+            return;
+        }
+        const auto& w=grid->weather;
+        if (std::hypot(eye.x-w.WeatherOriginKm.x*70000,eye.y-w.WeatherOriginKm.y*70000)>350) {
+            out.push_back("weather=camera moved"); WriteResponse(a_commandPath,true,out);
+            return;
+        }
+        auto body=[&](const char* name,const auto& v,float power) {
+            float alt=std::atan2(v.z,std::hypot(v.x,v.y))*57.29578f;
+            out.push_back(std::format("{}=azDeg:{:.1f} altDeg:{:.1f} relativeDeg:{:.1f} power:{:.5f}",
+                name,az(v.x,v.y),alt,WrapDeg180(az(v.x,v.y)-az(dir.x,dir.y)),power));
+        };
+        out.push_back(std::format("frame={} world:{:08X} ageMs:{}",grid->frame,w.WeatherWorld,Harness::Now()-grid->publishedMs));
+        body("sun",w.SunDirection,w.SunIlluminance);
+        body("masser",w.MasserDirection,w.MasserIntensity);
+        body("secunda",w.SecundaDirection,w.SecundaIntensity);
+        auto wind=grid->Sample(eye.x,eye.y,eye.z);
+        out.push_back(std::format("wind=mps:{:.2f} towardDeg:{:.1f} east:{:.2f} north:{:.2f} regionalMps:{:.2f}",
+            std::hypot(wind.x,wind.y),az(wind.x,wind.y),wind.x,wind.y,std::hypot(w.LocalWind.x,w.LocalWind.y)));
+        if (grid->shelter.w>=0.f || grid->shelter.x>0.f) {
+            out.push_back(std::format("shelter=openMps:{:.2f} localMps:{:.2f} gain:{:.3f} roofM:{:.2f}",
+                grid->shelter.x,grid->shelter.y,grid->shelter.z,grid->shelter.w));
+        }
+        out.push_back(std::format("precip=rain:{:.2f} snow:{:.2f} tempC:{:.1f} humidity:{:.2f}",
+            w.Rain*w.SpawnRates.x,w.Snow*w.SpawnRates.y,w.LocalTemperature,w.LocalHumidity));
+        auto ground=[&](const char* key,float x,float y) {
+            int n=0,covered=0;
+            float snow=0,water=0;
+            for (int j=-2;j<=2;++j) for (int i=-2;i<=2;++i) {
+                unsigned u=unsigned(int(std::floor(x/35))+i)&127u,v=unsigned(int(std::floor(y/35))+j)&127u;
+                const auto& s=grid->surface[u+128*v];
+                if (s.w<=0 || std::abs(s.z-player->GetPosition().z)>140) continue;
+                ++n;
+                snow+=s.y;
+                water+=s.x;
+                if (s.y>0.02f) ++covered;
+            }
+            out.push_back(n ? std::format("{}=cells:{} snowy:{} meanSnow:{:.3f} wet:{:.3f}",key,n,covered,snow/n,water/n)
+                : std::string(key)+"=unknown");
+        };
+        auto feet=player->GetPosition();
+        if (std::hypot(feet.x-eye.x,feet.y-eye.y)<1400) ground("feet",feet.x,feet.y);
+        ground("ahead",eye.x+dir.x*560,eye.y+dir.y*560);
+        {
+            std::lock_guard lock(Harness::guard);
+            if (Harness::treeWorld==w.WeatherWorld && Harness::Now()-Harness::treeAt<1200) {
+                auto sorted=Harness::trees;
+                auto dist=[&](const auto& t){return std::hypot(t.x-eye.x,t.y-eye.y);};
+                std::sort(sorted.begin(),sorted.end(),[&](const auto& a,const auto& b){return dist(a)<dist(b);});
+                out.push_back(std::format("treeFrame={} ageMs:{} meshes:{}",Harness::treeFrame,Harness::Now()-Harness::treeAt,sorted.size()));
+                int i=0;
+                for (auto& t:sorted) {
+                    if (dist(t)>14000 || i>=8) break;
+                    out.push_back(std::format("tree{}=slot:{} pos:{:.0f},{:.0f},{:.0f} bearing:{:.1f} windMps:{:.2f} axisDeg:{:.1f} gpuMaxCm:{:.4f}",
+                        i++,t.slot,t.x,t.y,t.z,az(t.x-eye.x,t.y-eye.y),std::hypot(t.wx,t.wy),az(t.wx,t.wy),t.cm));
+                }
+            } else out.push_back("treeFrame=unknown");
+        }
+        WriteResponse(a_commandPath,true,out);
+        return;
+    }
+    if (a_name == "perf_stats") {
 		// Backend performance counters: the same Perf::Snapshot the in-game overlay draws, so
 		// automated measurements never need to read numbers off a screenshot. Optional first
 		// argument enables/disables timing collection (left on by the bridge tick).
@@ -811,6 +1160,14 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 			return;
 		}
 	}
+	{
+		bool navOk = false;
+		std::vector<std::string> navLines;
+		if (McpNav::HandleNavCommand(a_name, a_args, navOk, navLines)) {
+			WriteResponse(a_commandPath, navOk, navLines);
+			return;
+		}
+	}
 
 	if (a_name == "scan_water") {
 		const float radius = a_args.empty() ? 3000.0f : static_cast<float>(std::atof(a_args.front().c_str()));
@@ -991,6 +1348,29 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 		const std::string command = "set gamehour to " + hour;
 		RE::Console::ExecuteCommand(command.c_str());
 		WriteResponse(a_commandPath, true, { "executed=" + command });
+		return;
+	}
+
+	if (a_name == "weather_profile") {
+		constexpr const char* options[]={"auto","drizzle","rain","downpour","thunder","sunshower","light_snow","snow","blizzard"};
+		for (int i=0;i<9;++i) {
+			if (a_args.size()==1 && a_args.front()==options[i]) {
+				RemakeWeather::profile.store(i);
+				WriteResponse(a_commandPath,true,{"profile="+a_args.front()});
+				return;
+			}
+		}
+		WriteResponse(a_commandPath,false,{"reason=unknown precipitation profile"});
+		return;
+	}
+
+	if (a_name == "weather_native") {
+		if (a_args.size() != 1 || (a_args.front() != "0" && a_args.front() != "1")) {
+			WriteResponse(a_commandPath, false, { "reason=expected weather_native 0 or 1" });
+			return;
+		}
+		RemakeWeather::forceNative.store(a_args.front() == "1");
+		WriteResponse(a_commandPath, true, { "forceNative=" + a_args.front() });
 		return;
 	}
 

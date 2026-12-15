@@ -1,4 +1,8 @@
 #include "PathTracing.h"
+#include "Utils/DredMarkers.h"
+#include "Utils/GpuBarriers.h"
+#include "Mcp/TestHarness.h"
+#include "Weather/LocalState.h"
 #include "Pass/Utility/Atmosphere.h"
 #include "Renderer.h"
 #include "Scene.h"
@@ -7,6 +11,8 @@
 #include "Host/PerfStats.h"
 #include "Core/Mesh/BaseMesh.h"
 #include "Core/Material/Skyrim/LightingMaterial.h"
+#include "Core/ClusterManager.h"
+#include "Remake/Grass/GrassCoverSpawner.h"
 
 namespace Pass
 {
@@ -115,6 +121,9 @@ namespace Pass
 			nvrhi::BindingLayoutItem::RawBuffer_SRV(19),        // MeshSlotRemap
 			nvrhi::BindingLayoutItem::RawBuffer_SRV(20),        // PropertiesBuffer
 			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(23), // Grass transforms
+			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(16), // [remake][RTXMG] ClusterTriOffsets
+			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(17), // [remake][RTXMG] ClusterTriMap
+			nvrhi::BindingLayoutItem::StructuredBuffer_SRV(29), // [remake][grasscover] spawned tuft payloads
 			nvrhi::BindingLayoutItem::Texture_UAV(0),           // Color output
 			nvrhi::BindingLayoutItem::Texture_UAV(1),           // Normal Roughness
 			nvrhi::BindingLayoutItem::Texture_UAV(2),           // MotionVectors (RWTexture2D<float4>)
@@ -172,6 +181,8 @@ namespace Pass
 		if (m_RemakePipeline) {
 			// [remake] center-pixel probe record (u10 is free: StablePlanes/ReSTIR are off)
 			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(10));
+			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(18));
+			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(19));
 			// [remake] Camera-only cloud buffers. SHaRC keeps the omnidirectional sky.
 			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(24));
 			globalBindingLayoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(25));
@@ -321,6 +332,33 @@ namespace Pass
 				defines.emplace_back(L"SHARC_QUERY", L"0");
 			}
 		}
+		auto* sceneGraph = Scene::GetSingleton()->GetSceneGraph();
+
+		auto makePipeline = [&](nvrhi::IShader* shader) {
+			return device->createComputePipeline(nvrhi::ComputePipelineDesc()
+			.setComputeShader(shader)
+			.addBindingLayout(m_BindingLayout)
+			.addBindingLayout(sceneGraph->GetTriangleDescriptors()->m_Layout)
+			.addBindingLayout(sceneGraph->GetVertexDescriptors()->m_Layout)
+			.addBindingLayout(sceneGraph->GetMaterialDescriptors()->m_Layout)
+			.addBindingLayout(sceneGraph->GetTextureDescriptors()->m_Layout)
+			.addBindingLayout(sceneGraph->GetPrevPositionDescriptors()->m_Layout)
+			.addBindingLayout(sceneGraph->GetCubemapDescriptors()->m_Layout)
+			.addBindingLayout(sceneGraph->GetDynamicVertexDescriptors()->m_Layout));
+		};
+
+		if (m_RemakePipeline) {
+			m_LocalWeatherPipeline=nullptr;
+			auto localDefines=defines;
+			localDefines.emplace_back(L"WEATHER_PASS",L"1");
+			auto blob=ShaderCache::GetShader(shaderPath,localDefines,ShaderStage::Compute,L"Main");
+			if (blob) {
+				auto localShader=device->createShader({nvrhi::ShaderType::Compute,"","Main"},blob->GetBufferPointer(),blob->GetBufferSize());
+				if (localShader) m_LocalWeatherPipeline=makePipeline(localShader);
+			}
+			if (m_LocalWeatherPipeline) defines.emplace_back(L"LOCAL_WEATHER",L"1");
+			else logger::warn("[LocalWeather] compute unavailable, keeping native precipitation");
+		}
 		auto rayGenBlob = ShaderCache::GetShader(shaderPath, defines, ShaderStage::Compute, L"Main");
 		if (!rayGenBlob)
 			return;
@@ -329,20 +367,7 @@ namespace Pass
 		if (!outShader)
 			return;
 
-		auto* sceneGraph = Scene::GetSingleton()->GetSceneGraph();
-
-		auto pipelineDesc = nvrhi::ComputePipelineDesc()
-			.setComputeShader(outShader)
-			.addBindingLayout(m_BindingLayout)
-			.addBindingLayout(sceneGraph->GetTriangleDescriptors()->m_Layout)
-			.addBindingLayout(sceneGraph->GetVertexDescriptors()->m_Layout)
-			.addBindingLayout(sceneGraph->GetMaterialDescriptors()->m_Layout)
-			.addBindingLayout(sceneGraph->GetTextureDescriptors()->m_Layout)
-			.addBindingLayout(sceneGraph->GetPrevPositionDescriptors()->m_Layout)
-			.addBindingLayout(sceneGraph->GetCubemapDescriptors()->m_Layout)
-		.addBindingLayout(sceneGraph->GetDynamicVertexDescriptors()->m_Layout);
-
-		outPipeline = device->createComputePipeline(pipelineDesc);
+		outPipeline = makePipeline(outShader);
 	}
 
 	void PathTracing::CreateComputePipeline()
@@ -367,6 +392,12 @@ namespace Pass
 	void PathTracing::CheckBindings()
 	{
 		uint32_t currentSlot = GetRenderer()->GetCurrentSlot();
+		auto* clusterMgr = ClusterManager::GetSingleton();
+		const uint64_t clusterVer = clusterMgr->GetTriMapVersion();
+		if (clusterVer != m_ClusterTriMapVersion) {
+			m_ClusterTriMapVersion = clusterVer;
+			m_BindingSetDirty.fill(true);
+		}
 		if (!m_BindingSetDirty[currentSlot] && m_BindingSets[currentSlot])
 			return;
 
@@ -408,6 +439,9 @@ namespace Pass
 			nvrhi::BindingSetItem::RawBuffer_SRV(19, sceneGraph->GetMeshSlotRemapBuffer()),
 			nvrhi::BindingSetItem::RawBuffer_SRV(20, sceneGraph->GetPropertiesBuffer()),
 			nvrhi::BindingSetItem::StructuredBuffer_SRV(23, sceneGraph->GetMeshManager()->GetInstanceTransformBuffer()),
+			nvrhi::BindingSetItem::StructuredBuffer_SRV(29, GrassCoverSpawner::GetSingleton()->GetMetaBuffer(GetRenderer()->GetDevice())),
+			nvrhi::BindingSetItem::StructuredBuffer_SRV(16, clusterMgr->GetClusterTriOffsetsBuffer()),
+			nvrhi::BindingSetItem::StructuredBuffer_SRV(17, clusterMgr->GetClusterTriMapBuffer()),
 			nvrhi::BindingSetItem::Texture_UAV(0, renderer->GetMainTexture()),
 			nvrhi::BindingSetItem::Texture_UAV(1, rts->normalRoughness),
 			nvrhi::BindingSetItem::Texture_UAV(2, textureManager.GetTexture(RenderTarget::MotionVectors3D)),
@@ -464,6 +498,19 @@ namespace Pass
 
 		if (m_RemakePipeline) {
 			CreateProbeBuffers();
+			auto* weatherDevice=renderer->GetDevice();
+			if (!m_WeatherCells) {
+				m_WeatherCells=Util::CreateStructuredBuffer<float4>(weatherDevice,RemakeWeather::WindGrid::offset+RemakeWeather::WindGrid::entries+2*RemakeWeather::SceneSample::count,"Weather Cells",true);
+				m_ClearWeather=true;
+			}
+			auto grid=renderer->GetDynamicResolution();
+			uint32_t count=std::max(1u,grid.x*grid.y);
+			if (!m_WeatherPixels || m_WeatherPixels->getDesc().byteSize < sizeof(uint32_t)*count) {
+				m_WeatherPixels=Util::CreateStructuredBuffer<uint32_t>(weatherDevice,count,"Weather Pixels",true);
+				m_BindingSetDirty.fill(true);
+			}
+			bindingSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(18,m_WeatherCells));
+			bindingSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(19,m_WeatherPixels));
 			bindingSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(10, m_ProbeBuffer));
 			// [remake] Camera-only cloud buffers. SHaRC keeps the omnidirectional sky.
 			bindingSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(24, m_Atmosphere->GetCloudView()));
@@ -526,17 +573,120 @@ namespace Pass
 		else if (computePipeline)
 		{
 			nvrhi::ComputeState state;
-			state.pipeline = computePipeline;
 			state.bindings = bindings;
+			if (m_RemakePipeline && m_LocalWeatherPipeline && m_Atmosphere->LocalActive()) {
+				DredMarkers::Begin(commandList, "LocalWeather");
+				if (m_ClearWeather) {
+					commandList->clearBufferUInt(m_WeatherCells,0);
+					m_ClearWeather=false;
+				}
+				commandList->clearBufferUInt(m_WeatherPixels,0);
+				state.pipeline=m_LocalWeatherPipeline;
+				commandList->setComputeState(state);
+				commandList->dispatch(16,16,1);
+				commandList->setBufferState(m_WeatherCells,nvrhi::ResourceStates::UnorderedAccess);
+				commandList->setBufferState(m_WeatherPixels,nvrhi::ResourceStates::UnorderedAccess);
+				commandList->commitBarriers();
+				DredMarkers::End(commandList);
+				RemakeWeather::replacingPrecipitation.store(m_Atmosphere->ReplacesPrecipitation());
+			} else m_ClearWeather=true;
+			state.pipeline = computePipeline;
 			commandList->setComputeState(state);
 
+			// [remake] Marker emitted directly before the MainRender dispatch: if the GPU hangs here,
+			// the last GPU breadcrumb is 'RemakePathTracing' state=IN (LocalWeather has already ended).
+			DredMarkers::Begin(commandList, "RemakePathTracing");
 			auto threadGroupSize = Util::Math::GetDispatchCount(resolution, Constants::PT_DISPATCH_THREADS);
 			commandList->dispatch(threadGroupSize.x, threadGroupSize.y);
+			DredMarkers::End(commandList);
+			// [remake] Pair barrier with the head-of-frame GlobalUavBarrier: makes every
+			// TraceRayInline SRV/UAV access of this dispatch complete (and visible) before
+			// any subsequent compute/AS build in this or the next submitted command list
+			// writes the same bindless/BLAS resources. Pure GPU ordering, no CPU wait.
+			GpuBarriers::GlobalUavBarrier(commandList);
+		}
+	}
+
+	// [remake] Publish shelter samples only once the submitting renderer frame is complete.
+	void PathTracing::UpdateWindGrid(nvrhi::ICommandList* commandList)
+	{
+		using namespace RemakeWeather;
+		auto* renderer=GetRenderer();
+		auto* device=renderer->GetDevice();
+		// [remake] The view samples are independent of precipitation and wind.
+        if (m_RemakePipeline && m_LocalWeatherPipeline && m_WeatherCells) {
+            if (m_ViewFrame && renderer->GetCompletedFrameIndex()>=m_ViewFrame) {
+                if (auto* ptr=device->mapBuffer(m_ViewReadback,nvrhi::CpuAccessMode::Read)) {
+                    auto view=std::make_shared<SceneSample>();
+                    memcpy(view->rays.data(),ptr,sizeof(SceneSample::Rays));
+                    device->unmapBuffer(m_ViewReadback);
+                    view->frame=m_ViewFrame;
+                    view->publishedMs=Harness::Now();
+                    sceneSample.store(view);
+                }
+                m_ViewFrame=0;
+            }
+            if (!m_ViewFrame && Harness::Now()>=m_NextView) {
+                if (!m_ViewReadback) {
+                    nvrhi::BufferDesc desc{};
+                    desc.byteSize=sizeof(SceneSample::Rays);
+                    desc.setCpuAccess(nvrhi::CpuAccessMode::Read);
+                    desc.enableAutomaticStateTracking(nvrhi::ResourceStates::CopyDest);
+                    desc.debugName="Harness view";
+                    m_ViewReadback=device->createBuffer(desc);
+                }
+                if (m_ViewReadback) {
+                    commandList->copyBuffer(m_ViewReadback,0,m_WeatherCells,(WindGrid::offset+WindGrid::entries)*sizeof(float4),sizeof(SceneSample::Rays));
+                    m_ViewFrame=renderer->GetFrameIndex();
+                    m_NextView=Harness::Now()+125;
+                }
+            }
+        }
+        const bool active=m_RemakePipeline && m_LocalWeatherPipeline && !m_ClearWeather && m_WeatherCells;
+		const auto world=active ? m_Atmosphere->WindWeather().WeatherWorld : 0u;
+		if (auto old=windGrid.load(); old && old->weather.WeatherWorld!=world)
+			windGrid.store(nullptr);
+		if (m_WindFrame && renderer->GetCompletedFrameIndex()>=m_WindFrame) {
+			if (active && m_WindMetadata->WeatherWorld==world) {
+				if (auto* ptr=device->mapBuffer(m_WindReadback,nvrhi::CpuAccessMode::Read)) {
+					auto grid=std::make_shared<WindGrid>();
+					grid->weather=*m_WindMetadata;
+					memcpy(&grid->shelter,ptr,sizeof(float4));
+					memcpy(grid->cells.data(),static_cast<const char*>(ptr)+sizeof(float4),sizeof(WindGrid::Values));
+					memcpy(grid->surface.data(),static_cast<const char*>(ptr)+sizeof(float4)+sizeof(WindGrid::Values),sizeof(WindGrid::Surfaces));
+                    grid->frame=m_WindFrame;
+                    grid->publishedMs=Harness::Now();
+                    device->unmapBuffer(m_WindReadback);
+					windGrid.store(grid);
+				}
+			}
+			m_WindFrame=0;
+		}
+		if (!active || m_WindFrame) return;
+		if (!m_WindReadback) {
+			nvrhi::BufferDesc desc{};
+			desc.byteSize=sizeof(float4)+sizeof(WindGrid::Values)+sizeof(WindGrid::Surfaces);
+			desc.setCpuAccess(nvrhi::CpuAccessMode::Read);
+			desc.enableAutomaticStateTracking(nvrhi::ResourceStates::CopyDest);
+			desc.debugName="Local wind readback";
+			m_WindReadback=device->createBuffer(desc);
+		}
+		if (!m_WindReadback) return;
+		commandList->copyBuffer(m_WindReadback,0,m_WeatherCells,(WindGrid::offset-1)*sizeof(float4),sizeof(float4)+sizeof(WindGrid::Values));
+		commandList->copyBuffer(m_WindReadback,sizeof(float4)+sizeof(WindGrid::Values),m_WeatherCells,0,sizeof(WindGrid::Surfaces));
+        *m_WindMetadata=m_Atmosphere->WindWeather();
+		m_WindFrame=renderer->GetFrameIndex();
+		static unsigned samples=0;
+		if (++samples%40==0) {
+			logger::info("[SharedWind] grid={} tree={} grass={} fire={} smoke={}",
+				windGrid.load()!=nullptr,treeSamples.exchange(0),grassSamples.exchange(0),
+				fireSamples.exchange(0),smokeSamples.exchange(0));
 		}
 	}
 
 	void PathTracing::Execute(nvrhi::ICommandList* commandList)
 	{
+		RemakeWeather::replacingPrecipitation.store(false);
 		if (m_UseStablePlanes) {
 			auto* renderer = GetRenderer();
 			const auto resolution = renderer->GetDynamicResolution();
@@ -572,12 +722,20 @@ namespace Pass
 			ExecuteDispatch(commandList, m_RayPipeline, m_ShaderTable, m_ComputePipeline);
 		}
 
+		UpdateWindGrid(commandList);
 		// [remake] throttle staging copies to ~4 Hz (about 20 samples per 5 s probe).
 		if (probeActive && m_ProbeBuffer && m_ProbeStaging) {
 			const auto now = std::chrono::steady_clock::now();
 			if (now - m_ProbeLastSample >= std::chrono::milliseconds(250)) {
 				commandList->copyBuffer(m_ProbeStaging, 0, m_ProbeBuffer, 0, sizeof(RemakePixelProbe));
+				// [remake] The last float4 is the camera-column sample from the same dispatch.
+				m_WindSample = m_LocalWeatherPipeline && m_WeatherCells && !m_ClearWeather;
+				if (m_WindSample)
+					commandList->copyBuffer(m_ProbeStaging, sizeof(RemakePixelProbe),
+						m_WeatherCells, 128 * 128 * sizeof(float4), sizeof(float4));
 				m_ProbeCopyPending = true;
+				// [remake] tag the frame that records this copy so ReadProbe can fence-guard the CPU map
+				m_ProbeCopyFrame = GetRenderer()->GetFrameIndex();
 				m_ProbeLastSample = now;
 			}
 		}
@@ -593,7 +751,7 @@ namespace Pass
 		}
 		if (!m_ProbeStaging) {
 			nvrhi::BufferDesc desc{};
-			desc.byteSize = sizeof(RemakePixelProbe);
+			desc.byteSize = sizeof(RemakePixelProbe) + sizeof(float4);
 			desc.setCpuAccess(nvrhi::CpuAccessMode::Read);
 			desc.enableAutomaticStateTracking(nvrhi::ResourceStates::CopyDest);
 			desc.debugName = "Remake Pixel Probe Staging";
@@ -628,13 +786,25 @@ namespace Pass
 	void PathTracing::ReadProbe(nvrhi::ICommandList* commandList, bool active)
 	{
 		(void)commandList;
+		// [remake] The staging copy is recorded into a frame command list; never map it until
+		// that frame has completed on the GPU (same gate as UpdateWindGrid / OMM readback).
 		if (!m_ProbeCopyPending || !m_ProbeStaging)
+			return;
+		if (GetRenderer()->GetCompletedFrameIndex() < m_ProbeCopyFrame)
 			return;
 		void* mapped = GetRenderer()->GetDevice()->mapBuffer(m_ProbeStaging, nvrhi::CpuAccessMode::Read);
 		if (!mapped)
 			return;
 		RemakePixelProbe p{};
 		memcpy(&p, mapped, sizeof(p));
+		if (m_WindSample) {
+			float4 wind{};
+			memcpy(&wind, static_cast<const char*>(mapped) + sizeof(p), sizeof(wind));
+			if (wind.w >= 0)
+				logger::info("[WindProbe] camera baseMps={:.2f} localMps={:.2f} shelterFactor={:.3f} roofMeters={:.2f}",
+					wind.x, wind.y, wind.z, wind.w);
+			else logger::info("[WindProbe] no sample");
+		}
 		GetRenderer()->GetDevice()->unmapBuffer(m_ProbeStaging);
 		m_ProbeCopyPending = false;
 		m_ProbeSamples++;

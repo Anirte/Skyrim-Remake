@@ -1,4 +1,13 @@
 #include "Hooks.h"
+#include "Weather/LocalState.h"
+#if defined(SKYRIM)
+#include "RE/P/Precipitation.h"
+#include "RE/N/NiParticleSystem.h"
+#include "RE/N/NiPSysData.h"
+#include "Weather/SharedWind.h"
+#include "Mcp/TestHarness.h"
+#include "Mcp/McpPlayerNav.h"
+#endif
 
 #include <string>
 #include <unordered_set>
@@ -464,13 +473,36 @@ namespace Hooks
 
 
 
+	// [remake] Native precipitation also depends on the engine's mask geometry.
+	// Match the verified uncull path without modifying the user's persistent cull setting.
+	static bool UseNativeWeatherLists()
+	{
+		return RemakeWeather::nativePrecipitation.load() && Host::Bootstrap::IsActive() &&
+			!DeveloperSettings::Get().cullParticles;
+	}
+
+	// [remake] Route both weather emitters before generic material and scene filters.
+	static bool IsWeatherEmitter(RE::BSGeometry* geometry)
+	{
+#if defined(SKYRIM)
+		if (!geometry) return false;
+		auto* sky = RE::Sky::GetSingleton();
+		auto* precipitation = sky ? sky->precip : nullptr;
+		return precipitation && (geometry == precipitation->currentPrecip.get() ||
+			geometry == precipitation->lastPrecip.get());
+#else
+		return false;
+#endif
+	}
+
 	template <std::derived_from<RE::NiCullingProcess> T>
 	struct NiCullingProcess_AppendVirtual
 	{
 		static void thunk(T* cullingProcess, RE::BSGeometry* geometry, uint32_t a_arg2)
 		{
 			if (geometry) {
-				if (Scene::GetSingleton()->ApplyPathTracingCull() && Util::Culling::ShouldCull(geometry))
+				if (Scene::GetSingleton()->ApplyPathTracingCull() && !UseNativeWeatherLists() && !IsWeatherEmitter(geometry) &&
+					Util::Culling::ShouldCull(geometry))
 					return;
 			}
 
@@ -485,6 +517,19 @@ namespace Hooks
 		// render-pass hook (which runs every frame on the render thread) does it when D3D11On12 is not active.
 		if (!Host::D3D11On12::IsActive()) {
 			Host::Bootstrap::FrameTick();
+		}
+
+		if (Host::Bootstrap::IsActive() && Scene::GetSingleton()->IsPathTracingActive() &&
+			IsWeatherEmitter(pass->geometry)) {
+			const bool replaced = RemakeWeather::replacingPrecipitation.load() || DeveloperSettings::Get().cullParticles;
+			static int previous = -1;
+			if (previous != int(replaced)) {
+				previous = int(replaced);
+				logger::info("[LocalWeather] native precipitation pass={} technique={}",
+					replaced ? "suppressed" : "forwarded", technique);
+			}
+			if (!replaced) func(pass, technique, alphaTest, renderFlags);
+			return;
 		}
 
 		if (!pass->shader) {
@@ -523,7 +568,7 @@ namespace Hooks
 		}
 
 		// Path tracing occlusion-based culling
-		if (scene->ApplyPathTracingCull() && pass->shader && pass->geometry)
+		if (scene->ApplyPathTracingCull() && !UseNativeWeatherLists() && pass->shader && pass->geometry)
 		{
 			if (Host::Bootstrap::IsActive()) {
 				// Without Community Shaders the engine's frame is only the UI/particle layer for the
@@ -597,7 +642,7 @@ namespace Hooks
 
 	void* DrawWorld_BuildSceneLists::thunk()
 	{
-		if (Scene::GetSingleton()->ApplyFullPathTracingCull())
+		if (Scene::GetSingleton()->ApplyFullPathTracingCull() && !UseNativeWeatherLists())
 			return nullptr;
 
 		return func();
@@ -785,6 +830,69 @@ namespace Hooks
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+#if defined(SKYRIM)
+	// [remake] Advect existing ambient particles during their simulation, never during a draw.
+	struct WindParticleUpdate
+	{
+		static void thunk(RE::NiParticleSystem* system,float time)
+		{
+			const float previous=system->GetParticleSystemRuntimeData().lastUpdate;
+			func(system,time);
+			const float elapsed=system->GetParticleSystemRuntimeData().lastUpdate-previous;
+			if (!(elapsed>0 && elapsed<0.25f)) return;
+			const char* name=system->name.c_str();
+			if (!name || !*name) return;
+			const auto has=[name](const char* prefix) { return _strnicmp(name,prefix,strlen(prefix))==0; };
+			const bool smoke=has("Smoke") || has("PSmoke") || has("PCloudSmoke");
+			const bool fire=has("Flame") || has("L2_Flame") || has("PFireEmber") ||
+				has("PFireballCore") || has("CandleFlame");
+			if (!smoke && !fire) return;
+			const auto grid=RemakeWeather::windGrid.load();
+			const bool apply=grid && grid->weather.WeatherDt>0;
+			auto* data=system->GetParticlesRuntimeData().particleData.get();
+			if (!data) return;
+			auto& particles=data->GetParticlesRuntimeData();
+			auto* info=data->GetPSysRuntimeData().particleInfo;
+			if (!info || !particles.positions || !particles.numVertices ||
+				particles.numVertices>particles.maxNumVertices) return;
+			const auto& transform=system->world;
+			const bool worldSpace=system->GetParticleSystemRuntimeData().isWorldspace;
+			if (!worldSpace && !(transform.scale>0.0001f)) return;
+			const auto inverse=transform.rotate.Transpose();
+			RE::NiPoint3 sum{},young{},old{};
+            unsigned live=0;
+            float minAge=1.e30f,maxAge=-1;
+            const float coupling=smoke ? 0.38f : (has("CandleFlame") ? 0.008f : 0.075f);
+			for (unsigned i=0;i<particles.numVertices;i++) {
+				auto& pos=particles.positions[i];
+				const auto& part=info[i];
+				if (!(part.age>0 && part.age<=part.lifespan)) continue;
+				const auto at=worldSpace ? pos : transform.translate+(transform.rotate*pos)*transform.scale;
+				if (!std::isfinite(at.x+at.y+at.z)) continue;
+                sum+=at;
+                ++live;
+                if (part.age<minAge) { minAge=part.age; young=at; }
+                if (part.age>maxAge) { maxAge=part.age; old=at; }
+                if (!apply) continue;
+                const auto flow=grid->Sample(at.x,at.y,at.z);
+				const float lift=RemakeWeather::WindGrid::Smooth(part.age/(smoke ? 0.35f : 0.14f));
+				RE::NiPoint3 shift{flow.x,flow.y,0.f};
+				shift=shift*(70.f*coupling*lift*std::min(elapsed,part.age));
+				if (!worldSpace) shift=(inverse*shift)*(1.f/transform.scale);
+				pos+=shift;
+			}
+			if (live) {
+                const auto c=sum*(1.f/live),span=old-young;
+                Harness::Publish({reinterpret_cast<uintptr_t>(system),Harness::Now(),smoke,live,
+                    c.x,c.y,c.z,span.x,span.y,span.z,maxAge-minAge});
+            }
+            if (!apply) return;
+            (smoke ? RemakeWeather::smokeSamples : RemakeWeather::fireSamples).fetch_add(1,std::memory_order_relaxed);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+#endif
+
 	void InstallEarly()
 	{
 
@@ -793,6 +901,7 @@ namespace Hooks
 	void Install()
 	{
 #if defined(SKYRIM)
+		stl::write_vfunc<0x38, WindParticleUpdate>(RE::VTABLE_NiParticleSystem[0]);
 		stl::write_vfunc<0x0, NiSourceTexture_Destructor>(RE::VTABLE_NiSourceTexture[0]);
 		stl::detour_thunk<BSImagespaceShader_DispatchComputeShader>(REL::RelocationID(100952, 107734));
 		// Hook the end of the engine's world rendering (blended decals). The offset comes from the
@@ -883,6 +992,8 @@ namespace Hooks
 		stl::detour_thunk<BSBatchRenderer_RenderPassImmediately>(REL::RelocationID(100854, 107644));
 
 		stl::detour_thunk<DrawWorld_BuildSceneLists>(REL::RelocationID(35630, 36643));
+
+		McpNav::InstallHooks();
 
 		auto* scene = Scene::GetSingleton();
 		scene->g_FlowMapSize = reinterpret_cast<int32_t*>(REL::RelocationID(527644, 414596).address());

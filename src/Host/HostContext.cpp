@@ -4,6 +4,10 @@
 #include <dxgi1_6.h>
 #include <d3d12.h>
 
+#include <mutex>
+#include <unordered_set>
+#include <vector>
+
 namespace Host
 {
 	namespace
@@ -17,6 +21,27 @@ namespace Host
 		// Borrowed from InitializeRenderer: the queue the renderer submits to (owned by the host).
 		winrt::com_ptr<ID3D12CommandQueue> g_gameGraphicsQueue;
 		std::atomic<bool> g_ready = false;
+
+		// [remake] Opt-in D3D12 Debug Layer diagnostics (CERT_D3D12_DEBUG=1). Off by default:
+		// the debug layer slows the game down and is only used to capture ERROR/CORRUPTION
+		// messages before a device loss.
+		winrt::com_ptr<ID3D12Debug> g_debugController;
+		winrt::com_ptr<ID3D12InfoQueue> g_infoQueue;
+		std::mutex g_debugMutex;
+		std::unordered_set<D3D12_MESSAGE_ID> g_debugLoggedIds;
+
+		bool DebugLayerRequested()
+		{
+			char value[8] = {};
+			const DWORD len = ::GetEnvironmentVariableA("CERT_D3D12_DEBUG", value, static_cast<DWORD>(sizeof(value)));
+			if (len > 0 && value[0] == '1')
+			return true;
+		// MO2-launched games do not inherit the caller's environment, so also treat the
+		// presence of a trigger file in the SKSE docs folder as an opt-in signal.
+		if (::GetFileAttributesA("C:\\\\Users\\\\Nirte\\\\Documents\\\\My Games\\\\Skyrim Special Edition\\\\SKSE\\\\CERT_D3D12_DEBUG") != INVALID_FILE_ATTRIBUTES)
+			return true;
+		return false;
+	}
 
 		std::string ToUtf8(const wchar_t* a_text)
 		{
@@ -118,6 +143,38 @@ namespace Host
 		DXGI_ADAPTER_DESC3 adapterDesc{};
 		adapter->GetDesc3(&adapterDesc);
 
+		// [remake] Enable DRED before device creation so device-hung diagnostics are captured.
+		{
+			winrt::com_ptr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
+			if (SUCCEEDED(::D3D12GetDebugInterface(IID_PPV_ARGS(dredSettings.put())))) {
+				dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+				dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+				// [remake] DRED v1.2: capture PIX marker/event strings into auto-breadcrumb contexts.
+				winrt::com_ptr<ID3D12DeviceRemovedExtendedDataSettings1> dredSettings1;
+				if (SUCCEEDED(dredSettings->QueryInterface(IID_PPV_ARGS(dredSettings1.put())))) {
+					dredSettings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+					logger::info("[DRED] AutoBreadcrumbs + PageFault + BreadcrumbContexts enabled");
+				}
+				else {
+					logger::warn("[DRED] ID3D12DeviceRemovedExtendedDataSettings1 unavailable; breadcrumb contexts disabled");
+				}
+			}
+			else {
+				logger::warn("[DRED] D3D12GetDebugInterface(ID3D12DeviceRemovedExtendedDataSettings) failed");
+			}
+		}
+
+		// [remake] Enable the debug layer strictly before D3D12CreateDevice when requested.
+		if (DebugLayerRequested()) {
+			const HRESULT dbgHr = ::D3D12GetDebugInterface(IID_PPV_ARGS(g_debugController.put()));
+			if (SUCCEEDED(dbgHr)) {
+				g_debugController->EnableDebugLayer();
+				logger::info("[D3D12Debug] Debug Layer enabled via CERT_D3D12_DEBUG=1");
+			} else {
+				logger::warn("[D3D12Debug] D3D12GetDebugInterface(ID3D12Debug) failed hr=0x{:08X}; debug layer unavailable", static_cast<uint32_t>(dbgHr));
+			}
+		}
+
 		HRESULT hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(g_device.put()));
 		if (FAILED(hr)) {
 			hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(g_device.put()));
@@ -125,6 +182,15 @@ namespace Host
 		if (FAILED(hr)) {
 			logger::error("[Host] D3D12CreateDevice failed on adapter \"{}\" (0x{:08X})", ToUtf8(adapterDesc.Description), static_cast<uint32_t>(hr));
 			return false;
+		}
+
+		if (g_debugController) {
+			if (SUCCEEDED(g_device->QueryInterface(IID_PPV_ARGS(g_infoQueue.put())))) {
+				g_infoQueue->SetMuteDebugOutput(FALSE);
+				logger::info("[D3D12Debug] ID3D12InfoQueue attached; ERROR/CORRUPTION messages will be logged (unique IDs)");
+			} else {
+				logger::warn("[D3D12Debug] ID3D12InfoQueue unavailable on the host device");
+			}
 		}
 
 		g_graphicsQueue = CreateQueue(g_device.get(), D3D12_COMMAND_LIST_TYPE_DIRECT);
@@ -181,8 +247,37 @@ namespace Host
 		return g_gameGraphicsQueue.get();
 	}
 
+	void PumpDebugLayerMessages()
+	{
+		if (!g_infoQueue)
+			return;
+
+		std::scoped_lock lock(g_debugMutex);
+		const UINT64 count = g_infoQueue->GetNumStoredMessages();
+		for (UINT64 i = 0; i < count; ++i) {
+			SIZE_T messageBytes = 0;
+			if (FAILED(g_infoQueue->GetMessage(i, nullptr, &messageBytes)) || messageBytes == 0)
+				continue;
+			std::vector<std::byte> storage(messageBytes);
+			auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+			if (FAILED(g_infoQueue->GetMessage(i, message, &messageBytes)))
+				continue;
+			// Only ERROR and CORRUPTION severities: they carry the API/barrier/state verdict.
+			if (message->Severity < D3D12_MESSAGE_SEVERITY_ERROR)
+				continue;
+			if (!g_debugLoggedIds.insert(message->ID).second)
+				continue;
+			const std::string description = ToUtf8(reinterpret_cast<const wchar_t*>(message->pDescription));
+			logger::error("[D3D12Debug] id={} severity={} category={}: {}",
+				static_cast<uint32_t>(message->ID), static_cast<int>(message->Severity),
+				static_cast<int>(message->Category), description);
+		}
+		g_infoQueue->ClearStoredMessages();
+	}
+
 	void Shutdown()
 	{
+		PumpDebugLayerMessages();
 		g_fence = nullptr;
 		g_copyQueue = nullptr;
 		g_computeQueue = nullptr;

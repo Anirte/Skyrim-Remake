@@ -52,7 +52,11 @@ public:
 	void CollectOwnedBuffers(OwnedBufferStats& stats) const override;
 
 private:
-	bool CreateGroupGeometry(RE::BSTriShape* a_sourceShape, uint16_t a_vertexStride);
+	bool CreateGroupGeometry(RE::BSTriShape* a_sourceShape, uint16_t a_vertexStride, nvrhi::ICommandList* a_commandList);
+
+	// [remake][grass3d] Procedural 3D tuft support.
+	bool Wants3DGrass(RE::BSTriShape* a_sourceShape) const;
+	bool Build3DGrassGeometry(RE::BSTriShape* a_sourceShape, nvrhi::ICommandList* a_commandList, uint16_t& a_vertexStride);
 
 	BufferDescriptor m_IndexBuffer;
 	BufferDescriptor m_VertexBuffer;
@@ -81,6 +85,12 @@ private:
 	float3 m_WindDirection = float3(0.0f, 0.0f, 0.0f);
 
 	float m_PrevWindTimer = 0.0f;
+	float3 m_LastSharedWind{};
+	float m_LastSharedWindPhase = 0.0f;
+	bool m_HasSharedWind = false;
 	bool m_WindActive = false;
 	bool m_NeedsWindInit = true;
+
+	// [remake][grass3d] The group renders a generated, fully opaque 3D tuft instead of the alpha cards.
+	bool m_Grass3D = false;
 };

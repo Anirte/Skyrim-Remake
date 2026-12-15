@@ -40,6 +40,7 @@ namespace McpNpc
 	// computed in the same tick is pitched from a stale origin (that is what made a hand shot
 	// pass under the fist and hit the sleeve). Queue the target and re-aim from the live camera.
 	void QueueDeferredAim(const RE::NiPoint3& a_target);
+	void CancelDeferredAim();
 	void TickDeferredAim();
 	std::vector<std::string> LookAt(float a_yawDeg, float a_pitchDeg);
 

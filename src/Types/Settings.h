@@ -314,6 +314,10 @@ struct ExperimentalSettings
 	bool GlobalLights = false;
 	bool RenderTreeLOD = false;
 	bool RenderGrass = false;
+	// [remake][grass3d] Replace the vanilla alpha-card grass with a procedural, fully opaque 3D tuft.
+	bool Grass3D = true;
+	// [remake][grasscover] GPU-spawned dense 3D grass cover around the camera (16 BLAS templates).
+	bool GrassCover = true;
 };
 
 enum struct TimingMode

@@ -64,6 +64,12 @@ class Renderer
 	// Fence used to synchronize 'executeCommandList' since it is not thread safe and we need the returned fence value to synchronize GPU resources
 	mutable std::mutex m_ExecutionMutex;
 
+	// [remake] GPU-only serial fence for the wait-before-submit ordering: Signal after each
+	// frame submit on the graphics queue, Wait on the same queue before the next submit.
+	// Replaces the CPU waitEventQuery guard when preSubmitWait is off (see EndExecution).
+	winrt::com_ptr<ID3D12Fence> m_SerialFence;
+	uint64_t m_SerialFenceValue = 0;
+
 	struct FrameSlot
 	{
 		nvrhi::CommandListHandle commandList = nullptr;

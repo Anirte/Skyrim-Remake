@@ -54,8 +54,8 @@ namespace ShaderUtils
 			L"-enable-16bit-types",
 			L"-disable-payload-qualifiers",
 			L"-T", Target,
-			L"-I", L"Data/shaders",
-		L"-I", L"Data/shaders/old",  // [remake] upstream moved to shaders/old; internal includes keep working
+			L"-I", L"data/shaders",
+			L"-I", L"data/shaders/old",  // [remake] upstream moved to shaders/old; internal includes keep working
 			L"-I", L"extern/RTXDI-Library/Include"
 		};
 
@@ -175,8 +175,8 @@ namespace ShaderUtils
 			L"-disable-payload-qualifiers",
 			L"-all-resources-bound",
 			L"-T", Target,
-			L"-I", L"Data/shaders",
-		L"-I", L"Data/shaders/old",  // [remake] upstream moved to shaders/old; internal includes keep working
+			L"-I", L"data/shaders",
+			L"-I", L"data/shaders/old",  // [remake] upstream moved to shaders/old; internal includes keep working
 			L"-I", L"extern/RTXDI-Library/Include",
 			L"-O3"
 		};
