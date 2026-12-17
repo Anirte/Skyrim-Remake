@@ -17,3 +17,6 @@
 [submodule "extern/OMM"]
 	path = extern/OMM
 	url = https://github.com/NVIDIA-RTX/OMM.git
+[submodule "extern/meshoptimizer"]
+	path = extern/meshoptimizer
+	url = https://github.com/zeux/meshoptimizer.git
