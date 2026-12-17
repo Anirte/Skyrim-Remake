@@ -245,3 +245,32 @@ void HeightfieldClipmap::Update(nvrhi::ICommandList* a_commandList, const float3
 	m_LastCellCountCheckFrame = m_FrameIndex;
 	m_HasInvalidCascade0 = validCounts[0] == 0;
 }
+
+bool HeightfieldClipmap::IsSphereOccludedByTerrain(const float3& a_eye, const float3& a_center, float a_radius) const
+{
+	if (!std::isfinite(a_eye.x) || !std::isfinite(a_eye.y) || !std::isfinite(a_eye.z) ||
+		!std::isfinite(a_center.x) || !std::isfinite(a_center.y) || !std::isfinite(a_center.z) ||
+		!std::isfinite(a_radius) || a_radius < 0.0f)
+		return false;
+
+	const float3 target(a_center.x, a_center.y, a_center.z + a_radius);
+	static constexpr float kStepsT[6] = { 0.20f, 0.34f, 0.48f, 0.62f, 0.76f, 0.88f };
+	for (uint32_t i = 0; i < 6; ++i) {
+		const float t = kStepsT[i];
+		const float px = a_eye.x + (target.x - a_eye.x) * t;
+		const float py = a_eye.y + (target.y - a_eye.y) * t;
+		const float pz = a_eye.z + (target.z - a_eye.z) * t;
+		float landZ = SampleCascade(m_CascadeData[0],
+			m_Params.CascadeOriginStep[0].x, m_Params.CascadeOriginStep[0].y,
+			m_Params.CascadeOriginStep[0].z, px, py);
+		if (!std::isfinite(landZ) || landZ <= kInvalidHeight * 0.5f) {
+			landZ = SampleCascade(m_CascadeData[1],
+				m_Params.CascadeOriginStep[1].x, m_Params.CascadeOriginStep[1].y,
+				m_Params.CascadeOriginStep[1].z, px, py);
+		}
+		// [remake] Conservative +140u margin: never cull geometry sitting on a ridge crest.
+		if (std::isfinite(landZ) && landZ > kInvalidHeight * 0.5f && landZ > pz + 140.0f)
+			return true;
+	}
+	return false;
+}

@@ -13,6 +13,7 @@
 #include "Host/D3D11On12.h"
 #include "Host/PerfMenu.h"
 #include "Host/PerfStats.h"
+#include "Host/ShaderPerf.h"
 #include "ShaderCache.h"
 #include "Renderer.h"
 #include "Renderer/RenderGraph.h"
@@ -571,6 +572,10 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
             perf.frameIndex,perf.frameGpuMs,perf.frameCpuMs,
             perf.frameGpuMs>0.f ? 1000.f/perf.frameGpuMs : 0.f,
             perf.lightsActive,perf.lightsWritten,perf.shadowLights));
+        const auto shaderPerf=Host::ShaderPerf::Get();
+        for (const auto& r:shaderPerf.rows)
+            if (r.drawCalls>0)
+                out.push_back(std::format("shaderPerf={} draws:{} frameMs:{:.3f} costUs:{:.2f}", r.name, r.drawCalls, r.frameMs, r.costPerCallUs));
 
         const bool isInterior=cell && cell->IsInteriorCell();
         auto* ptScene=Scene::GetSingleton();
@@ -867,6 +872,12 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 		}
 		lines.push_back(std::format("passesTotalGpuMs={:.3f}", totalGpu));
 		lines.push_back(std::format("passesTotalCpuMs={:.3f}", totalCpu));
+
+		const auto shaderPerf = Host::ShaderPerf::Get();
+		for (const auto& r : shaderPerf.rows) {
+			lines.push_back(std::format("shader.{}.stats={}|{:.3f}|{:.2f}", r.name, r.drawCalls, r.frameMs, r.costPerCallUs));
+		}
+		lines.push_back(std::format("shaderPerfTotalMs={:.3f}", shaderPerf.totalMs));
 
 		const auto tm = Host::D3D11On12::GetToneMapTelemetry();
 		lines.push_back(std::format("tmAvgLuma={:.4f}", tm.avgLuminance));

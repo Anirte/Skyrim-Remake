@@ -5,7 +5,7 @@
 #include <d3d12.h>
 
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace Host
@@ -27,8 +27,11 @@ namespace Host
 		// messages before a device loss.
 		winrt::com_ptr<ID3D12Debug> g_debugController;
 		winrt::com_ptr<ID3D12InfoQueue> g_infoQueue;
+		// [remake] Agility SDK device factory. Must outlive the device: releases in Shutdown()
+		// before the device is cleared.
+		winrt::com_ptr<ID3D12DeviceFactory> g_deviceFactory;
 		std::mutex g_debugMutex;
-		std::unordered_set<D3D12_MESSAGE_ID> g_debugLoggedIds;
+		std::unordered_map<D3D12_MESSAGE_ID, int> g_debugLoggedCounts; // [remake] per-ID counter; log first 5 instances
 
 		bool DebugLayerRequested()
 		{
@@ -42,6 +45,23 @@ namespace Host
 			return true;
 		return false;
 	}
+
+		// [remake] Directory of this SKSE plugin DLL (Data\SKSE\Plugins under MO2 VFS root).
+		// GetModuleHandleEx with FROM_ADDRESS resolves the module that contains this code.
+		std::string GetPluginDirectoryA()
+		{
+			HMODULE module = nullptr;
+			if (!::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCSTR>(&GetPluginDirectoryA), &module) || !module)
+				return {};
+			char path[MAX_PATH] = {};
+			const DWORD len = ::GetModuleFileNameA(module, path, static_cast<DWORD>(sizeof(path)));
+			if (len == 0 || len >= sizeof(path))
+				return {};
+			const std::string full(path, len);
+			const size_t slash = full.find_last_of("\\/");
+			return slash == std::string::npos ? std::string{} : full.substr(0, slash);
+		}
 
 		std::string ToUtf8(const wchar_t* a_text)
 		{
@@ -143,10 +163,46 @@ namespace Host
 		DXGI_ADAPTER_DESC3 adapterDesc{};
 		adapter->GetDesc3(&adapterDesc);
 
+		// [remake] Agility SDK 619 via CreateDeviceFactory: SkyrimSE.exe does not export
+		// D3D12SDKVersion/D3D12SDKPath, so the paired D3D12Core.dll/d3d12SDKLayers.dll next to
+		// this plugin are only reached through a device factory. Falls back to system D3D12.
+		const bool debugRequested = DebugLayerRequested();
+		{
+			const std::string pluginDir = GetPluginDirectoryA();
+			const std::string sdkPath = pluginDir.empty() ? std::string{} : pluginDir + "\\";
+			const std::string corePath = sdkPath + "D3D12Core.dll";
+			const DWORD coreAttr = corePath.empty() ? INVALID_FILE_ATTRIBUTES : ::GetFileAttributesA(corePath.c_str());
+			if (!pluginDir.empty() && coreAttr != INVALID_FILE_ATTRIBUTES) {
+				winrt::com_ptr<ID3D12SDKConfiguration1> sdkConfig;
+				const HRESULT cfgHr = ::D3D12GetInterface(CLSID_D3D12SDKConfiguration, IID_PPV_ARGS(sdkConfig.put()));
+				if (SUCCEEDED(cfgHr) && sdkConfig) {
+					const HRESULT facHr = sdkConfig->CreateDeviceFactory(619, sdkPath.c_str(), IID_PPV_ARGS(g_deviceFactory.put()));
+					if (SUCCEEDED(facHr) && g_deviceFactory) {
+						logger::info("[Host] Agility SDK 619 DeviceFactory active from '{}'", sdkPath);
+					} else {
+						logger::warn("[Host] Agility CreateDeviceFactory(619, '{}') failed hr=0x{:08X}; falling back to system D3D12", sdkPath, static_cast<uint32_t>(facHr));
+						g_deviceFactory = nullptr;
+					}
+				} else {
+					logger::warn("[Host] D3D12GetInterface(CLSID_D3D12SDKConfiguration) failed hr=0x{:08X}; falling back to system D3D12", static_cast<uint32_t>(cfgHr));
+				}
+			} else {
+				logger::warn("[Host] Agility D3D12Core.dll not found next to plugin DLL (dir='{}'); falling back to system D3D12", pluginDir);
+			}
+		}
+
 		// [remake] Enable DRED before device creation so device-hung diagnostics are captured.
+		// Prefer the device factory's configuration interface; fall back to the global one.
 		{
 			winrt::com_ptr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
-			if (SUCCEEDED(::D3D12GetDebugInterface(IID_PPV_ARGS(dredSettings.put())))) {
+			HRESULT dredHr = E_NOINTERFACE;
+			if (g_deviceFactory) {
+				dredHr = g_deviceFactory->GetConfigurationInterface(CLSID_D3D12DeviceRemovedExtendedData, IID_PPV_ARGS(dredSettings.put()));
+			}
+			if (FAILED(dredHr) || !dredSettings) {
+				dredHr = ::D3D12GetDebugInterface(IID_PPV_ARGS(dredSettings.put()));
+			}
+			if (SUCCEEDED(dredHr) && dredSettings) {
 				dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
 				dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
 				// [remake] DRED v1.2: capture PIX marker/event strings into auto-breadcrumb contexts.
@@ -160,26 +216,56 @@ namespace Host
 				}
 			}
 			else {
-				logger::warn("[DRED] D3D12GetDebugInterface(ID3D12DeviceRemovedExtendedDataSettings) failed");
+				logger::warn("[DRED] DRED settings unavailable hr=0x{:08X}", static_cast<uint32_t>(dredHr));
 			}
 		}
 
-		// [remake] Enable the debug layer strictly before D3D12CreateDevice when requested.
-		if (DebugLayerRequested()) {
-			const HRESULT dbgHr = ::D3D12GetDebugInterface(IID_PPV_ARGS(g_debugController.put()));
-			if (SUCCEEDED(dbgHr)) {
+		// [remake] Enable the debug layer strictly before device creation when requested.
+		if (debugRequested) {
+			HRESULT dbgHr = E_NOINTERFACE;
+			if (g_deviceFactory) {
+				dbgHr = g_deviceFactory->GetConfigurationInterface(CLSID_D3D12Debug, IID_PPV_ARGS(g_debugController.put()));
+			}
+			if ((FAILED(dbgHr) || !g_debugController) && !g_deviceFactory) {
+				dbgHr = ::D3D12GetDebugInterface(IID_PPV_ARGS(g_debugController.put()));
+			}
+			if (SUCCEEDED(dbgHr) && g_debugController) {
 				g_debugController->EnableDebugLayer();
-				logger::info("[D3D12Debug] Debug Layer enabled via CERT_D3D12_DEBUG=1");
+				if (g_deviceFactory) {
+					logger::info("[D3D12Debug] Debug layer ENABLED via DeviceFactory");
+				} else {
+					logger::info("[D3D12Debug] Debug layer ENABLED via D3D12GetDebugInterface");
+				}
 			} else {
-				logger::warn("[D3D12Debug] D3D12GetDebugInterface(ID3D12Debug) failed hr=0x{:08X}; debug layer unavailable", static_cast<uint32_t>(dbgHr));
+				logger::warn("[D3D12Debug] debug interface unavailable hr=0x{:08X}; debug layer unavailable", static_cast<uint32_t>(dbgHr));
 			}
 		}
 
-		HRESULT hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(g_device.put()));
-		if (FAILED(hr)) {
-			hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(g_device.put()));
+		HRESULT hr = E_FAIL;
+		if (g_deviceFactory) {
+			// [remake] Allow the factory to return a device with an incompatible feature level
+			// so the 12_1 -> 12_0 fallback below works through the factory as well.
+			g_deviceFactory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_ALLOW_RETURNING_INCOMPATIBLE_EXISTING_DEVICE);
+			hr = g_deviceFactory->CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(g_device.put()));
+			if (FAILED(hr) || !g_device) {
+				g_device = nullptr;
+				hr = g_deviceFactory->CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(g_device.put()));
+			}
+			if (FAILED(hr) || !g_device) {
+				logger::warn("[Host] DeviceFactory CreateDevice failed hr=0x{:08X}; falling back to D3D12CreateDevice", static_cast<uint32_t>(hr));
+				g_device = nullptr;
+				hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(g_device.put()));
+				if (FAILED(hr)) {
+					hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(g_device.put()));
+				}
+			}
+		} else {
+			hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(g_device.put()));
+			if (FAILED(hr)) {
+				hr = ::D3D12CreateDevice(adapter.get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(g_device.put()));
+			}
 		}
-		if (FAILED(hr)) {
+		if (FAILED(hr) || !g_device) {
 			logger::error("[Host] D3D12CreateDevice failed on adapter \"{}\" (0x{:08X})", ToUtf8(adapterDesc.Description), static_cast<uint32_t>(hr));
 			return false;
 		}
@@ -187,7 +273,7 @@ namespace Host
 		if (g_debugController) {
 			if (SUCCEEDED(g_device->QueryInterface(IID_PPV_ARGS(g_infoQueue.put())))) {
 				g_infoQueue->SetMuteDebugOutput(FALSE);
-				logger::info("[D3D12Debug] ID3D12InfoQueue attached; ERROR/CORRUPTION messages will be logged (unique IDs)");
+				logger::info("[D3D12Debug] ID3D12InfoQueue attached; ERROR/CORRUPTION + important WARNING messages will be logged (first 5 per ID)");
 			} else {
 				logger::warn("[D3D12Debug] ID3D12InfoQueue unavailable on the host device");
 			}
@@ -262,15 +348,29 @@ namespace Host
 			auto* message = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
 			if (FAILED(g_infoQueue->GetMessage(i, message, &messageBytes)))
 				continue;
-			// Only ERROR and CORRUPTION severities: they carry the API/barrier/state verdict.
-			if (message->Severity < D3D12_MESSAGE_SEVERITY_ERROR)
+			// [remake] CORRUPTION/ERROR always; WARNING only for resource/execution/state categories
+			// (descriptor/heap/AS/state issues). Dedup: log first 5 instances of each unique ID.
+			const bool isError = message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR;
+			const bool isImportantWarning = message->Severity == D3D12_MESSAGE_SEVERITY_WARNING &&
+				(message->Category == D3D12_MESSAGE_CATEGORY_RESOURCE_MANIPULATION ||
+					message->Category == D3D12_MESSAGE_CATEGORY_EXECUTION ||
+					message->Category == D3D12_MESSAGE_CATEGORY_STATE_SETTING ||
+					message->Category == D3D12_MESSAGE_CATEGORY_STATE_CREATION);
+			if (!isError && !isImportantWarning)
 				continue;
-			if (!g_debugLoggedIds.insert(message->ID).second)
+			int& seen = g_debugLoggedCounts[message->ID];
+			if (++seen > 5)
 				continue;
 			const std::string description = ToUtf8(reinterpret_cast<const wchar_t*>(message->pDescription));
-			logger::error("[D3D12Debug] id={} severity={} category={}: {}",
-				static_cast<uint32_t>(message->ID), static_cast<int>(message->Severity),
-				static_cast<int>(message->Category), description);
+			if (isError) {
+				logger::error("[D3D12Debug] id={} severity={} category={} n={}: {}",
+					static_cast<uint32_t>(message->ID), static_cast<int>(message->Severity),
+					static_cast<int>(message->Category), seen, description);
+			} else {
+				logger::warn("[D3D12Debug] id={} severity={} category={} n={}: {}",
+					static_cast<uint32_t>(message->ID), static_cast<int>(message->Severity),
+					static_cast<int>(message->Category), seen, description);
+			}
 		}
 		g_infoQueue->ClearStoredMessages();
 	}
@@ -278,11 +378,15 @@ namespace Host
 	void Shutdown()
 	{
 		PumpDebugLayerMessages();
+		g_infoQueue = nullptr;
+		g_debugController = nullptr;
 		g_fence = nullptr;
 		g_copyQueue = nullptr;
 		g_computeQueue = nullptr;
 		g_graphicsQueue = nullptr;
 		g_device = nullptr;
+		// [remake] The device factory must outlive the device; release it last.
+		g_deviceFactory = nullptr;
 		g_adapter = nullptr;
 		g_gameGraphicsQueue = nullptr;
 		g_ready = false;

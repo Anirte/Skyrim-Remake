@@ -17,6 +17,7 @@
 #include "Host/Bootstrap.h"
 #include "Host/D3D11On12.h"
 #include "Host/HostContext.h"
+#include "Host/ShaderPerf.h"
 #include "Util.h"
 
 namespace Hooks
@@ -528,12 +529,16 @@ namespace Hooks
 				logger::info("[LocalWeather] native precipitation pass={} technique={}",
 					replaced ? "suppressed" : "forwarded", technique);
 			}
-			if (!replaced) func(pass, technique, alphaTest, renderFlags);
+			if (!replaced) {
+				const int perfType = (pass && pass->shader) ? static_cast<int>(pass->shader->shaderType.get()) : -1;
+				Host::ShaderPerf::TimePassMs(perfType, [&] { func(pass, technique, alphaTest, renderFlags); });
+			}
 			return;
 		}
 
 		if (!pass->shader) {
-			func(pass, technique, alphaTest, renderFlags);
+			const int perfType = (pass && pass->shader) ? static_cast<int>(pass->shader->shaderType.get()) : -1;
+			Host::ShaderPerf::TimePassMs(perfType, [&] { func(pass, technique, alphaTest, renderFlags); });
 			return;
 		}
 
@@ -548,7 +553,8 @@ namespace Hooks
 
 		auto* shaderProperty = pass->shaderProperty;
 		if (!shaderProperty || !shaderProperty->material) {
-			func(pass, technique, alphaTest, renderFlags);
+			const int perfType = static_cast<int>(shaderType);
+			Host::ShaderPerf::TimePassMs(perfType, [&] { func(pass, technique, alphaTest, renderFlags); });
 			return;
 		}
 
@@ -637,11 +643,13 @@ namespace Hooks
 			}
 		}
 
-		func(pass, technique, alphaTest, renderFlags);
+		const int perfType = static_cast<int>(shaderType);
+		Host::ShaderPerf::TimePassMs(perfType, [&] { func(pass, technique, alphaTest, renderFlags); });
 	}
 
 	void* DrawWorld_BuildSceneLists::thunk()
 	{
+		Host::ShaderPerf::EndFrame();
 		if (Scene::GetSingleton()->ApplyFullPathTracingCull() && !UseNativeWeatherLists())
 			return nullptr;
 

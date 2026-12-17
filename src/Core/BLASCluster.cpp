@@ -40,13 +40,17 @@ BLASCluster::~BLASCluster()
 	DeferReleaseDedicatedBLAS();  // [remake]
 }
 
-BLASCluster::BLASCluster(RE::TESObjectREFR* owner) :
-	m_Owner(owner)
+BLASCluster::BLASCluster(RE::TESObjectREFR* owner)
 {
-	if (m_Owner)
-		m_Name = { std::format("Cluster {:08X}", m_Owner->GetFormID()).c_str() };
-	else
+	// [remake] Store a safe engine handle to the owner instead of a raw pointer (see BLASCluster.h).
+	m_HasOwner = owner != nullptr;
+	if (owner) {
+		m_OwnerHandle = owner->GetHandle();
+		m_Name = { std::format("Cluster {:08X}", owner->GetFormID()).c_str() };
+	}
+	else {
 		m_Name = { "Cluster (orphan)" };
+	}
 
 	m_Flags.set(owner && Util::IsPlayer(owner), Flags::Player);
 }
@@ -91,10 +95,14 @@ void BLASCluster::RemoveMember(BaseMesh* mesh)
 
 void BLASCluster::UpdateTransform() {
 
-	// [remake] TTL can retain a cluster after Skyrim detaches its 3D node. Keep the last valid
-	// [remake] transform until the TTL expires or the owner is removed.
-	if (m_Owner) {
-		auto* object = m_Owner->Get3D(false);
+	// [remake] TTL can retain a cluster after Skyrim detaches its 3D node or destroys the refr
+	// [remake] (cell unload / quit). Resolve the owner via the engine handle: if the object is
+	// [remake] gone, keep the last valid transform until the TTL expires or the owner is removed.
+	if (m_HasOwner) {
+		auto ownerPtr = m_OwnerHandle.get();
+		if (!ownerPtr)
+			return;
+		auto* object = ownerPtr->Get3D(false);
 		if (!object)
 			return;
 		auto world = object->world;
@@ -462,23 +470,29 @@ uint32_t BLASCluster::Update()
 			m_BLAS = m_BLASResource->m_BLAS;
 		}
 		else {
-			BLASKey key;
-			key.baseFormID = (m_Owner && m_Owner->GetObjectReference()) ? m_Owner->GetObjectReference()->GetFormID() : 0;
-			key.buildFlags = static_cast<uint32_t>(MakeDesc(BuildMode::Rebuild).buildFlags);
-
-			std::vector<nvrhi::BufferHandle> bufferRefs;
-			std::vector<nvrhi::rt::GeometryDesc> sharedDescs;
-			sharedDescs.reserve(m_GeometryDescs.size());
-
+			// [remake] Resolve the owner through the handle (never dereference a raw refr pointer).
+			RE::FormID baseFormID = 0;
 			RE::NiTransform rootWorldInv;
 			bool hasRootWorldInv = false;
-			if (m_Owner) {
-				auto* object = m_Owner->Get3D(false);
+			if (const auto ownerPtr = m_OwnerHandle.get()) {
+				if (auto* base = ownerPtr->GetObjectReference())
+					baseFormID = base->GetFormID();
+				auto* object = ownerPtr->Get3D(false);
 				if (object) {
 					rootWorldInv = object->world.Invert();
 					hasRootWorldInv = true;
 				}
 			}
+
+			BLASKey key;
+			key.baseFormID = baseFormID;
+			key.buildFlags = static_cast<uint32_t>(MakeDesc(BuildMode::Rebuild).buildFlags);
+
+			std::vector<nvrhi::BufferHandle> bufferRefs;
+			std::vector<nvrhi::rt::GeometryDesc> sharedDescs;
+			sharedDescs.reserve(m_GeometryDescs.size());
+			
+			// (owner lookup above replaced the raw-pointer dereferences)
 
 			for (const auto& mesh : m_Members) {
 				if (!mesh || mesh->IsMarkedForDestruction() || mesh->IsHidden())
@@ -720,7 +734,7 @@ bool BLASCluster::NeedsFullBlasRebuild() const
 	const bool hasMesh = m_DirtyFlags.any(DirtyFlags::Mesh);
 	const bool hasVisibility = m_DirtyFlags.any(DirtyFlags::Visibility);
 	const bool hasAlpha = m_DirtyFlags.any(DirtyFlags::Alpha);
-	const bool isOrphan = (m_Owner == nullptr);
+	const bool isOrphan = !m_HasOwner;
 	const bool isSharedAndBuilt = m_BLASResource->m_IsShared && m_BLASResource->IsValid() && !m_BLASResource->m_IsDirty;
 
 	if (!isSharedAndBuilt) {
@@ -739,7 +753,7 @@ BLASCluster::BuildMode BLASCluster::DetermineBuildMode(SceneGraph* sceneGraph, u
 	const bool hasVisibility = m_DirtyFlags.any(DirtyFlags::Visibility);
 	const bool hasAlpha = m_DirtyFlags.any(DirtyFlags::Alpha);
 	const bool hasUpdate = m_DirtyFlags.any(DirtyFlags::Vertex, DirtyFlags::Skin, DirtyFlags::Transform);
-	const bool isOrphan = (m_Owner == nullptr);
+	const bool isOrphan = !m_HasOwner;
 
 	const bool isSharedAndBuilt = m_BLASResource && m_BLASResource->m_IsShared && m_BLASResource->IsValid() && !m_BLASResource->m_IsDirty;
 
@@ -778,7 +792,7 @@ nvrhi::rt::InstanceDesc BLASCluster::MakeInstanceDesc() const
 		}
 	}
 
-	if (!m_Owner && !m_Members.empty() && Scene::GetSingleton()->GetSceneGraph()->IsWindowCopy(m_Members.front()->GetTriShape()))
+	if (!m_HasOwner && !m_Members.empty() && Scene::GetSingleton()->GetSceneGraph()->IsWindowCopy(m_Members.front()->GetTriShape()))
 		instanceMask = InstanceMask::WindowCopy;
 
 	auto instanceDesc = nvrhi::rt::InstanceDesc()
@@ -934,7 +948,7 @@ bool BLASCluster::BuildUpdate(SceneGraph* sceneGraph, bool allowDefer)
 				m_Name.c_str(), totalMs, sharedLookupMs, buildResourceMs, buildMode == BuildMode::Rebuild ? "Rebuild" : "Update",
 				m_GeometryDescs.size(), tris, idxCount, vtxCount, ommGeoms,
 				(m_BLASResource && m_BLASResource->m_IsShared) ? 1 : 0,
-				m_Members.size(), firstMember, firstType, m_Owner == nullptr ? 1 : 0);
+				m_Members.size(), firstMember, firstType, m_HasOwner ? 0 : 1);
 		}
 	}
 	return true;

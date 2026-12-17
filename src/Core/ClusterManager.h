@@ -3,6 +3,7 @@
 #include "nvrhi/nvrhi.h"
 #include "nvrhi/nvrhiHLSL.h"
 #include "Utils/Math.h"
+#include "Remake/ClusterDAG.hlsli"
 
 #include <ankerl/unordered_dense.h>
 #include <atomic>
@@ -66,6 +67,11 @@ public:
 
 	// Returns the GPU VA of the Cluster BLAS for a meshID, or 0 if not yet ready.
 	uint64_t GetClusterBlasAddress(uint32_t meshID) const;
+
+	// [remake] Real meshopt bounds per static mesh (E3): one root DAGNode + one
+	// MeshletClusterHeader per meshlet, indexed by meshID.
+	uint32_t GetDagNodeCount() const;
+	uint32_t GetClusterHeaderCount() const;
 
 	nvrhi::IBuffer* GetClusterTriOffsetsBuffer() const { return m_ClusterTriOffsetsBuf.Get(); }
 	nvrhi::IBuffer* GetClusterTriMapBuffer() const { return m_ClusterTriMapBuf.Get(); }
@@ -174,6 +180,12 @@ private:
 	std::vector<uint32_t> m_StagingTriMap;
 	std::vector<PendingCluster> m_PendingClusters;
 	std::vector<PendingBlas> m_PendingBlas;
+
+	// [remake][E3] CPU-side DAG storage guarded by m_QueueMutex (same lock as staging).
+	std::vector<DAGNodeData> m_DagNodes;
+	std::vector<MeshletClusterHeaderData> m_ClusterHeaders;
+	ankerl::unordered_dense::map<uint32_t, uint32_t> m_MeshDagIndex;    // meshID -> DAGNode index
+	ankerl::unordered_dense::map<uint32_t, uint32_t> m_MeshHeaderBase;  // meshID -> first header index
 
 	std::vector<uint32_t> m_CpuTriOffsets;
 	std::vector<uint32_t> m_CpuTriMap;

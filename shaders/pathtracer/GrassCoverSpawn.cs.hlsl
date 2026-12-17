@@ -19,6 +19,7 @@
 cbuffer GrassCover : register(b0)
 {
     float4 CameraPos;        // xyz = eye, w = time (seconds)
+    float4 CameraForward;    // xyz = normalized camera forward (+first column of NiCamera world.rotate), w = cosine margin (0.0 = front hemisphere)
     float4 WindDir;          // xy = unit wind direction, z = strength, w = wave frequency
     float4 PrevWindDir;      // xy = prev wind dir, z = prev wind strength, w = prev time (seconds)
     float4 GridParams;       // x = radius max, y = world cell step, z = fade start, w = fade end
@@ -339,6 +340,22 @@ bool SampleClipmapHeight(float2 worldXY, out float outZ)
     return false;
 }
 
+// [remake] Coarse terrain occlusion along the eye->target segment: 6 clipmap samples,
+// occluded only when a valid land sample rises >95u above the segment (ridge-safe margin).
+bool IsOccludedByTerrain(float3 eyePos, float3 targetPos)
+{
+    const float steps[6] = { 0.20f, 0.34f, 0.48f, 0.62f, 0.76f, 0.88f };
+    [unroll]
+    for (uint i = 0u; i < 6u; ++i)
+    {
+        const float3 p = lerp(eyePos, targetPos, steps[i]);
+        float landZ;
+        if (SampleClipmapHeight(p.xy, landZ) && landZ > p.z + 95.0f)
+            return true;
+    }
+    return false;
+}
+
 float SampleExclusionMap(float2 worldXY)
 {
     if (ExclusionGridSize == 0u || ExclusionCellStep <= 0.0f)
@@ -561,6 +578,20 @@ void Main(uint3 tid : SV_DispatchThreadID)
     {
         if (distanceToEye < 2150.0f || distanceToEye > 6350.0f)
             return;
+
+        // [remake] Wide frustum cull far behind the camera (Ring 1 only; Ring 0 stays 360 deg).
+        if (distanceToEye > 2700.0f && dot(CameraForward.xy, CameraForward.xy) > 1e-4f)
+        {
+            const float2 toTuft = xy - CameraPos.xy;
+            const float toLen = length(toTuft);
+            if (toLen > 1e-3f)
+            {
+                const float2 dirXY = toTuft / toLen;
+                const float2 fwdXY = normalize(CameraForward.xy);
+                if (dot(dirXY, fwdXY) < CameraForward.w)
+                    return; // WriteRejected(slot) already ran at thread start.
+            }
+        }
     }
 
     const float excl = SampleExclusionMap(xy);
@@ -617,6 +648,9 @@ void Main(uint3 tid : SV_DispatchThreadID)
         float clipZ;
         if (!SampleClipmapHeight(xy, clipZ))
             return;
+        // [remake] Coarse terrain occlusion before the verification ray (Ring 1 only).
+        if (IsOccludedByTerrain(CameraPos.xyz, float3(xy, clipZ + 36.0f)))
+            return; // WriteRejected(slot) already ran at thread start.
         float zx, zy;
         if (!SampleClipmapHeight(xy + float2(64.0f, 0.0f), zx) || !SampleClipmapHeight(xy + float2(0.0f, 64.0f), zy))
             return;

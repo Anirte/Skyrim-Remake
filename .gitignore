@@ -2,9 +2,10 @@ build/
 bin/
 dist/
 .vs*/
+extern/
 
 *.TMP
 
 CMakeUserPresets.json
 shadertoolsconfig.json
-.commandcode/
+.commandcode/

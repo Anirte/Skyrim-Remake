@@ -64,19 +64,47 @@ public:
 		return {};
 	}
 
+	// [remake] Deferred slot reuse: a released block stays reserved for kDeferredFrames frames
+	// so a GPU frame still in flight cannot observe the new material written over the old one
+	// (mirrors BLASManager/ClusterManager deferred releases; ProcessPendingReleases drains it).
+	static constexpr uint64_t kDeferredFrames = 4;
+
 	void Release(OffsetType offset, size_t size)
 	{
 		std::scoped_lock lock(m_Mutex);
 
 		for (auto& sizeClass : m_Classes) {
 			if (sizeClass.size == size) {
-				sizeClass.freeOffsets.push_back(offset);
+				m_PendingFree.push_back({ offset, size, m_FrameIndex });
 				sizeClass.allocated--;
 				return;
 			}
 		}
 
 		logger::critical("MaterialAllocator::Release - No size class for {} bytes at offset {}", size, offset);
+	}
+
+	// [remake] Called once per frame (SceneGraph::ProcessPendingMeshDestroys): returns slots
+	// whose deferred lifetime (>= kDeferredFrames frames) has elapsed to their size class.
+	void ProcessPendingReleases(uint64_t currentFrame)
+	{
+		std::scoped_lock lock(m_Mutex);
+
+		m_FrameIndex = currentFrame;
+		for (size_t i = 0; i < m_PendingFree.size();) {
+			const PendingFree& pending = m_PendingFree[i];
+			if (currentFrame >= pending.frameIndex && currentFrame - pending.frameIndex >= kDeferredFrames) {
+				for (auto& sizeClass : m_Classes) {
+					if (sizeClass.size == pending.size) {
+						sizeClass.freeOffsets.push_back(pending.offset);
+						break;
+					}
+				}
+				m_PendingFree.erase(m_PendingFree.begin() + static_cast<long long>(i));
+			} else {
+				++i;
+			}
+		}
 	}
 
 private:
@@ -95,7 +123,17 @@ private:
 		return { offset, sizeClass.size };
 	}
 
+	// [remake] Deferred frees: offset/size held back from Allocate() for kDeferredFrames frames.
+	struct PendingFree
+	{
+		OffsetType offset = INVALID_OFFSET;
+		size_t size = 0;
+		uint64_t frameIndex = 0;
+	};
+
 	SizeClass m_Classes[3];
 	OffsetType m_NextOffset = 0;
 	bool m_CapacityReported = false;
+	eastl::vector<PendingFree> m_PendingFree; // [remake] guarded by m_Mutex (DirtyRangeTracker)
+	uint64_t m_FrameIndex = 0; // [remake] last frame seen via ProcessPendingReleases (guarded by m_Mutex)
 };

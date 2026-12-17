@@ -54,6 +54,10 @@ void ClusterManager::Shutdown()
 	m_PendingBlas.clear();
 	m_CpuTriOffsets.clear();
 	m_CpuTriMap.clear();
+	m_DagNodes.clear();
+	m_ClusterHeaders.clear();
+	m_MeshDagIndex.clear();
+	m_MeshHeaderBase.clear();
 	m_ClusterTriOffsetsBuf = nullptr;
 	m_ClusterTriMapBuf = nullptr;
 	m_InFlight.clear();
@@ -168,6 +172,12 @@ void ClusterManager::QueueStaticMesh(
 		triLookup.emplace(packTriKey(indexData[t * 3 + 0], indexData[t * 3 + 1], indexData[t * 3 + 2]), t);
 	}
 
+	// [remake][E3] Real per-meshlet bounds (meshopt) + root DAG node, collected lock-free
+	// here and committed under m_QueueMutex together with the staging buffers below.
+	std::vector<MeshletClusterHeaderData> newHeaders;
+	newHeaders.reserve(meshletCount);
+	const meshopt_Bounds meshBounds = meshopt_computeSphereBounds(&positions[0].x, vertexCount, sizeof(float3), nullptr, 0);
+
 	std::scoped_lock lock(m_QueueMutex);
 	const uint32_t firstCluster = static_cast<uint32_t>(m_PendingClusters.size());
 
@@ -213,6 +223,28 @@ void ClusterManager::QueueStaticMesh(
 			isOpaque
 		});
 
+		// [remake][E3] Real meshlet bounds from meshoptimizer (positions are the full mesh,
+		// meshlet_vertices/triangles address the original arrays).
+		const meshopt_Bounds bounds = meshopt_computeMeshletBounds(
+			meshletVertices.data() + ml.vertex_offset,
+			meshletTriangles.data() + ml.triangle_offset,
+			ml.triangle_count,
+			&positions[0].x,
+			vertexCount,
+			sizeof(float3));
+		MeshletClusterHeaderData header{};
+		header.BoundingSphere = float4(bounds.center[0], bounds.center[1], bounds.center[2], bounds.radius);
+		header.NormalCone = float4(bounds.cone_axis[0], bounds.cone_axis[1], bounds.cone_axis[2], bounds.cone_cutoff);
+		header.VertexOffset = vOffset;
+		header.IndexOffset = iOffset;
+		header.VertexCount = ml.vertex_count;
+		header.TriangleCount = ml.triangle_count;
+		header.ScreenError = bounds.radius * 0.01f;
+		header.MaterialOffset = 0;
+		header.ResidencyFlags = 0;
+		header.Pad0 = 0;
+		newHeaders.push_back(header);
+
 	}
 
 	const uint32_t addedClusters = static_cast<uint32_t>(m_PendingClusters.size()) - firstCluster;
@@ -223,6 +255,29 @@ void ClusterManager::QueueStaticMesh(
 	if (sumTris != triangleCount) {
 		logger::warn("[RTXMG] meshID={} tri mismatch: input={} clustered={}", meshID, triangleCount, sumTris);
 	}
+	// [remake][E3] Commit headers + root DAG node for this mesh (re-registration of the
+	// same meshID replaces its previous range; old entries are tombstoned by count only,
+	// the vectors are append-only within a session and cleared on Shutdown).
+	{
+		const uint32_t headerBase = static_cast<uint32_t>(m_ClusterHeaders.size());
+		m_ClusterHeaders.insert(m_ClusterHeaders.end(), newHeaders.begin(), newHeaders.end());
+		DAGNodeData root{};
+		root.BoundingSphere = float4(meshBounds.center[0], meshBounds.center[1], meshBounds.center[2], meshBounds.radius);
+		root.MaxChildError = meshBounds.radius * 0.01f;
+		root.ParentError = 0.0f;
+		root.FirstCluster = firstCluster;
+		root.ClusterCount = addedClusters;
+		root.FirstChild = 0;
+		root.ChildCount = 0;
+		root.VoxelShortcutOffset = 0xFFFFFFFFu;
+		root.HLODProxyOffset = 0xFFFFFFFFu;
+		const uint32_t dagIndex = static_cast<uint32_t>(m_DagNodes.size());
+		m_DagNodes.push_back(root);
+		m_MeshDagIndex[meshID] = dagIndex;
+		m_MeshHeaderBase[meshID] = headerBase;
+		(void)headerBase;
+	}
+
 	if (addedClusters > 0) {
 		++m_MeshGenerations[meshID];
 		m_PendingBlas.push_back({
@@ -247,6 +302,23 @@ void ClusterManager::UnregisterStaticMesh(uint32_t meshID)
 	std::scoped_lock lock(m_QueueMutex);
 	++m_MeshGenerations[meshID];
 	std::erase_if(m_PendingBlas, [meshID](const PendingBlas& b) { return b.meshID == meshID; });
+	// [remake][E3] Drop the mesh's DAG entries (header/vector storage stays append-only;
+	// the per-mesh index maps are the authoritative liveness view).
+	m_MeshDagIndex.erase(meshID);
+	m_MeshHeaderBase.erase(meshID);
+}
+
+uint32_t ClusterManager::GetDagNodeCount() const
+{
+	std::scoped_lock lock(m_QueueMutex);
+	return static_cast<uint32_t>(m_MeshDagIndex.size());
+}
+
+uint32_t ClusterManager::GetClusterHeaderCount() const
+{
+	std::scoped_lock lock(m_QueueMutex);
+	return static_cast<uint32_t>(m_MeshHeaderBase.size()) == 0 ? 0u :
+		static_cast<uint32_t>(m_ClusterHeaders.size());
 }
 
 void ClusterManager::Flush(nvrhi::ICommandList* commandList)
@@ -297,8 +369,9 @@ void ClusterManager::Flush(nvrhi::ICommandList* commandList)
 					device->unmapBuffer(it->clasSizesReadbackBuf);
 				}
 			}
-			logger::info("[RTXMG] batch complete: meshes={}/{} zeroClas={}/{} firstClusterBlasVA=0x{:X} frame={}",
-				validCount, it->meshIDs.size(), zeroClas, it->numClas, firstVA, currentFrame);
+			logger::info("[RTXMG] batch complete: meshes={}/{} zeroClas={}/{} firstClusterBlasVA=0x{:X} frame={} dagNodes={} clusterHeaders={}",
+				validCount, it->meshIDs.size(), zeroClas, it->numClas, firstVA, currentFrame,
+				GetDagNodeCount(), GetClusterHeaderCount());
 		}
 		it->blasReadbackBuf = nullptr;
 		it->clasSizesReadbackBuf = nullptr;

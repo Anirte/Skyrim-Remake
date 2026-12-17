@@ -9,6 +9,7 @@
 #include "ShaderCache.h"
 #include "Host/D3D11On12.h"
 #include "Host/PerfStats.h"
+#include "Host/ShaderPerf.h"
 #include "Core/Mesh/BaseMesh.h"
 #include "Core/Material/Skyrim/LightingMaterial.h"
 #include "Core/ClusterManager.h"
@@ -815,6 +816,13 @@ namespace Pass
 		const auto& ll = scene->m_FeatureData->LinearLighting;
 
 		logger::info("[Probe] ===== sample {} (frame {}) =====", m_ProbeSamples, perf.frameIndex);
+		{
+			const auto sp = Host::ShaderPerf::Get();
+			logger::info("[Probe] shaderPerf: totalCpuMs={:.3f} frames={}", sp.totalMs, sp.frames);
+			for (const auto& r : sp.rows)
+				if (r.drawCalls > 0)
+					logger::info("[Probe] shader {} draws={} frameMs={:.3f} costUs={:.2f}", r.name, r.drawCalls, r.frameMs, r.costPerCallUs);
+		}
 		// [remake][probe-diag] Layout of the uploaded struct, logged once per probe run:
 		// lets us tell a half3/float3 mismatch apart from a genuinely bad value.
 		{

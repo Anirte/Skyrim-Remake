@@ -19,6 +19,7 @@
 #include "nvrhi/utils.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -67,6 +68,7 @@ namespace
 	struct alignas(16) GrassCoverConstants
 	{
 		float4 CameraPos;
+		float4 CameraForward; // xyz = normalized camera forward (+first column of NiCamera world.rotate), w = cosine margin (0.0 = front hemisphere)
 		float4 WindDir;
 		float4 PrevWindDir; // xy = prev wind dir, z = prev wind strength, w = prev timeSeconds
 		float4 GridParams;
@@ -90,6 +92,7 @@ namespace
 		uint32_t TramplePad2;
 	};
 	static_assert(sizeof(GrassCoverConstants) % 16 == 0, "constant buffer must be 16-byte aligned");
+	static_assert(offsetof(GrassCoverConstants, CameraForward) == 16, "GrassCoverConstants layout mismatch with HLSL cbuffer");
 
 	uint8_t ToByte(float a_value)
 	{
@@ -989,7 +992,28 @@ void GrassCoverSpawner::Execute(nvrhi::ICommandList* a_commandList, nvrhi::rt::I
 			windDirXY = float2(flow.x / len, flow.y / len);
 	}
 
-	constants.CameraPos = float4(eye.x, eye.y, eye.z, timeSeconds);
+	// [remake] Ring-1 frustum culling direction: the columns of NiCamera::world.rotate are
+	// [forward, up, right] (see McpNpcTools::CameraForward, the same vector skyrim_look_at
+	// uses), so forward is the POSITIVE first column. Negating it culled Ring 1 in front of
+	// the camera and spawned it behind (e3_step3 screenshots). Cosine margin 0.0 keeps the
+	// whole front hemisphere, so ultrawide edges and fast turns never pop Ring 1 in/out.
+	float3 camPos(eye.x, eye.y, eye.z);
+	float3 camForward(0.0f, 1.0f, 0.0f);
+	if (auto* worldCamera = RE::Main::WorldRootCamera()) {
+		// Eye position (world.translate of the render camera), not the player's feet, so the
+		// shader terrain-occlusion segment starts at eye height.
+		camPos = float3(worldCamera->world.translate.x, worldCamera->world.translate.y, worldCamera->world.translate.z);
+		const auto& rot = worldCamera->world.rotate;
+		camForward = float3(rot.entry[0][0], rot.entry[1][0], rot.entry[2][0]);
+		const float len = std::sqrt(camForward.x * camForward.x + camForward.y * camForward.y + camForward.z * camForward.z);
+		camForward = len > 1e-6f ? float3(camForward.x / len, camForward.y / len, camForward.z / len) : float3(0.0f, 1.0f, 0.0f);
+	}
+	constants.CameraPos = float4(camPos.x, camPos.y, camPos.z, timeSeconds);
+	constants.CameraForward = float4(camForward.x, camForward.y, camForward.z, 0.0f);
+	if ((Renderer::GetSingleton()->GetFrameIndex() % 300) == 0) {
+		logger::info("[GrassCover] camPos=({:.1f},{:.1f},{:.1f}) camFwd=({:.3f},{:.3f},{:.3f})",
+			camPos.x, camPos.y, camPos.z, camForward.x, camForward.y, camForward.z);
+	}
 	UpdateExclusionMap(a_commandList, float3(eye.x, eye.y, eye.z));
 	constants.WindDir = float4(windDirXY.x, windDirXY.y, std::max(windStrength, 0.0f), 110.0f + 90.0f * timerScale);
 	constants.PrevWindDir = m_HasPrevWind

@@ -8,6 +8,7 @@
 #include "D3D11On12.h"
 #include "DeveloperSettings.h"
 #include "PerfStats.h"
+#include "ShaderPerf.h"
 #include "Scene.h"
 #include "Renderer.h"
 #include "Renderer/RenderGraph.h"
@@ -1116,6 +1117,8 @@ namespace Host
 				ImGui::End();
 			}
 
+			void DrawShaderDrawCalls();
+
 			void DrawPerformanceOverlay(const Perf::Snapshot& a_snapshot)
 			{
 				ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_Always);
@@ -1186,6 +1189,9 @@ namespace Host
 					a_snapshot.linearLighting ? "on" : "off",
 					a_snapshot.acescg ? "on" : "off");
 				ImGui::Text("Cell: interior=%d, open sky=%d", a_snapshot.interior ? 1 : 0, a_snapshot.openSky ? 1 : 0);
+				ImGui::Separator();
+				ImGui::Spacing();
+				DrawShaderDrawCalls();
 				ImGui::Text("Directional: (%.3f, %.3f, %.3f) fade %.2f",
 					a_snapshot.directional[0], a_snapshot.directional[1], a_snapshot.directional[2],
 					a_snapshot.directionalFade);
@@ -1196,6 +1202,76 @@ namespace Host
 				ImGui::Text("Lights: active %u / written %u / shadow %u, update %.2f ms",
 					a_snapshot.lightsActive, a_snapshot.lightsWritten, a_snapshot.shadowLights,
 					a_snapshot.updateLightsMs);
+			}
+
+			void DrawShaderDrawCalls()
+			{
+				const auto snap = Host::ShaderPerf::Get();
+				if (snap.rows.empty()) {
+					ImGui::TextUnformatted("No draw calls yet.");
+					return;
+				}
+
+				ImGui::TextUnformatted("30 FPS: 33.3 ms      60 FPS: 16.7 ms      120 FPS: 8.3 ms");
+
+				constexpr ImGuiTableFlags tableFlags =
+					ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
+					ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Sortable;
+				if (!ImGui::BeginTable("shader-draw-calls", 4, tableFlags)) {
+					return;
+				}
+
+				ImGui::TableSetupColumn("Shader Type", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_DefaultSort, 1.4f);
+				ImGui::TableSetupColumn("Draw Calls", ImGuiTableColumnFlags_WidthStretch, 0.8f);
+				ImGui::TableSetupColumn("Frame Time", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+				ImGui::TableSetupColumn("Cost/Call", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+				ImGui::TableHeadersRow();
+
+				auto rows = snap.rows;
+				if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs()) {
+					if (specs->SpecsCount > 0) {
+						const ImGuiTableColumnSortSpecs& spec = specs->Specs[0];
+						const bool descending = spec.SortDirection == ImGuiSortDirection_Descending;
+						std::sort(rows.begin(), rows.end(), [&](const Host::ShaderPerf::Row& a, const Host::ShaderPerf::Row& b) {
+							int cmp = 0;
+							switch (spec.ColumnIndex) {
+							case 1: cmp = (a.drawCalls > b.drawCalls) - (a.drawCalls < b.drawCalls); break;
+							case 2: cmp = (a.frameMs > b.frameMs) - (a.frameMs < b.frameMs); break;
+							case 3: cmp = (a.costPerCallUs > b.costPerCallUs) - (a.costPerCallUs < b.costPerCallUs); break;
+							default: cmp = a.name.compare(b.name); break;
+							}
+							if (cmp == 0) cmp = a.name.compare(b.name);
+							return descending ? cmp > 0 : cmp < 0;
+						});
+					}
+				}
+
+				for (const auto& r : rows) {
+					ImGui::TableNextRow();
+					const float share = snap.totalMs > 0.0f ? r.frameMs / snap.totalMs * 100.0f : 0.0f;
+					const ImVec4 shareColor = share >= 50.0f ? ImVec4(1.0f, 0.35f, 0.30f, 1.0f) :
+											   share >= 25.0f ? ImVec4(1.0f, 0.62f, 0.20f, 1.0f) :
+											   ImVec4(0.35f, 0.90f, 0.45f, 1.0f);
+
+					ImGui::TableSetColumnIndex(0);
+					ImGui::TextUnformatted(r.name.c_str());
+					ImGui::TableSetColumnIndex(1);
+					ImGui::Text("%u", r.drawCalls);
+					ImGui::TableSetColumnIndex(2);
+					ImGui::PushStyleColor(ImGuiCol_Text, shareColor);
+					ImGui::Text("%.2f ms (%.1f%%)", r.frameMs, share);
+					ImGui::PopStyleColor();
+					ImGui::TableSetColumnIndex(3);
+					ImGui::PushStyleColor(ImGuiCol_Text, shareColor);
+					if (r.drawCalls == 0 || r.costPerCallUs <= 0.0f)
+						ImGui::TextUnformatted("0 ms");
+					else if (r.costPerCallUs >= 1000.0f)
+						ImGui::Text("%.2f ms", r.costPerCallUs / 1000.0f);
+					else
+						ImGui::Text("%.2f us", r.costPerCallUs);
+					ImGui::PopStyleColor();
+				}
+				ImGui::EndTable();
 			}
 
 			void DrawPassTable(const Perf::Snapshot& a_snapshot)
@@ -1968,6 +2044,8 @@ namespace Host
 							ImGui::Separator();
 							ImGui::Spacing();
 							DrawPassTable(snapshot);
+							ImGui::Spacing();
+							DrawShaderDrawCalls();
 							break;
 						case MenuTab::Debug:
 							DrawDebugTab();

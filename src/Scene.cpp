@@ -357,6 +357,12 @@ void Scene::CreateSobolBuffer()
 
 void Scene::Execute()
 {
+	// [remake] Do not run SceneGraph::Update / RenderGraph::Execute while the engine is tearing
+	// the game down (quitGame is set before cells and refs are destroyed).
+	if (const auto* main = RE::Main::GetSingleton(); !main || main->quitGame) {
+		return;
+	}
+
 	// Stall diagnostics: a gap between frames much larger than a normal frame shows where
 	// first-time work happens (path-tracing warm-up, cell load, pipeline creation).
 	static auto s_LastExecute = std::chrono::steady_clock::now();

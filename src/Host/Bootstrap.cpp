@@ -788,6 +788,10 @@ namespace Host::Bootstrap
 		certRenderer->PostExecution();
 
 		++g_frames;
+		// [remake] Drain D3D12 debug messages periodically; no-op when the debug layer is off.
+		if (g_frames % 60 == 0) {
+			Host::PumpDebugLayerMessages();
+		}
 		if (g_frames == 1 || g_frames == 60 || g_frames % 600 == 0) {
 			logger::info("[Host] bootstrap frames: {}", g_frames);
 		}

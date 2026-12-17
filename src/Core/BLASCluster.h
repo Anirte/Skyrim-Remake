@@ -62,7 +62,11 @@ protected:
 		MergedInstance = 1 << 6
 	};
 
-	RE::TESObjectREFR* m_Owner = nullptr; // null for orphan (no-owner) clusters; comparison key only
+	// [remake] Safe engine handle instead of a raw TESObjectREFR*: Skyrim can destroy the refr
+	// (cell unload / quit) while a TTL-retained cluster is still updated by SceneGraph workers.
+	// m_HasOwner keeps the orphan classification stable even if the handle no longer resolves.
+	RE::ObjectRefHandle m_OwnerHandle{};
+	bool m_HasOwner = false;
 
 	eastl::vector<TreeDiagReadback> m_TreeDiagReadbacks;      // [remake] TreeDiag
 	eastl::vector<std::string> m_TreeDiagReadbackKeys;        // [remake] TreeDiag
@@ -99,7 +103,14 @@ public:
 	uint32_t GetInstanceIndex() const { return m_InstanceIndex; }
 
 	// [remake][RTXMG-Diag] read-only owner accessor for one-shot transform diagnostics.
-	RE::TESObjectREFR* GetOwner() const { return m_Owner; }
+	// Resolves through the engine handle so a destroyed refr yields nullptr instead of a dangling pointer.
+	RE::TESObjectREFR* GetOwner() const
+	{
+		if (!m_OwnerHandle)
+			return nullptr;
+		auto ownerPtr = m_OwnerHandle.get();
+		return ownerPtr.get();
+	}
 protected: 
 
 	CESEAdapter::REX::EnumSet<Flags> m_Flags = Flags::None;

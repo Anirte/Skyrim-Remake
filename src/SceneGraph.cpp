@@ -31,6 +31,7 @@
 #include "Core/ParallelTriShapeWalker.h"
 #include "Pass/Raytracing/PathTracing.h"  // [remake] TreeSteady: ProbeArmed trigger
 #include "Core/Mesh/BaseMesh.h"  // [remake] TreeSteady: GeometryEntry
+#include "Remake/Terrain/HeightfieldClipmap.h"  // [remake][E4] CPU terrain occlusion for far clusters
 
 #include <algorithm>
 #include <atomic>
@@ -1985,8 +1986,9 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 			if (evictedByType[i] != 0)
 				typeSummary += std::format("{}={},", typeNames[i], evictedByType[i]).c_str();
 		}
-		logger::info("[SceneGraph] clusters: total={}, heldByTTL={}, evicted={}, clustersQueuedForRebuild={}, types={}",
-			totalClusters, heldClusters.size(), staticEvictedThisFrame, evictedClusters.size(), typeSummary);
+		logger::info("[SceneGraph] clusters: total={}, heldByTTL={}, evicted={}, clustersQueuedForRebuild={}, types={} terrainOccluded={}",
+			totalClusters, heldClusters.size(), staticEvictedThisFrame, evictedClusters.size(), typeSummary,
+			m_TerrainOccludedLastFrame.load(std::memory_order_relaxed));
 	}
 
 	CaptureWindowScene();
@@ -2168,6 +2170,55 @@ void SceneGraph::Update(nvrhi::ICommandList* commandList)
 			}
 
 			const auto pass2Start = std::chrono::steady_clock::now();
+
+			// [remake][E4] CPU coarse terrain occlusion for far static clusters: decide the
+			// publish predicate here (before Pass 2 prefix-sum), so the Instances buffer and the
+			// TLAS (TopLevelAS::Update reads the same m_NumInstances/Valid) stay in sync and
+			// UpdateInstance - Mismatch stays 0. Skipped clusters keep TTL/member state untouched.
+			{
+				uint32_t occluded = 0;
+				if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+					const auto pos = player->GetPosition();
+					const float3 eye(pos.x, pos.y, pos.z);
+					auto* clipmap = HeightfieldClipmap::GetSingleton();
+					for (auto* cluster : m_AllClusters) {
+						if (!cluster->Valid())
+							continue;
+						bool eligible = true;
+						float3 center = eye;
+						float radius = 0.0f;
+						for (auto* mesh : cluster->GetMembers()) {
+							if (!mesh || mesh->IsLandscape()) {
+								eligible = false;
+								break;
+							}
+							const auto type = mesh->GetType();
+							if (type != BaseMesh::Type::Base && type != BaseMesh::Type::Default) {
+								eligible = false;
+								break;
+							}
+							// Water is never a Base/Default static mesh in this codebase; the
+							// shared material type check below covers any water-flagged member.
+							const auto& wb = mesh->GetWorldBound();
+							center = float3(wb.center.x, wb.center.y, wb.center.z);
+							radius = std::max(radius, wb.radius);
+						}
+						if (!eligible || radius <= 0.0f || radius >= 1500.0f || !std::isfinite(radius))
+							continue;
+						const float dx = center.x - eye.x;
+						const float dy = center.y - eye.y;
+						const float dz = center.z - eye.z;
+						const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+						if (!std::isfinite(dist) || dist <= 4500.0f)
+							continue;
+						if (clipmap->IsSphereOccludedByTerrain(eye, center, radius)) {
+							cluster->SetValid(false);
+							++occluded;
+						}
+					}
+				}
+				m_TerrainOccludedLastFrame.store(occluded, std::memory_order_relaxed);
+			}
 
 			// Pass 2 (serial): prefix-sum assigns each valid cluster its mesh/instance base offsets.
 			m_NumMeshes = 0;
@@ -2599,6 +2650,8 @@ void SceneGraph::ProcessPendingMeshDestroys(uint64_t completedFence)
 
 	m_BLASManager->ProcessPendingReleases(completedFence, Renderer::GetSingleton()->GetFrameIndex());
 	ClusterManager::GetSingleton()->ProcessPendingReleases(completedFence, Renderer::GetSingleton()->GetFrameIndex());
+	// [remake] Return deferred material slots once their >=4-frame lifetime has elapsed.
+	m_MaterialManager->ProcessPendingReleases(Renderer::GetSingleton()->GetFrameIndex());
 }
 
 void SceneGraph::GetPendingMeshMemoryStats(uint32_t& outPendingCount, uint64_t& outPendingBytes) const

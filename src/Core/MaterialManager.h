@@ -64,6 +64,10 @@ public:
 	eastl::shared_ptr<MaterialBase> Get(RE::BSShaderProperty* shaderProperty);
 	void Release(uint64_t offset, size_t size);
 
+	// [remake] Drain deferred material-slot frees (>=4 frames); called once per frame from
+	// SceneGraph::ProcessPendingMeshDestroys alongside the BLAS/Cluster pending releases.
+	void ProcessPendingReleases(uint64_t currentFrame);
+
 	void Update(MaterialBase* material);
 	void Flush(nvrhi::ICommandList* commandList);
 

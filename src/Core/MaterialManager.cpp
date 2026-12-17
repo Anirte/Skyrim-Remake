@@ -90,6 +90,11 @@ void MaterialManager::Release(uint64_t offset, size_t size)
 	m_Slots.Release(offset, size);
 }
 
+void MaterialManager::ProcessPendingReleases(uint64_t currentFrame)
+{
+	m_Slots.ProcessPendingReleases(currentFrame);
+}
+
 eastl::shared_ptr<MaterialBase> MaterialManager::Get(RE::BSShaderProperty* shaderProperty)
 {
 	using Feature = RE::BSShaderMaterial::Feature;

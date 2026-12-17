@@ -24,6 +24,9 @@ public:
 
 	void Update(nvrhi::ICommandList* a_commandList, const float3& a_eye);
 
+	// [remake] CPU coarse terrain occlusion over the CPU cascade copies (read-only after Update()).
+	bool IsSphereOccludedByTerrain(const float3& a_eye, const float3& a_center, float a_radius) const;
+
 	nvrhi::IBuffer* GetCascadeBuffer(uint32_t a_cascade) const
 	{
 		return a_cascade < kCascadeCount ? m_CascadeBuffer[a_cascade] : nullptr;

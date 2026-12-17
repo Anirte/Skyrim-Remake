@@ -177,6 +177,9 @@ class SceneGraph
 	uint32_t m_NumMeshes = 0;
 	uint32_t m_NumInstances = 0;
 
+	// [remake][E4] Far static clusters skipped this frame by CPU terrain occlusion.
+	std::atomic<uint32_t> m_TerrainOccludedLastFrame{ 0 };
+
 	uint64_t m_LastMaintenanceFrame = Constants::INVALID_FRAME_INDEX;
 	uint32_t m_MaintenanceRebuildsThisFrame = 0;
 
