@@ -32,6 +32,15 @@ public:
 	// [OMM] asymptotic opacity micromap GPU baking (A/B switch for perf measurements)
 	bool enableGpuOmmBake = true;
 
+	// [Diagnostics] NVIDIA Nsight Aftermath GPU crash dumps (.nv-gpudmp + event markers).
+	bool aftermath = true;
+	// Separate switch for DXC shader debug info (-Zi -Qembed_debug) and .nvdbg saving.
+	bool aftermathShaderSymbols = false;
+	// Dump output directory; empty = "CERT_Aftermath" next to CreationEngineRaytracing.log.
+	std::wstring aftermathDumpDir;
+	// [remake] GPU VA/allocation history ring ([VaTrace] log lines + va_history_<frame>.txt).
+	bool gpuVaTrace = true;
+
 	// [Mcp] file-based remote control used by the external test tooling
 	bool mcpEnabled = true;
 	std::uint32_t mcpPollIntervalMs = 100;

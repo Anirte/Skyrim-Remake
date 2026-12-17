@@ -528,9 +528,20 @@ float ValueNoise2D(float2 p)
     return lerp(lerp(n00, n10, f.x), lerp(n01, n11, f.x), f.y);
 }
 
+// [remake][grasscover] Safe normalize: falls back on zero-length / non-finite input instead of NaN.
+float3 SafeNormalize3(float3 v, float3 fallback)
+{
+    const float len2 = dot(v, v);
+    if (!isfinite(len2) || len2 <= 1e-10f)
+        return fallback;
+    return v * rsqrt(len2);
+}
+
 // [remake][grasscover] sRGB -> Linear once (tundra palette is authored in sRGB).
 float3 TundraLinear(float3 srgb01)
 {
+    if (any(!isfinite(srgb01)))
+        srgb01 = float3(0.0f, 0.0f, 0.0f);
     return pow(max(srgb01, 0.0f), 2.2f);
 }
 
@@ -918,7 +929,8 @@ void Main(uint3 tid : SV_DispatchThreadID)
         return;
     }
     scaleXY *= lerp(1.0f, 1.14f, concave);
-    scaleZ *= slopeScaleZ * (1.0f + 0.22f * concave - (0.28f + 0.12f * macro) * convex) * SeasonParams.z;
+    const float seasonHeightMul = clamp(SeasonParams.z, 0.25f, 2.0f);
+    scaleZ *= slopeScaleZ * (1.0f + 0.22f * concave - (0.28f + 0.12f * macro) * convex) * seasonHeightMul;
 
     float openness = 1.0f;
     if (noGrassWeight > 0.18f)
@@ -938,9 +950,9 @@ void Main(uint3 tid : SV_DispatchThreadID)
 
     const float clumpAz = Hash01(clumpHash ^ 0x27d4eb2fu) * 6.2831853f;
     const float clumpLean = (Hash01(clumpHash ^ 0xc2b2ae35u) * 2.0f - 1.0f) * 0.14f;
-    const float3 groundUp = normalize(lerp(float3(0.0f, 0.0f, 1.0f), slopeNormal, 0.45f) + float3(cos(clumpAz), sin(clumpAz), 0.0f) * clumpLean);
+    const float3 groundUp = SafeNormalize3(lerp(float3(0.0f, 0.0f, 1.0f), slopeNormal, 0.45f) + float3(cos(clumpAz), sin(clumpAz), 0.0f) * clumpLean, float3(0.0f, 0.0f, 1.0f));
     float3 sideAxis = float3(cos(cellAngle), sin(cellAngle), 0.0f);
-    sideAxis = normalize(sideAxis - groundUp * dot(sideAxis, groundUp));
+    sideAxis = SafeNormalize3(sideAxis - groundUp * dot(sideAxis, groundUp), float3(1.0f, 0.0f, 0.0f));
     const float3 fwdAxis = cross(sideAxis, groundUp);
 
     // Smooth continuous wind via shear on the vertical Z axis + honest PrevTransform for NRD ReBLUR.
@@ -956,15 +968,15 @@ void Main(uint3 tid : SV_DispatchThreadID)
     const float prevBend = bends.y;
     const float2 prevWindDir = PrevWindDir.xy;
 
-    const float3 windUp = normalize(groundUp + float3(windDir * bend, 0.0f));
-    const float3 flatTarget = normalize(float3(trampleDir.x, trampleDir.y, 0.16f));
-    float3 finalUp = normalize(lerp(windUp, flatTarget, trampleAmt * 0.92f));
+    const float3 windUp = SafeNormalize3(groundUp + float3(windDir * bend, 0.0f), groundUp);
+    const float3 flatTarget = SafeNormalize3(float3(trampleDir.x, trampleDir.y, 0.16f), float3(0.0f, 0.0f, 1.0f));
+    float3 finalUp = SafeNormalize3(lerp(windUp, flatTarget, trampleAmt * 0.92f), groundUp);
     // [remake][grasscover] Winter: slight snow/wind lean, never buried under the terrain.
     const float winterFlatten = saturate(SeasonParams.y);
     if (winterFlatten > 0.001f)
     {
-        const float3 winterUp = normalize(groundUp + float3(windDir * (0.14f * winterFlatten), -0.10f * winterFlatten));
-        finalUp = normalize(lerp(finalUp, winterUp, 0.65f * winterFlatten));
+        const float3 winterUp = SafeNormalize3(groundUp + float3(windDir * (0.14f * winterFlatten), -0.10f * winterFlatten), groundUp);
+        finalUp = SafeNormalize3(lerp(finalUp, winterUp, 0.65f * winterFlatten), groundUp);
         scaleZ *= 1.0f - 0.22f * winterFlatten;
     }
     const float squashZ = lerp(1.0f, 0.38f, trampleAmt);
@@ -972,10 +984,16 @@ void Main(uint3 tid : SV_DispatchThreadID)
     float2 prevTrampleDir;
     float prevTrampleAmt;
     EvalTrample(hitPos, cellAngle, PrevTrampleActors, TrampleActorCount, prevTrampleDir, prevTrampleAmt);
-    const float3 prevWindUp = normalize(groundUp + float3(prevWindDir * prevBend, 0.0f));
-    const float3 prevFlatTarget = normalize(float3(prevTrampleDir.x, prevTrampleDir.y, 0.16f));
-    const float3 prevFinalUp = normalize(lerp(prevWindUp, prevFlatTarget, prevTrampleAmt * 0.92f));
+    const float3 prevWindUp = SafeNormalize3(groundUp + float3(prevWindDir * prevBend, 0.0f), groundUp);
+    const float3 prevFlatTarget = SafeNormalize3(float3(prevTrampleDir.x, prevTrampleDir.y, 0.16f), float3(0.0f, 0.0f, 1.0f));
+    const float3 prevFinalUp = SafeNormalize3(lerp(prevWindUp, prevFlatTarget, prevTrampleAmt * 0.92f), groundUp);
     const float prevSquashZ = lerp(1.0f, 0.38f, prevTrampleAmt);
+    // [remake] Reject non-finite or degenerate transforms instead of emitting NaN instance matrices.
+    if (!isfinite(scaleXY) || !isfinite(scaleZ) || scaleXY <= 0.0f || scaleZ <= 0.0f)
+    {
+        WriteRejected(slot);
+        return;
+    }
 
     const float3 axisX = sideAxis * scaleXY;
     const float3 axisY = fwdAxis * scaleXY;

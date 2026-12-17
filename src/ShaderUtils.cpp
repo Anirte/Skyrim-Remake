@@ -4,6 +4,7 @@
 #include <shlwapi.h>
 
 #include "ShaderCache.h"
+#include "DeveloperSettings.h"
 
 namespace ShaderUtils
 {
@@ -199,6 +200,11 @@ namespace ShaderUtils
 		// shader-library size. Keep it for development builds only.
 		args.insert(args.end(), { L"-Zi", L"-Zss", L"-Qembed_debug" });
 #endif
+		// [remake] Aftermath shader symbols: embed DXIL debug info so Nsight Aftermath can map
+		// GPU crashes back to HLSL lines (DX12 only).
+		if (DeveloperSettings::Get().aftermathShaderSymbols && !Renderer::GetSingleton()->IsVulkan()) {
+			args.insert(args.end(), { L"-Zi", L"-Zss", L"-Qembed_debug" });
+		}
 
 		winrt::com_ptr<IDxcCompilerArgs> compilerArgs;
 		dxc->DxcCreateInstance(CLSID_DxcCompilerArgs, IID_PPV_ARGS(&compilerArgs));
@@ -291,6 +297,10 @@ namespace ShaderUtils
 		// shader-library size. Keep it for development builds only.
 		args.insert(args.end(), { L"-Zi", L"-Zss", L"-Qembed_debug" });
 #endif
+		// [remake] Aftermath shader symbols: embed DXIL debug info for .nvdbg generation.
+		if (DeveloperSettings::Get().aftermathShaderSymbols && !Renderer::GetSingleton()->IsVulkan()) {
+			args.insert(args.end(), { L"-Zi", L"-Zss", L"-Qembed_debug" });
+		}
 
 		winrt::com_ptr<IDxcCompilerArgs> compilerArgs;
 		dxc->DxcCreateInstance(CLSID_DxcCompilerArgs, IID_PPV_ARGS(&compilerArgs));

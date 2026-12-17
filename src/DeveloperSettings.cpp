@@ -75,6 +75,23 @@ void DeveloperSettings::Load()
 
 	enableGpuOmmBake = getInt(L"OMM", L"EnableGpuOmmBake", 1) != 0;
 
+	aftermath = getInt(L"Diagnostics", L"Aftermath", 1) != 0;
+	aftermathShaderSymbols = getInt(L"Diagnostics", L"AftermathShaderSymbols", 0) != 0;
+	gpuVaTrace = getInt(L"Diagnostics", L"GpuVaTrace", 1) != 0;
+	{
+		wchar_t buffer[1024]{};
+		::GetPrivateProfileStringW(L"Diagnostics", L"AftermathDumpDir", L"", buffer, static_cast<DWORD>(1024), path);
+		std::wstring value(buffer);
+		while (!value.empty() && (value.front() == L' ' || value.front() == L'\t' || value.front() == L'"'))
+			value.erase(value.begin());
+		while (!value.empty() && (value.back() == L' ' || value.back() == L'\t' || value.back() == L'"'))
+			value.pop_back();
+		aftermathDumpDir = value;
+	}
+	logger::info("[DeveloperSettings] [Diagnostics] Aftermath={} AftermathShaderSymbols={} GpuVaTrace={} AftermathDumpDir='{}'",
+		aftermath, aftermathShaderSymbols, gpuVaTrace,
+		aftermathDumpDir.empty() ? std::string("<default: SKSE/CERT_Aftermath>") : stl::utf16_to_utf8(aftermathDumpDir).value_or("<unicode error>"));
+
 	mcpEnabled = getInt(L"Mcp", L"Enabled", 1) != 0;
 	mcpPollIntervalMs = getInt(L"Mcp", L"PollIntervalMs", 100);
 	mcpAutoAnswerSurvival = getInt(L"Mcp", L"AutoAnswerSurvival", 1) != 0;

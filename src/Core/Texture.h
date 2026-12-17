@@ -22,15 +22,13 @@ struct Texture
 	uint16_t GetDescriptorIndex() const
 	{
 		auto locked = texture.lock();
-
-		if (locked)
-			return static_cast<uint16_t>(locked->Get());
-
-		// [remake] guard against a null defaultTexture: return the invalid index instead of dereferencing
-		if (defaultTexture != nullptr)
-			return static_cast<uint16_t>(defaultTexture->Get());
-
-		return UINT16_MAX;
+		const DescriptorIndex index = locked ? locked->Get()
+			: (defaultTexture != nullptr ? defaultTexture->Get() : -1);
+		// [remake] Never truncate an invalid/out-of-range descriptor index (e.g. -1 from a moved-from
+		// handle) to a bogus slot: return the explicit invalid sentinel instead.
+		if (index < 0 || index >= static_cast<DescriptorIndex>(UINT16_MAX))
+			return UINT16_MAX;
+		return static_cast<uint16_t>(index);
 	}
 
 	float GetLODBias() const

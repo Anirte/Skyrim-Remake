@@ -497,22 +497,39 @@ void GrassCoverSpawner::BuildTemplates(nvrhi::ICommandList* a_commandList)
 		a_commandList->writeBuffer(indexBuffer, geo.indices.data(), geo.indices.size() * sizeof(uint16_t));
 
 		// Descriptor slots: the shading path reads these buffers through the bindless tables.
-		auto vertexHandle = sceneGraph->GetVertexDescriptors()->m_DescriptorTable->CreateDescriptorHandle(
+		auto* vertexTable = sceneGraph->GetVertexDescriptors()->m_DescriptorTable.get();
+		auto* triangleTable = sceneGraph->GetTriangleDescriptors()->m_DescriptorTable.get();
+		auto vertexHandle = vertexTable->CreateDescriptorHandle(
 			nvrhi::BindingSetItem::RawBuffer_SRV(0, vertexBuffer));
-		auto indexHandle = sceneGraph->GetTriangleDescriptors()->m_DescriptorTable->CreateDescriptorHandle(
+		auto indexHandle = triangleTable->CreateDescriptorHandle(
 			nvrhi::BindingSetItem::RawBuffer_SRV(0, indexBuffer));
-		if (!vertexHandle.IsValid() || !indexHandle.IsValid())
+		if (!vertexHandle.IsValid() || !indexHandle.IsValid()) {
+			logger::error("[grasscover] template {}: failed to allocate descriptor slots (vertex={}, index={})",
+				t, vertexHandle.Get(), indexHandle.Get());
 			return;
+		}
+		// [remake] Read the indices BEFORE moving the handles into the member arrays: reading a
+		// moved-from DescriptorHandle returns -1, which truncated to uint16_t as 65535.
+		const DescriptorIndex vertexSlot = vertexHandle.Get();
+		const DescriptorIndex indexSlot = indexHandle.Get();
+		if (vertexSlot < 0 || indexSlot < 0 ||
+			vertexSlot >= UINT16_MAX || indexSlot >= UINT16_MAX ||
+			static_cast<uint32_t>(vertexSlot) >= vertexTable->GetCapacity() ||
+			static_cast<uint32_t>(indexSlot) >= triangleTable->GetCapacity()) {
+			logger::error("[grasscover] template {}: invalid descriptor slot vertex={} (cap {}) index={} (cap {})",
+				t, vertexSlot, vertexTable->GetCapacity(), indexSlot, triangleTable->GetCapacity());
+			return;
+		}
 
-		device->writeDescriptorTable(sceneGraph->GetVertexDescriptors()->m_DescriptorTable->GetDescriptorTable(),
-			nvrhi::BindingSetItem::RawBuffer_SRV(vertexHandle.Get(), vertexBuffer));
-		device->writeDescriptorTable(sceneGraph->GetTriangleDescriptors()->m_DescriptorTable->GetDescriptorTable(),
-			nvrhi::BindingSetItem::RawBuffer_SRV(indexHandle.Get(), indexBuffer));
+		device->writeDescriptorTable(vertexTable->GetDescriptorTable(),
+			nvrhi::BindingSetItem::RawBuffer_SRV(vertexSlot, vertexBuffer));
+		device->writeDescriptorTable(triangleTable->GetDescriptorTable(),
+			nvrhi::BindingSetItem::RawBuffer_SRV(indexSlot, indexBuffer));
 
 		m_TemplateVertexBuffers[t] = vertexBuffer;
 		m_TemplateIndexBuffers[t] = indexBuffer;
-		m_TemplateVertexSlot[t] = vertexHandle.Get();
-		m_TemplateIndexSlot[t] = indexHandle.Get();
+		m_TemplateVertexSlot[t] = static_cast<uint32_t>(vertexSlot);
+		m_TemplateIndexSlot[t] = static_cast<uint32_t>(indexSlot);
 		m_TemplateVertexHandles[t] = std::move(vertexHandle);
 		m_TemplateIndexHandles[t] = std::move(indexHandle);
 
@@ -559,8 +576,8 @@ void GrassCoverSpawner::BuildTemplates(nvrhi::ICommandList* a_commandList)
 		meshManager->WritePropertiesData(meshIndex, props);
 
 		MeshData meshData(
-			static_cast<uint16_t>(indexHandle.Get()),
-			static_cast<uint16_t>(vertexHandle.Get()),
+			static_cast<uint16_t>(indexSlot),
+			static_cast<uint16_t>(vertexSlot),
 			vertexDesc,
 			static_cast<uint16_t>(geo.vertexCount),
 			static_cast<uint16_t>(geo.triangleCount),

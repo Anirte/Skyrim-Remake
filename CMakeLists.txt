@@ -151,10 +151,39 @@ target_link_libraries(${PROJECT_NAME} PRIVATE meshoptimizer)
 # [remake] Camera-centred TESObjectLAND heightfield extraction for future terrain-aware GPU passes.
 target_sources("${PROJECT_NAME}" PRIVATE "src/Remake/Terrain/HeightfieldClipmap.cpp")
 
+# [remake] Git revision baked into the binary for Aftermath crash dump descriptions.
+execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE CERT_GIT_HEAD OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+execute_process(COMMAND git status --porcelain WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    OUTPUT_VARIABLE CERT_GIT_STATUS OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT CERT_GIT_HEAD)
+    set(CERT_GIT_HEAD "unknown")
+endif()
+if(CERT_GIT_STATUS STREQUAL "")
+    set(CERT_GIT_DIRTY 0)
+else()
+    set(CERT_GIT_DIRTY 1)
+endif()
+
+# [remake] NVIDIA Nsight Aftermath SDK (headers + runtime DLL copied next to the plugin).
+set(AFTERMATH_SDK_DIR "${CMAKE_SOURCE_DIR}/extern/Aftermath" CACHE PATH "Nsight Aftermath SDK root")
+if(EXISTS "${AFTERMATH_SDK_DIR}/include/GFSDK_Aftermath.h")
+    message(STATUS "Aftermath SDK: ${AFTERMATH_SDK_DIR}")
+    target_include_directories(${PROJECT_NAME} PRIVATE "${AFTERMATH_SDK_DIR}/include")
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${AFTERMATH_SDK_DIR}/lib/x64/GFSDK_Aftermath_Lib.x64.dll"
+            $<TARGET_FILE_DIR:${PROJECT_NAME}>)
+else()
+    message(WARNING "Aftermath SDK not found at ${AFTERMATH_SDK_DIR}; AftermathCrashDump.cpp will fail to compile")
+endif()
+
 target_compile_definitions(
     ${PROJECT_NAME}
     PRIVATE 
     CERT_EXPORTS
+    CERT_GIT_HEAD=\"${CERT_GIT_HEAD}\"
+    CERT_GIT_DIRTY=${CERT_GIT_DIRTY}
     PLUGIN_FOLDER_W=L\"Data/${ScriptExtenderName}/Plugins\"
     PLUGIN_FOLDER=\"Data/${ScriptExtenderName}/Plugins\"
 )

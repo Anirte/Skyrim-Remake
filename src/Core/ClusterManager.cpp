@@ -1,9 +1,12 @@
 #include "Core/ClusterManager.h"
 #include "Renderer.h"
+#include "Utils/GpuVaTrace.h"
+#include "Utils/AftermathCrashDump.h"
 
 #include <meshoptimizer.h>
 #include <DirectXPackedVector.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 ClusterManager* ClusterManager::GetSingleton()
@@ -377,6 +380,25 @@ void ClusterManager::Flush(nvrhi::ICommandList* commandList)
 		it->clasSizesReadbackBuf = nullptr;
 		it->clasScratchBuf = nullptr;
 		it->blasScratchBuf = nullptr;
+		// [remake] VA history: close the batch output buffer entries on completion.
+		{
+			char clasKey[64]{};
+			char blasKey[64]{};
+			std::snprintf(clasKey, sizeof(clasKey), "Cluster.ClasOut@%llu", static_cast<unsigned long long>(it->frameIndex));
+			std::snprintf(blasKey, sizeof(blasKey), "Cluster.BlasOut@%llu", static_cast<unsigned long long>(it->frameIndex));
+			const uint64_t clasId = GpuVaTrace::StableId(clasKey);
+			const uint64_t blasId = GpuVaTrace::StableId(blasKey);
+			if (it->clasOutBuf) {
+				GpuVaTrace::Record(GpuVaTrace::Event::Retire, GpuVaTrace::Kind::ClusterBatch, clasId,
+					GpuVaTrace::CurrentGeneration(clasId), "RTXMG ClasOut complete",
+					it->clasOutBuf->getGpuVirtualAddress(), it->clasOutBuf->getDesc().byteSize);
+			}
+			if (it->blasOutBuf) {
+				GpuVaTrace::Record(GpuVaTrace::Event::Retire, GpuVaTrace::Kind::ClusterBatch, blasId,
+					GpuVaTrace::CurrentGeneration(blasId), "RTXMG BlasOut complete",
+					it->blasOutBuf->getGpuVirtualAddress(), it->blasOutBuf->getDesc().byteSize);
+			}
+		}
 		m_CompletedStorage.push_back(std::move(*it));
 		it = m_InFlight.erase(it);
 	}
@@ -536,6 +558,30 @@ void ClusterManager::Flush(nvrhi::ICommandList* commandList)
 		logger::error("[RTXMG] Flush: buffer creation failed for batch (numClas={} numBlas={}, clasOut={} blasOut={}); skipping batch",
 			numClas, numBlas, bool(batch.clasOutBuf), bool(batch.blasOutBuf));
 		return;
+	}
+
+	// [remake] VA history: record the batch output buffer VAs/sizes with the mesh ids they build.
+	{
+		char clasKey[64]{};
+		char blasKey[64]{};
+		char clasName[GpuVaTrace::kNameChars]{};
+		char blasName[GpuVaTrace::kNameChars]{};
+		const uint32_t m0 = numBlas > 0 ? blases[0].meshID : 0u;
+		const uint32_t m1 = numBlas > 1 ? blases[1].meshID : 0u;
+		std::snprintf(clasKey, sizeof(clasKey), "Cluster.ClasOut@%llu", static_cast<unsigned long long>(batch.frameIndex));
+		std::snprintf(blasKey, sizeof(blasKey), "Cluster.BlasOut@%llu", static_cast<unsigned long long>(batch.frameIndex));
+		std::snprintf(clasName, sizeof(clasName), "RTXMG ClasOut meshes=%u m0=%u m1=%u", numBlas, m0, m1);
+		std::snprintf(blasName, sizeof(blasName), "RTXMG BlasOut meshes=%u m0=%u m1=%u", numBlas, m0, m1);
+		const uint64_t clasId = GpuVaTrace::StableId(clasKey);
+		const uint64_t blasId = GpuVaTrace::StableId(blasKey);
+		AftermathCrashDump::UpdateResourceInfo(batch.clasOutBuf.Get());
+		AftermathCrashDump::UpdateResourceInfo(batch.blasOutBuf.Get());
+		GpuVaTrace::Record(GpuVaTrace::Event::Create, GpuVaTrace::Kind::ClusterBatch, clasId,
+			GpuVaTrace::NextGeneration(clasId), clasName,
+			batch.clasOutBuf->getGpuVirtualAddress(), batch.clasOutBuf->getDesc().byteSize);
+		GpuVaTrace::Record(GpuVaTrace::Event::Create, GpuVaTrace::Kind::ClusterBatch, blasId,
+			GpuVaTrace::NextGeneration(blasId), blasName,
+			batch.blasOutBuf->getGpuVirtualAddress(), batch.blasOutBuf->getDesc().byteSize);
 	}
 
 	const uint64_t vBase = batch.vertexBuf->getGpuVirtualAddress();
@@ -777,6 +823,29 @@ void ClusterManager::RegisterGrassMesh(
 	group.blasAddrsBuf = makeBuf(sizeof(uint64_t), "RTXMG Grass BlasAddrs", true, false, sizeof(uint64_t));
 	group.blasSizesBuf = makeBuf(sizeof(uint32_t), "RTXMG Grass BlasSizes", true, false, sizeof(uint32_t));
 	group.blasOutBuf = makeBuf(blasSizes.resultMaxSizeInBytes, "RTXMG Grass BlasOut", true, true);
+	// [remake] VA history: record the persistent grass cluster output buffers for this mesh.
+	{
+		char key[64]{};
+		char name[GpuVaTrace::kNameChars]{};
+		std::snprintf(key, sizeof(key), "Cluster.GrassClasOut@%u", meshID);
+		std::snprintf(name, sizeof(name), "RTXMG Grass ClasOut mesh=%u", meshID);
+		const uint64_t id = GpuVaTrace::StableId(key);
+		if (group.clasOutBuf) {
+			AftermathCrashDump::UpdateResourceInfo(group.clasOutBuf.Get());
+			GpuVaTrace::Record(GpuVaTrace::Event::Create, GpuVaTrace::Kind::ClusterBatch, id,
+				GpuVaTrace::NextGeneration(id), name,
+				group.clasOutBuf->getGpuVirtualAddress(), group.clasOutBuf->getDesc().byteSize);
+		}
+		std::snprintf(key, sizeof(key), "Cluster.GrassBlasOut@%u", meshID);
+		std::snprintf(name, sizeof(name), "RTXMG Grass BlasOut mesh=%u", meshID);
+		const uint64_t id2 = GpuVaTrace::StableId(key);
+		if (group.blasOutBuf) {
+			AftermathCrashDump::UpdateResourceInfo(group.blasOutBuf.Get());
+			GpuVaTrace::Record(GpuVaTrace::Event::Create, GpuVaTrace::Kind::ClusterBatch, id2,
+				GpuVaTrace::NextGeneration(id2), name,
+				group.blasOutBuf->getGpuVirtualAddress(), group.blasOutBuf->getDesc().byteSize);
+		}
+	}
 	{
 		nvrhi::BufferDesc rd{};
 		rd.byteSize = sizeof(uint64_t);

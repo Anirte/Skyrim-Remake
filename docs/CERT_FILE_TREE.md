@@ -87,7 +87,7 @@
 - **`shaders/weather/`** — `LocalWeather.hlsli`, `LocalWeather.json`, `LocalWind.hlsli`
 ## `docs/` — 9 файлов, 1 папка с файлами
 
-- **`docs/`** — `3691016.3691063.pdf`, `Base Fixes.md`, `CERT_FILE_TREE.md`, `CLUSTERBLAS_TDR_BUG_REPORT.md`, `GEOMETRY_VOXEL_NANITE_PLAN.md`, `REMAKE.md`, `RTXMG_TERRAIN_HOLE_BUG.md`, `TECH-2026.md`, `WEATHER_SYSTEM_PLAN.md`
+- **`docs/`** — `3691016.3691063.pdf`, `Base Fixes.md`, `CERT_FILE_TREE.md`, `GEOMETRY_VOXEL_NANITE_PLAN.md`, `REMAKE.md`, `TECH-2026.md`, `WEATHER_SYSTEM_PLAN.md`
 ## `extern/` — 8455 файлов, 462 папки с файлами
 
 - **`extern/CommonLibF4/`** — `.clang-format`, `.clang-tidy`, `.editorconfig`, `.git`, `.gitattributes`, `.gitignore`, `.gitmodules`, `EXCEPTIONS`, `LICENSE`, `README.md`, `xmake.lua`

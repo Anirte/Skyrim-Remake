@@ -19,6 +19,12 @@ namespace GpuBreadcrumbs
 {
 	// slot 0/1 = last marker + frame, slots 2.. = rolling history (raw, frame) pairs.
 	static constexpr uint32_t kRingSlots = 30;
+	// [remake] Fixed buffer layout: 2 header words + 2 words per ring slot. The old buffer size
+	// (kRingSlots * 2 words) was 2 words short, so the last ring slot wrote indices 60/61 out of bounds.
+	static constexpr uint32_t kHeaderWords = 2;
+	static constexpr uint32_t kRingWords = kRingSlots * 2u;
+	static constexpr uint32_t kTotalWords = kHeaderWords + kRingWords;
+	static_assert(kTotalWords == 62u, "GpuBreadcrumbs buffer layout changed");
 
 	struct State
 	{
@@ -92,7 +98,7 @@ namespace GpuBreadcrumbs
 		heap.Type = D3D12_HEAP_TYPE_READBACK;
 		D3D12_RESOURCE_DESC desc{};
 		desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		desc.Width = GpuBreadcrumbs::kRingSlots * 2u * sizeof(uint32_t);
+		desc.Width = GpuBreadcrumbs::kTotalWords * sizeof(uint32_t);
 		desc.Height = 1;
 		desc.DepthOrArraySize = 1;
 		desc.MipLevels = 1;
@@ -113,7 +119,7 @@ namespace GpuBreadcrumbs
 		s.readback = resource;
 		s.gpuVA = resource->GetGPUVirtualAddress();
 		s.mapped = static_cast<volatile uint32_t*>(mapped);
-		for (uint32_t i = 0; i < GpuBreadcrumbs::kRingSlots * 2u; ++i)
+		for (uint32_t i = 0; i < GpuBreadcrumbs::kTotalWords; ++i)
 			s.mapped[i] = 0;
 	}
 
@@ -137,7 +143,10 @@ namespace GpuBreadcrumbs
 		const uint32_t frame = static_cast<uint32_t>(FrameCounter().load(std::memory_order_relaxed));
 		const uint32_t raw = (a_id << 1) | (a_isEnd ? 1u : 0u);
 		const uint32_t k = s.ring.fetch_add(1, std::memory_order_relaxed);
-		const uint32_t ringSlot = 2u + 2u * (k % kRingSlots);
+		const uint32_t ringSlot = kHeaderWords + 2u * (k % kRingSlots);
+		static_assert(kHeaderWords + 2u * (kRingSlots - 1u) + 1u == kTotalWords - 1u, "ring slot must fit the buffer");
+		if (ringSlot + 1u >= kTotalWords)
+			return; // [remake] unreachable by the static_assert above; hard guard against OOB writes
 
 		D3D12_WRITEBUFFERIMMEDIATE_PARAMETER params[4];
 		params[0].Dest = s.gpuVA;
@@ -205,11 +214,14 @@ namespace GpuBreadcrumbs
 		out.clear();
 		if (!s.mapped)
 			return;
+		maxCount = maxCount < kRingSlots ? maxCount : kRingSlots;
 		const uint32_t head = s.ring.load(std::memory_order_relaxed);
 		const uint32_t count = head < maxCount ? head : maxCount;
 		for (uint32_t i = 0; i < count; ++i) {
 			const uint32_t k = head - count + i;
-			const uint32_t slot = 2u + 2u * (k % kRingSlots);
+			const uint32_t slot = kHeaderWords + 2u * (k % kRingSlots);
+			if (slot + 1u >= kTotalWords)
+				continue;
 			MarkerStatus st{};
 			st.raw = s.mapped[slot];
 			st.frame = s.mapped[slot + 1u];
@@ -226,7 +238,7 @@ namespace GpuBreadcrumbs
 		MarkerStatus out{};
 		if (s.mapped) {
 			out.raw = s.mapped[0];
-			out.frame = s.mapped[1];
+			out.frame = s.mapped[kHeaderWords > 1u ? 1u : 0u];
 			out.id = out.raw >> 1;
 			out.isEnd = (out.raw & 1u) != 0;
 			if (out.id)

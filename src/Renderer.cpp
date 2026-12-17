@@ -784,7 +784,10 @@ uint64_t Renderer::SubmitCommandList(nvrhi::ICommandList* commandList)
 
 	std::scoped_lock lock(m_ExecutionMutex);
 	SubmissionQueueLock queueLock(m_VulkanInteropDevice.get());
+	const uint64_t submittedFrame = m_FrameIndex;
 	m_LastSubmittedInstance = GetDevice()->executeCommandList(commandList, nvrhi::CommandQueue::Graphics);
+	// [remake] Diagnostics: remember which submission fence belongs to this frame.
+	m_SubmittedFenceHistory[static_cast<size_t>(submittedFrame % m_SubmittedFenceHistory.size())] = { submittedFrame, m_LastSubmittedInstance };
 	return m_LastSubmittedInstance;
 }
 

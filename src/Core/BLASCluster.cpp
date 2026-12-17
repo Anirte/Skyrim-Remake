@@ -332,6 +332,26 @@ uint32_t BLASCluster::Update()
 		return 0;
 	}
 	const auto updateStart = std::chrono::steady_clock::now();
+	const bool diag = m_Name.find("FF00133D") != std::string::npos;
+	if (diag && m_DirtyFlags != DirtyFlags::None) {
+		logger::warn("[BlasDiag] Update name='{}' frame={} dirty(mesh={} vis={} alpha={} vtx={} skin={} xform={}) members={} res=#{} va=0x{:X} size={}",
+			m_Name.c_str(), Scene::GetSingleton()->GetSceneGraph() && Renderer::GetSingleton() ? Renderer::GetSingleton()->GetFrameIndex() : 0,
+			m_DirtyFlags.any(DirtyFlags::Mesh) ? 1 : 0, m_DirtyFlags.any(DirtyFlags::Visibility) ? 1 : 0,
+			m_DirtyFlags.any(DirtyFlags::Alpha) ? 1 : 0, m_DirtyFlags.any(DirtyFlags::Vertex) ? 1 : 0,
+			m_DirtyFlags.any(DirtyFlags::Skin) ? 1 : 0, m_DirtyFlags.any(DirtyFlags::Transform) ? 1 : 0,
+			m_Members.size(), m_BLASResource ? m_BLASResource->m_InstanceId : 0,
+			(m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getDeviceAddress() : 0,
+			(m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getBufferSize() : 0);
+		if (m_Members.size() > 0) {
+			for (size_t mi = 0; mi < m_Members.size() && mi < 6; ++mi) {
+				const auto* mm = m_Members[mi];
+				if (!mm) { logger::warn("[BlasDiag]   member[{}]=null", mi); continue; }
+				logger::warn("[BlasDiag]   member[{}]='{}' type={} hidden={} destroy={} entries={}",
+					mi, mm->GetName().c_str(), static_cast<uint32_t>(mm->GetType()), mm->IsHidden() ? 1 : 0,
+					mm->IsMarkedForDestruction() ? 1 : 0, mm->GetGeometryEntries().size());
+			}
+		}
+	}
 	UpdateTransform();
 	const float transformMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - updateStart).count();
 	uint32_t diagEntries = 0;
@@ -545,8 +565,29 @@ uint32_t BLASCluster::Update()
 
 			key.ComputeHash();
 
+			const uint64_t diagOldInst = m_BLASResource ? m_BLASResource->m_InstanceId : 0;
+			const uint64_t diagOldVA = (m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getDeviceAddress() : 0;
+			const uint64_t diagOldSize = (m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getBufferSize() : 0;
+			const bool diagOldShared = m_BLASResource && m_BLASResource->m_IsShared;
 			auto buildFlags = MakeDesc(BuildMode::Rebuild).buildFlags;
+			// [remake] Replacing a dedicated (updatable/skinned) BLAS with a shared one must retire the
+			// old handle behind the GPU fence: in-flight TLAS slots can still reference its VA.
+			DeferReleaseDedicatedBLAS();
 			m_BLASResource = blasManager->GetOrCreateSharedBLAS(key, sharedDescs, buildFlags, bufferRefs, m_Name);
+			if (diag) {
+				logger::warn("[BlasDiag] shared LOOKUP name='{}' key=0x{:X} baseForm={:08X} keyGeoms={} sharedDescs={} oldRes=#{} oldShared={} oldVA=0x{:X} oldSize={} newRes=#{} newVA=0x{:X} newSize={} sameRes={}",
+					m_Name.c_str(), key.hash, key.baseFormID, key.geometries.size(), sharedDescs.size(),
+					diagOldInst, diagOldShared ? 1 : 0, diagOldVA, diagOldSize, m_BLASResource ? m_BLASResource->m_InstanceId : 0,
+					(m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getDeviceAddress() : 0,
+					(m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getBufferSize() : 0,
+					diagOldInst == (m_BLASResource ? m_BLASResource->m_InstanceId : 0) ? 1 : 0);
+				for (size_t i = 0; i < key.geometries.size(); ++i) {
+					const auto& g = key.geometries[i];
+					logger::warn("[BlasDiag]   keyGeom[{}] idxBuf={} idxCount={} vtxBuf={} vtxCount={} stride={} flags=0x{:X} rel={} omm=0x{:X}",
+						i, g.nativeIndexBuffer, g.indexCount, g.nativeVertexBuffer, g.vertexCount, g.vertexStride,
+						g.geometryFlags, g.hasRelativeTransform ? 1 : 0, g.ommHash);
+				}
+			}
 
 			m_BLAS = m_BLASResource->m_BLAS;
 			m_GeometryDescs = m_BLASResource->m_GeometryDescs;
@@ -640,6 +681,23 @@ void BLASCluster::AppendInstanceDescs(eastl::vector<nvrhi::rt::InstanceDesc>& ou
 		}
 		return;
 	}
+	if (m_Name.find("FF00133D") != std::string::npos) {
+		const uint64_t va = blas->getDeviceAddress();
+		static uint64_t s_lastDiagVA = 0;
+		static uint64_t s_lastDiagFrame = 0;
+		const uint64_t frame = Renderer::GetSingleton() ? Renderer::GetSingleton()->GetFrameIndex() : 0;
+		if (va != s_lastDiagVA || frame != s_lastDiagFrame) {
+			logger::warn("[BlasDiag] TLAS APPEND name='{}' frame={} instanceIndex={} blasVA=0x{:X} res=#{} sameAsPrev={} fence={}",
+				m_Name.c_str(), frame, m_InstanceIndex, va, m_BLASResource ? m_BLASResource->m_InstanceId : 0,
+				va == s_lastDiagVA ? 1 : 0,
+				Renderer::GetSingleton() ? Renderer::GetSingleton()->GetLastSubmittedFence() : 0);
+			s_lastDiagVA = va;
+			s_lastDiagFrame = frame;
+		}
+	}
+	// [remake] Diagnostics: remember the last frame this BLAS was published into a TLAS instance.
+	if (m_BLASResource && Renderer::GetSingleton())
+		m_BLASResource->m_LastTlasFrame = Renderer::GetSingleton()->GetFrameIndex();
 	outDescs.push_back(MakeInstanceDesc());
 }
 
@@ -712,8 +770,15 @@ void BLASCluster::PromoteToDynamic(SceneGraph* sceneGraph)
 	auto* blasManager = sceneGraph->GetBLASManager().get();
 	auto buildFlags = MakeDesc(BuildMode::Rebuild).buildFlags;
 
+	const bool diag = m_Name.find("FF00133D") != std::string::npos;
+	const uint64_t diagOldInst = m_BLASResource ? m_BLASResource->m_InstanceId : 0;
+	const uint64_t diagOldVA = (m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getDeviceAddress() : 0;
 	DeferReleaseDedicatedBLAS();  // [remake] release the replaced dedicated BLAS behind the GPU fence
 	m_BLASResource = blasManager->CreateDedicatedBLAS(m_GeometryDescs, buildFlags, bufferRefs, m_Name);
+	if (diag) {
+		logger::warn("[BlasDiag] PromoteToDynamic name='{}' oldRes=#{} oldVA=0x{:X} newRes=#{} geoms={}",
+			m_Name.c_str(), diagOldInst, diagOldVA, m_BLASResource ? m_BLASResource->m_InstanceId : 0, m_GeometryDescs.size());
+	}
 
 	m_BLAS = m_BLASResource->m_BLAS;
 	m_UpdateCount = 0;
@@ -918,8 +983,22 @@ bool BLASCluster::BuildUpdate(SceneGraph* sceneGraph, bool allowDefer)
 
 	auto* blasManager = sceneGraph->GetBLASManager().get();
 	const auto buildResStart = std::chrono::steady_clock::now();
+	const uint64_t diagPreVA = (m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getDeviceAddress() : 0;
 	blasManager->BuildResource(m_BLASResource, buildMode == BuildMode::Rebuild);
 	buildResourceMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - buildResStart).count();
+	if (m_Name.find("FF00133D") != std::string::npos) {
+		uint64_t diagTris = 0;
+		for (const auto& gd : m_GeometryDescs) {
+			if (gd.geometryType == nvrhi::rt::GeometryType::Triangles)
+				diagTris += gd.geometryData.triangles.indexCount / 3u;
+		}
+		logger::warn("[BlasDiag] BuildUpdate name='{}' frame={} mode={} res=#{} shared={} preVA=0x{:X} postVA=0x{:X} size={} geoms={} tris={} ms={:.1f}",
+			m_Name.c_str(), frameIndex, buildMode == BuildMode::Rebuild ? "Rebuild" : "Update",
+			m_BLASResource ? m_BLASResource->m_InstanceId : 0, (m_BLASResource && m_BLASResource->m_IsShared) ? 1 : 0,
+			diagPreVA, (m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getDeviceAddress() : 0,
+			(m_BLASResource && m_BLASResource->m_BLAS) ? m_BLASResource->m_BLAS->getBufferSize() : 0,
+			m_GeometryDescs.size(), diagTris, buildResourceMs);
+	}
 	m_BLAS = m_BLASResource->m_BLAS;
 
 	m_DirtyFlags.reset();

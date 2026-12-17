@@ -1,14 +1,49 @@
 #include "Core/BLASManager.h"
 #include "Renderer.h"
 #include "Utils/GpuBarriers.h"
+#include "Utils/GpuVaTrace.h"
+#include "Utils/AftermathCrashDump.h"
+#include "Utils/GpuBreadcrumbs.h"
 #include "Scene.h"
 #include "SceneGraph.h"
 
 #include <nvrhi/utils.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <format>
+
+namespace
+{
+	// [remake] Diagnostics: per-BLASResource instance counter (distinguishes objects that share a
+	// debug name, e.g. rebuilt shared BLASes of one cluster).
+	std::atomic<uint64_t> s_NextResourceInstance{ 1 };
+
+	bool IsDiagName(const char* a_name)
+	{
+		return a_name && std::string(a_name).find("FF00133D") != std::string::npos;
+	}
+
+	void InitResourceDiag(BLASResource& a_resource)
+	{
+		a_resource.m_InstanceId = s_NextResourceInstance.fetch_add(1, std::memory_order_relaxed);
+		const std::string key = std::format("{}#res{}", a_resource.m_DebugName.c_str(), a_resource.m_InstanceId);
+		a_resource.m_TraceId = GpuVaTrace::StableId(key.c_str());
+	}
+}
+
+BLASResource::~BLASResource()
+{
+	// [remake] Diagnostics: catch any BLAS handle released without passing through
+	// BLASManager::EnqueueRelease/ProcessPendingReleases.
+	if (m_BLAS && IsDiagName(m_DebugName.c_str())) {
+		logger::warn("[BlasDiag] BLASResource destroyed DIRECTLY name='{}' res=#{} va=0x{:X} size={} shared={} frame={}",
+			m_DebugName.c_str(), m_InstanceId, m_BLAS->getDeviceAddress(), m_BLAS->getBufferSize(),
+			m_IsShared ? 1 : 0, GpuBreadcrumbs::FrameCounter().load(std::memory_order_relaxed));
+	}
+}
 
 void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 {
@@ -83,6 +118,12 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 			auto it = m_SharedCache.find(key);
 			if (it != m_SharedCache.end()) {
 				it->second->m_LastUsedFrame = frameIndex;
+				if (IsDiagName(debugName.c_str())) {
+					logger::warn("[BlasDiag] shared CACHE HIT name='{}' res=#{} key=0x{:X} va=0x{:X} size={} frame={}",
+						debugName.c_str(), it->second->m_InstanceId, key.hash,
+						it->second->m_BLAS ? it->second->m_BLAS->getDeviceAddress() : 0,
+						it->second->m_BLAS ? it->second->m_BLAS->getBufferSize() : 0, frameIndex);
+				}
 				return it->second;
 			}
 		}
@@ -104,6 +145,18 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		resource->m_IsShared = true;
 		resource->m_IsDirty = true;
 		resource->m_IsUpdatable = false;
+		InitResourceDiag(*resource);
+		if (IsDiagName(debugName.c_str())) {
+			logger::warn("[BlasDiag] shared CACHE MISS name='{}' res=#{} key=0x{:X} baseForm={:08X} geoms={} flags=0x{:X}",
+				debugName.c_str(), resource->m_InstanceId, key.hash, key.baseFormID,
+				key.geometries.size(), key.buildFlags);
+			for (size_t i = 0; i < key.geometries.size(); ++i) {
+				const auto& g = key.geometries[i];
+				logger::warn("[BlasDiag]   geom[{}] idxBuf={} idxOff={} idxCount={} vtxBuf={} vtxOff={} vtxCount={} stride={} flags=0x{:X} rel={} omm=0x{:X}",
+					i, g.nativeIndexBuffer, g.indexOffset, g.indexCount, g.nativeVertexBuffer, g.vertexOffset,
+					g.vertexCount, g.vertexStride, g.geometryFlags, g.hasRelativeTransform ? 1 : 0, g.ommHash);
+			}
+		}
 
 		// Give every transformed geometry a slot in the shared transform buffer. Only the offset is
 		// stored here; BuildResource binds the buffer itself, since it can be replaced when it grows.
@@ -158,6 +211,11 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		resource->m_IsShared = false;
 		resource->m_IsDirty = true;
 		resource->m_IsUpdatable = true;
+		InitResourceDiag(*resource);
+		if (IsDiagName(debugName.c_str())) {
+			logger::warn("[BlasDiag] dedicated CREATE name='{}' res=#{} geoms={} frame={}",
+				debugName.c_str(), resource->m_InstanceId, descs.size(), frameIndex);
+		}
 
 		return resource;
 	}
@@ -274,6 +332,15 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 
 		const bool allocate = !resource->m_BLAS;
 		bool needsAllocation = allocate;
+		const bool diag = IsDiagName(resource->m_DebugName.c_str());
+		const uint64_t diagOldVA = resource->m_BLAS ? resource->m_BLAS->getDeviceAddress() : 0;
+		const uint64_t diagOldSize = resource->m_BLAS ? resource->m_BLAS->getBufferSize() : 0;
+		if (diag) {
+			logger::warn("[BlasDiag] BuildResource ENTER name='{}' res=#{} traceId={} shared={} valid={} dirty={} updatable={} force={} oldVA=0x{:X} oldSize={} geoms={} frame={}",
+				resource->m_DebugName.c_str(), resource->m_InstanceId, resource->m_TraceId, resource->m_IsShared ? 1 : 0,
+				resource->IsValid() ? 1 : 0, resource->m_IsDirty ? 1 : 0, resource->m_IsUpdatable ? 1 : 0,
+				forceRebuild ? 1 : 0, diagOldVA, diagOldSize, resource->m_GeometryDescs.size(), frameIndex);
+		}
 
 		// [remake] Diagnostics: split the driver-side prebuild and allocation cost so a slow
 		// BLAS resource creation can be traced to the exact call.
@@ -283,6 +350,11 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 			auto prebuildInfo = m_Device->getAccelStructPreBuildInfo(blasDesc);
 			needsAllocation = prebuildInfo.resultBytes > resource->GetAllocatedMemory();
 			prebuildResultBytes = prebuildInfo.resultBytes;
+			if (diag) {
+				logger::warn("[BlasDiag] BuildResource prebuild name='{}' res=#{} resultBytes={} currentAlloc={} needsAllocation={}",
+					resource->m_DebugName.c_str(), resource->m_InstanceId, prebuildInfo.resultBytes,
+					resource->GetAllocatedMemory(), needsAllocation ? 1 : 0);
+			}
 		}
 		const float prebuildMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - prebuildStart).count();
 
@@ -291,14 +363,39 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 			// [remake] Rebuilding a non-empty cluster can grow its BLAS. The previous allocation may
 			// still be referenced by an in-flight TLAS, so retire the handle through the same
 			// fence + four-frame queue used for whole-resource replacement.
+			// [remake] VA history: record the retired BLAS VA/size BEFORE moving the handle away.
+			const uint64_t blasTraceId = resource->m_TraceId ? resource->m_TraceId : GpuVaTrace::StableId(resource->m_DebugName.c_str());
 			if (resource->m_BLAS) {
+				GpuVaTrace::Record(GpuVaTrace::Event::Retire, GpuVaTrace::Kind::BLAS, blasTraceId,
+					GpuVaTrace::CurrentGeneration(blasTraceId), resource->m_DebugName.c_str(),
+					resource->m_BLAS->getDeviceAddress(), resource->m_BLAS->getBufferSize());
 				auto retired = eastl::make_shared<BLASResource>();
 				retired->m_BLAS = std::move(resource->m_BLAS);
+				retired->m_DebugName = resource->m_DebugName;
+				retired->m_InstanceId = resource->m_InstanceId;
+				retired->m_TraceId = blasTraceId;
+				retired->m_LastTlasFrame = resource->m_LastTlasFrame;
+				if (diag) {
+					logger::warn("[BlasDiag] BuildResource RETIRE name='{}' res=#{} va=0x{:X} size={} fence={} frame={}",
+						resource->m_DebugName.c_str(), resource->m_InstanceId, diagOldVA, diagOldSize,
+						renderer->GetLastSubmittedFence(), frameIndex);
+				}
 				EnqueueRelease(retired, renderer->GetLastSubmittedFence(), frameIndex);
 			}
 			const auto createStart = std::chrono::steady_clock::now();
 			resource->m_BLAS = m_Device->createAccelStruct(blasDesc);
 			createMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - createStart).count();
+			if (resource->m_BLAS) {
+				AftermathCrashDump::UpdateResourceInfo(resource->m_BLAS.Get());
+				GpuVaTrace::Record(GpuVaTrace::Event::Create, GpuVaTrace::Kind::BLAS, blasTraceId,
+					GpuVaTrace::NextGeneration(blasTraceId), resource->m_DebugName.c_str(),
+					resource->m_BLAS->getDeviceAddress(), resource->m_BLAS->getBufferSize());
+				if (diag) {
+					logger::warn("[BlasDiag] BuildResource NEW ALLOC name='{}' res=#{} va=0x{:X} size={} prebuildBytes={} frame={}",
+						resource->m_DebugName.c_str(), resource->m_InstanceId, resource->m_BLAS->getDeviceAddress(),
+						resource->m_BLAS->getBufferSize(), prebuildResultBytes, frameIndex);
+				}
+			}
 		}
 		if (prebuildMs + createMs >= 50.0f) {
 			uint64_t tris = 0, ommGeoms = 0;
@@ -408,8 +505,17 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		if (!resource || !resource->m_BLAS)
 			return;
 
+		auto* renderer = Renderer::GetSingleton();
+		const uint64_t lastTlasFrame = resource->m_LastTlasFrame;
+		const uint64_t lastTlasFence = renderer ? renderer->GetSubmittedFenceForFrame(lastTlasFrame) : 0;
+		if (IsDiagName(resource->m_DebugName.c_str())) {
+			logger::warn("[BlasDiag] EnqueueRelease name='{}' res=#{} va=0x{:X} size={} fence={} frame={} lastTlasFrame={} lastTlasFence={}",
+				resource->m_DebugName.c_str(), resource->m_InstanceId,
+				resource->m_BLAS->getDeviceAddress(), resource->m_BLAS->getBufferSize(), fenceValue, frameIndex,
+				lastTlasFrame, lastTlasFence);
+		}
 		std::scoped_lock lock(m_ReleaseMutex);
-		m_PendingReleases.push_back({ resource, fenceValue, frameIndex });
+		m_PendingReleases.push_back({ resource, fenceValue, frameIndex, lastTlasFrame, lastTlasFence });
 	}
 
 	void BLASManager::ProcessPendingReleases(uint64_t completedFence, uint64_t currentFrame)
@@ -425,9 +531,19 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 					it->second->m_LastUsedFrame != Constants::INVALID_FRAME_INDEX &&
 					(currentFrame - it->second->m_LastUsedFrame) > kMaxUnusedFrames) {
 					
+					if (IsDiagName(it->second->m_DebugName.c_str())) {
+						logger::warn("[BlasDiag] shared CACHE EVICT name='{}' res=#{} va=0x{:X} size={} lastUsedFrame={} frame={}",
+							it->second->m_DebugName.c_str(), it->second->m_InstanceId,
+							it->second->m_BLAS ? it->second->m_BLAS->getDeviceAddress() : 0,
+							it->second->m_BLAS ? it->second->m_BLAS->getBufferSize() : 0,
+							it->second->m_LastUsedFrame, currentFrame);
+					}
 					if (it->second->m_BLAS) {
 						std::scoped_lock rLock(m_ReleaseMutex);
-						m_PendingReleases.push_back({ it->second, Renderer::GetSingleton()->GetLastSubmittedFence(), currentFrame });
+						auto* renderer = Renderer::GetSingleton();
+						m_PendingReleases.push_back({ it->second, renderer->GetLastSubmittedFence(), currentFrame,
+							it->second->m_LastTlasFrame,
+							renderer->GetSubmittedFenceForFrame(it->second->m_LastTlasFrame) });
 					}
 
 					// Only the cache references this resource (use_count == 1), so no cluster - and
@@ -448,12 +564,30 @@ void* GetNativeBufferPointer(nvrhi::IBuffer* buffer) noexcept
 		// 2. Release GPU acceleration structures whose fences have passed
 		{
 			std::scoped_lock lock(m_ReleaseMutex);
-			auto it = std::remove_if(m_PendingReleases.begin(), m_PendingReleases.end(),
-				[completedFence, currentFrame](const PendingRelease& p) {
-					return p.fence <= completedFence && currentFrame >= p.frameIndex &&
-						currentFrame - p.frameIndex >= 4;
-				});
-			m_PendingReleases.erase(it, m_PendingReleases.end());
+			for (auto it = m_PendingReleases.begin(); it != m_PendingReleases.end();) {
+				const PendingRelease& p = *it;
+				// [remake] Also require the last submission that could reference this BLAS (its last TLAS
+				// publish frame) to have completed, not just the fence recorded at enqueue time.
+				if (p.fence <= completedFence && p.lastTlasFence <= completedFence &&
+					currentFrame >= p.frameIndex && currentFrame - p.frameIndex >= 4) {
+					// [remake] VA history: the BLAS handle is about to be destroyed here.
+					if (p.resource && p.resource->m_BLAS) {
+						const uint64_t traceId = p.resource->m_TraceId ? p.resource->m_TraceId : GpuVaTrace::StableId(p.resource->m_DebugName.c_str());
+						GpuVaTrace::Record(GpuVaTrace::Event::Destroy, GpuVaTrace::Kind::BLAS, traceId,
+							GpuVaTrace::CurrentGeneration(traceId), p.resource->m_DebugName.c_str(),
+							p.resource->m_BLAS->getDeviceAddress(), p.resource->m_BLAS->getBufferSize());
+						if (IsDiagName(p.resource->m_DebugName.c_str())) {
+							logger::warn("[BlasDiag] RELEASE DESTROY name='{}' res=#{} va=0x{:X} size={} enqueuedFence={} lastTlasFrame={} lastTlasFence={} completedFence={} queuedFrame={} frame={}",
+								p.resource->m_DebugName.c_str(), p.resource->m_InstanceId,
+								p.resource->m_BLAS->getDeviceAddress(), p.resource->m_BLAS->getBufferSize(),
+								p.fence, p.lastTlasFrame, p.lastTlasFence, completedFence, p.frameIndex, currentFrame);
+						}
+					}
+					it = m_PendingReleases.erase(it);
+				} else {
+					++it;
+				}
+			}
 		}
 	}
 

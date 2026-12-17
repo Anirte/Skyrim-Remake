@@ -439,6 +439,13 @@ void Scene::Execute()
 	}
 
 	GpuBreadcrumbs::SetFrame(renderer->GetFrameIndex());
+	// [remake] Snapshot active switches for the Aftermath crash dump description.
+	AftermathCrashDump::SetFrameState(renderer->GetFrameIndex(),
+		m_Settings.GeneralSettings.RemakePipeline,
+		m_Settings.ExperimentalSettings.RenderGrass,
+		m_Settings.ExperimentalSettings.GrassCover,
+		m_Settings.SHaRCSettings.Enabled,
+		DeveloperSettings::Get().enableGpuOmmBake);
 
 	const auto currentSlot = renderer->GetCurrentSlot();
 	const auto& timings = m_Settings.DebugSettings.Timings;

@@ -123,6 +123,11 @@ struct BLASGeometryKey
 	class BLASResource
 	{
 	public:
+		// [remake] Diagnostics: one instance id per BLASResource object and one VA-trace id per
+		// instance, so resources sharing a debug name are never merged into one generation stream.
+		uint64_t m_InstanceId = 0;
+		uint64_t m_TraceId = 0;
+		~BLASResource();
 		nvrhi::rt::AccelStructHandle m_BLAS;
 		BLASKey m_Key;
 		std::vector<nvrhi::rt::GeometryDesc> m_GeometryDescs;
@@ -141,6 +146,7 @@ struct BLASGeometryKey
 		eastl::string m_DebugName;
 		uint64_t m_LastBuildFrame = Constants::INVALID_FRAME_INDEX;
 		uint64_t m_LastUsedFrame = Constants::INVALID_FRAME_INDEX;
+		uint64_t m_LastTlasFrame = 0; // [remake] Diagnostics: last frame appended to a TLAS instance (0 = never)
 		uint32_t m_UpdateCount = 0;
 		bool m_IsShared = true;
 		bool m_IsDirty = true;
@@ -260,6 +266,9 @@ struct BLASGeometryKey
 			eastl::shared_ptr<BLASResource> resource;
 			uint64_t fence = UINT64_MAX;
 			uint64_t frameIndex = 0;
+			// [remake] Diagnostics: last TLAS publish frame and the fence of its submission.
+			uint64_t lastTlasFrame = 0;
+			uint64_t lastTlasFence = 0;
 		};
 		mutable std::mutex m_ReleaseMutex;
 		std::vector<PendingRelease> m_PendingReleases;

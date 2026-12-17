@@ -2,6 +2,7 @@
 
 #include "Renderer.h"
 #include "Utils/DredMarkers.h"
+#include "Utils/GpuVaTrace.h"
 #include "Utils/GpuBarriers.h"
 #include "Core/Mesh/BaseMesh.h"
 #include "Core/BLASCluster.h"
@@ -127,7 +128,22 @@ public:
 			tlasDesc.isTopLevel = true;
 			tlasDesc.topLevelMaxInstances = m_NumInstances[ringSlot];
 			tlasDesc.buildFlags = nvrhi::rt::AccelStructBuildFlags::PreferFastTrace;
+			// [remake] VA history: capture the old TLAS handle BEFORE overwriting it, then record the new one.
+			const uint64_t tlasTraceId = GpuVaTrace::StableIdForSlot("TLAS.handle", ringSlot);
+			if (m_Handle[ringSlot]) {
+				auto* oldTlas = m_Handle[ringSlot].Get();
+				GpuVaTrace::Record(GpuVaTrace::Event::Retire, GpuVaTrace::Kind::TopLevelAS, tlasTraceId,
+					GpuVaTrace::CurrentGeneration(tlasTraceId), "TLAS",
+					oldTlas->getDeviceAddress(), oldTlas->getBufferSize());
+			}
 			m_Handle[ringSlot] = Renderer::GetSingleton()->GetDevice()->createAccelStruct(tlasDesc);
+			if (m_Handle[ringSlot]) {
+				auto* newTlas = m_Handle[ringSlot].Get();
+				AftermathCrashDump::UpdateResourceInfo(newTlas);
+				GpuVaTrace::Record(GpuVaTrace::Event::Create, GpuVaTrace::Kind::TopLevelAS, tlasTraceId,
+					GpuVaTrace::NextGeneration(tlasTraceId), "TLAS",
+					newTlas->getDeviceAddress(), newTlas->getBufferSize());
+			}
 
 			NotifyResized();
 		}
@@ -154,7 +170,22 @@ public:
 				ibDesc.isAccelStructBuildInput = true;
 				ibDesc.enableAutomaticStateTracking(nvrhi::ResourceStates::AccelStructBuildInput);
 				ibDesc.debugName = "TLAS Instance Buffer";
+				// [remake] VA history: log the old instance buffer VA/size BEFORE replacing the handle.
+				const uint64_t ibTraceId = GpuVaTrace::StableIdForSlot("TLAS.instanceBuffer", ringSlot);
+				if (m_InstanceBuffer[ringSlot]) {
+					auto* oldIb = m_InstanceBuffer[ringSlot].Get();
+					GpuVaTrace::Record(GpuVaTrace::Event::Retire, GpuVaTrace::Kind::InstanceBuffer, ibTraceId,
+						GpuVaTrace::CurrentGeneration(ibTraceId), "TLAS Instance Buffer",
+						oldIb->getGpuVirtualAddress(), oldIb->getDesc().byteSize);
+				}
 				m_InstanceBuffer[ringSlot] = Renderer::GetSingleton()->GetDevice()->createBuffer(ibDesc);
+				if (m_InstanceBuffer[ringSlot]) {
+					auto* newIb = m_InstanceBuffer[ringSlot].Get();
+					AftermathCrashDump::UpdateResourceInfo(newIb);
+					GpuVaTrace::Record(GpuVaTrace::Event::Create, GpuVaTrace::Kind::InstanceBuffer, ibTraceId,
+						GpuVaTrace::NextGeneration(ibTraceId), "TLAS Instance Buffer",
+						newIb->getGpuVirtualAddress(), newIb->getDesc().byteSize);
+				}
 			}
 			commandList->writeBuffer(m_InstanceBuffer[ringSlot], m_InstanceDescs.data(),
 				m_InstanceDescs.size() * sizeof(nvrhi::rt::InstanceDesc));

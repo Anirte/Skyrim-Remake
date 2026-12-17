@@ -15,10 +15,13 @@ namespace ShaderCache
 		eastl::wstring target;
 		eastl::wstring entryPoint;
 		bool isVulkan;
+		// [remake] Aftermath shader symbols (-Zi -Qembed_debug) change the compiled bytecode,
+		// so cached binaries without debug info must never be served for symbol builds.
+		bool aftermathSymbols;
 		eastl::vector<ShaderDefine> defines;
 
-		ShaderKey(const wchar_t* fp, const eastl::vector<DxcDefine>& a_defines, const wchar_t* tgt, const wchar_t* ep, bool vk)
-			: filePath(fp), target(tgt), entryPoint(ep), isVulkan(vk)
+		ShaderKey(const wchar_t* fp, const eastl::vector<DxcDefine>& a_defines, const wchar_t* tgt, const wchar_t* ep, bool vk, bool a_aftermathSymbols = false)
+			: filePath(fp), target(tgt), entryPoint(ep), isVulkan(vk), aftermathSymbols(a_aftermathSymbols)
 		{
 			defines.reserve(a_defines.size());
 			for (auto& define : a_defines) {
@@ -35,6 +38,7 @@ namespace ShaderCache
 				target == other.target &&
 				entryPoint == other.entryPoint &&
 				isVulkan == other.isVulkan &&
+				aftermathSymbols == other.aftermathSymbols &&
 				defines == other.defines;
 		}
 	};
@@ -53,6 +57,7 @@ namespace ShaderCache
 			HashCombine(h, eastl::hash<eastl::wstring>{}(key.target));
 			HashCombine(h, eastl::hash<eastl::wstring>{}(key.entryPoint));
 			HashCombine(h, static_cast<size_t>(key.isVulkan ? 1 : 0));
+			HashCombine(h, static_cast<size_t>(key.aftermathSymbols ? 1 : 0));
 
 			for (auto& d : key.defines)
 			{

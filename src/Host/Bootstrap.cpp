@@ -13,6 +13,8 @@
 #include "ShaderWarmup.h"
 #include "Utils/Shader.h"
 #include "Utils/GpuBreadcrumbs.h"
+#include "Utils/AftermathCrashDump.h"
+#include "Utils/GpuVaTrace.h"
 #include "Utils/VRAMTracker.h"
 
 #include <algorithm>
@@ -724,6 +726,10 @@ namespace Host::Bootstrap
 		Host::PumpDebugLayerMessages();
 		LogDredDiagnostics(device);
 		LogVramUsage("on-device-lost");
+		// [remake] Dump the GPU VA allocation history next to the Aftermath crash dump.
+		GpuVaTrace::DumpHistory(AftermathCrashDump::GetDumpDir(), renderer ? renderer->GetFrameIndex() : 0);
+		// [remake] Wait for Aftermath to finish writing the .nv-gpudmp and log its status/path.
+		AftermathCrashDump::WaitForCrashDump(5000);
 
 		g_active = false;
 		return true;

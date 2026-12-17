@@ -57,7 +57,7 @@ namespace ShaderCache
 	}
 
 	static constexpr uint32_t kCacheFileMagic = 0x44485343;  // 'DHSC'
-	static constexpr uint32_t kCacheVersion = 5;
+	static constexpr uint32_t kCacheVersion = 6;
 
 	static uint64_t HashBuffer64(const void* data, size_t size)
 	{
@@ -95,6 +95,8 @@ namespace ShaderCache
 		hashString(key.entryPoint.data(), key.entryPoint.size());
 		uint8_t vulkan = key.isVulkan ? 1 : 0;
 		hashBytes(&vulkan, 1);
+		uint8_t aftermathSymbols = key.aftermathSymbols ? 1 : 0;
+		hashBytes(&aftermathSymbols, 1);
 		for (const auto& d : key.defines) {
 			hashString(d.name.data(), d.name.size());
 			hashString(d.value.data(), d.value.size());
@@ -112,6 +114,8 @@ namespace ShaderCache
 #else
 		hash ^= 0x4445425547ULL;       // "DEBUG"
 #endif
+		hash *= 1099511628211ULL;
+		hash ^= DeveloperSettings::Get().aftermathShaderSymbols ? 0x4146544DULL : 0x4E4F4146ULL;
 		hash *= 1099511628211ULL;
 		return hash;
 	}
@@ -255,7 +259,7 @@ namespace ShaderCache
 	winrt::com_ptr<IDxcBlob> GetShader(const wchar_t* filePath, eastl::vector<DxcDefine> defines, const wchar_t* target, const wchar_t* entryPoint)
 	{
 		bool isVulkan = Renderer::GetSingleton()->IsVulkan();
-		ShaderKey shaderKey(filePath, defines, target, entryPoint, isVulkan);
+		ShaderKey shaderKey(filePath, defines, target, entryPoint, isVulkan, DeveloperSettings::Get().aftermathShaderSymbols);
 
 		// Return in-memory cached shader
 		{

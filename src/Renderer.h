@@ -83,6 +83,9 @@ class Renderer
 	uint32_t m_NextSlot = 0;
 
 	uint64_t m_LastSubmittedInstance = 0;
+	// [remake] Diagnostics: frame -> fence returned by executeCommandList (ring of recent frames).
+	struct SubmittedFenceRecord { uint64_t frame = 0; uint64_t fence = 0; };
+	eastl::array<SubmittedFenceRecord, 32> m_SubmittedFenceHistory{};
 
 	uint64_t SubmitCommandList(nvrhi::ICommandList* commandList);
 
@@ -272,6 +275,13 @@ public:
 	nvrhi::ITexture* GetWaterDisplacementTexture();
 
 	inline auto GetLastSubmittedFence() const { return m_LastSubmittedInstance; }
+
+	// [remake] Diagnostics: fence of the command list submitted for a given frame (0 if unknown).
+	[[nodiscard]] uint64_t GetSubmittedFenceForFrame(uint64_t frame) const noexcept
+	{
+		const auto& rec = m_SubmittedFenceHistory[static_cast<size_t>(frame % m_SubmittedFenceHistory.size())];
+		return rec.frame == frame ? rec.fence : 0;
+	}
 
 	inline auto GetMainTexture() { return m_RenderTargetManager.GetTexture(RenderTarget::Main); }
 

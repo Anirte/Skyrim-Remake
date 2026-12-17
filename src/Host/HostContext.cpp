@@ -1,5 +1,6 @@
 ﻿#include "HostContext.h"
 #include "DeveloperSettings.h"
+#include "Utils/AftermathCrashDump.h"
 
 #include <dxgi1_6.h>
 #include <d3d12.h>
@@ -145,6 +146,9 @@ namespace Host
 
 		const bool debugRequested = DebugLayerRequested();
 
+		// [remake] Aftermath GPU crash dumps must be enabled before the D3D12 device exists.
+		AftermathCrashDump::Enable();
+
 		// [remake] Enable DRED before device creation so device-hung diagnostics are captured.
 		{
 			winrt::com_ptr<ID3D12DeviceRemovedExtendedDataSettings> dredSettings;
@@ -186,6 +190,9 @@ namespace Host
 			logger::error("[Host] D3D12CreateDevice failed on adapter \"{}\" (0x{:08X})", ToUtf8(adapterDesc.Description), static_cast<uint32_t>(hr));
 			return false;
 		}
+
+		// [remake] Attach Aftermath to the freshly created device (markers + crash dumps).
+		AftermathCrashDump::InitializeDevice(g_device.get());
 
 		if (g_debugController) {
 			if (SUCCEEDED(g_device->QueryInterface(IID_PPV_ARGS(g_infoQueue.put())))) {
@@ -305,6 +312,8 @@ namespace Host
 		g_adapter = nullptr;
 		g_gameGraphicsQueue = nullptr;
 		g_ready = false;
+		// [remake] Release Aftermath context handles and unload the crash dump library last.
+		AftermathCrashDump::Shutdown();
 	}
 
 }
