@@ -93,6 +93,19 @@ void MaterialManager::Release(uint64_t offset, size_t size)
 void MaterialManager::ProcessPendingReleases(uint64_t currentFrame)
 {
 	m_Slots.ProcessPendingReleases(currentFrame);
+
+	// [remake] Periodically drop dead weak_ptr entries so the material map does not grow without
+	// bound while cells stream in and out.
+	if (currentFrame >= m_LastExpiredCleanupFrame + 60) {
+		m_LastExpiredCleanupFrame = currentFrame;
+		std::scoped_lock lock(m_MaterialMutex);
+		for (auto it = m_Material.begin(); it != m_Material.end();) {
+			if (it->second.expired())
+				it = m_Material.erase(it);
+			else
+				++it;
+		}
+	}
 }
 
 eastl::shared_ptr<MaterialBase> MaterialManager::Get(RE::BSShaderProperty* shaderProperty)

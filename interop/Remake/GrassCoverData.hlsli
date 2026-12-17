@@ -7,7 +7,7 @@
 // traces one of 16 pre-bent BLAS templates. Instance IDs start at this base so the path tracer can tell
 // a spawned tuft from a normal scene instance without an extra lookup table.
 #define GRASS_COVER_INSTANCE_ID_BASE 0x800000u
-#define GRASS_COVER_MAX_INSTANCES 91136u
+#define GRASS_COVER_MAX_INSTANCES 107520u
 #define GRASS_COVER_TEMPLATE_COUNT 6u
 #define GRASS_COVER_MESH_TYPE 8u
 

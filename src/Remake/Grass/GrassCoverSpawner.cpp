@@ -68,7 +68,10 @@ namespace
 	struct alignas(16) GrassCoverConstants
 	{
 		float4 CameraPos;
-		float4 CameraForward; // xyz = normalized camera forward (+first column of NiCamera world.rotate), w = cosine margin (0.0 = front hemisphere)
+		float4 CameraForward; // xyz = normalized camera forward (+first column of NiCamera world.rotate), w = Ring-1 cosine margin (0.28)
+		float4 Ring2Params;    // x = Ring-2 cosine margin (0.32), y = water height, z = water valid flag, w = pad
+		float4 SeasonWeights;  // [remake][grasscover] x=spring, y=summer, z=autumn, w=winter (sum=1, cyclic day-of-year)
+		float4 SeasonParams;   // x=frostBase, y=snowFlatten, z=heightScaleMul, w=dayOfYear/365
 		float4 WindDir;
 		float4 PrevWindDir; // xy = prev wind dir, z = prev wind strength, w = prev timeSeconds
 		float4 GridParams;
@@ -93,6 +96,8 @@ namespace
 	};
 	static_assert(sizeof(GrassCoverConstants) % 16 == 0, "constant buffer must be 16-byte aligned");
 	static_assert(offsetof(GrassCoverConstants, CameraForward) == 16, "GrassCoverConstants layout mismatch with HLSL cbuffer");
+	static_assert(offsetof(GrassCoverConstants, SeasonWeights) == 48, "GrassCoverConstants SeasonWeights alignment mismatch");
+	static_assert(offsetof(GrassCoverConstants, SeasonParams) == 64, "GrassCoverConstants SeasonParams alignment mismatch");
 
 	uint8_t ToByte(float a_value)
 	{
@@ -129,7 +134,8 @@ namespace
 		v[22] = ToSNormByte(a_normal.z);
 		v[23] = 255;
 		// [remake][grasscover] Soft root-to-tip AO gradient (Ghost of Tsushima style) replaces harsh 1-SPP self-shadowing.
-		const float shade = std::clamp(0.54f + a_shade * 0.46f, 0.54f, 1.0f);
+		// [remake][grasscover] Root-to-tip gradient: root ~0.34x of tip (CWD-like self-shadowing), tip = 1.0x.
+		const float shade = std::clamp(0.34f + a_shade * 0.66f, 0.34f, 1.0f);
 		v[24] = ToByte(std::clamp(shade * a_tintMul.x, 0.0f, 1.0f));
 		v[25] = ToByte(std::clamp(shade * a_tintMul.y, 0.0f, 1.0f));
 		v[26] = ToByte(std::clamp(shade * a_tintMul.z, 0.0f, 1.0f));
@@ -1009,10 +1015,66 @@ void GrassCoverSpawner::Execute(nvrhi::ICommandList* a_commandList, nvrhi::rt::I
 		camForward = len > 1e-6f ? float3(camForward.x / len, camForward.y / len, camForward.z / len) : float3(0.0f, 1.0f, 0.0f);
 	}
 	constants.CameraPos = float4(camPos.x, camPos.y, camPos.z, timeSeconds);
-	constants.CameraForward = float4(camForward.x, camForward.y, camForward.z, 0.0f);
+	constants.CameraForward = float4(camForward.x, camForward.y, camForward.z, 0.28f);
+	float waterZ = 0.0f;
+	float waterValid = 0.0f;
+	if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+		if (auto* cell = player->GetParentCell()) {
+			float wz = 0.0f;
+			if (cell->GetWaterHeight(RE::NiPoint3(camPos.x, camPos.y, camPos.z), wz)) {
+				waterZ = wz;
+				waterValid = 1.0f;
+			}
+		}
+	}
+	constants.Ring2Params = float4(0.32f, waterZ, waterValid, 0.0f);
+	// [remake][grasscover] Calendar-driven season: continuous day-of-year -> smooth cyclic 4-weight blend.
+	int seasonMode = 0;
+	if (auto* scene = Scene::GetSingleton())
+		seasonMode = std::clamp(scene->m_Settings.ExperimentalSettings.GrassSeasonMode, 0, 4);
+	float dayOfYear = 265.0f;
+	int calMonth = -1;
+	int calDay = 0;
+	if (seasonMode == 0) {
+		if (auto* cal = RE::Calendar::GetSingleton()) {
+			const uint32_t month = std::min<uint32_t>(cal->GetMonth(), 11u);
+			const float rawDay = cal->GetDay();
+			const int day = std::clamp(static_cast<int>(std::floor(rawDay)), 1, static_cast<int>(RE::Calendar::DAYS_IN_MONTH[month]));
+			const float frac = std::clamp(rawDay - std::floor(rawDay), 0.0f, 1.0f);
+			int doy = day - 1;
+			for (uint32_t m = 0; m < month; ++m)
+				doy += RE::Calendar::DAYS_IN_MONTH[m];
+			dayOfYear = static_cast<float>(doy) + frac;
+			calMonth = static_cast<int>(month);
+			calDay = day;
+		}
+	} else {
+		static constexpr float kManualDoy[4] = { 100.0f, 185.0f, 265.0f, 15.0f };
+		dayOfYear = kManualDoy[std::clamp(seasonMode, 1, 4) - 1];
+	}
+	const float doyWrapped = std::fmod(std::fmod(dayOfYear, 365.0f) + 365.0f, 365.0f);
+	static constexpr float kSeasonCenters[4] = { 90.0f, 180.0f, 270.0f, 0.0f }; // spring, summer, autumn, winter
+	float sw[4] = {};
+	float swSum = 0.0f;
+	for (int k = 0; k < 4; ++k) {
+		float d = std::fabs(doyWrapped - kSeasonCenters[k]);
+		d = std::min(d, 365.0f - d);
+		sw[k] = std::clamp(1.0f - d / 90.0f, 0.0f, 1.0f);
+		swSum += sw[k];
+	}
+	if (swSum <= 1e-5f) { sw[2] = 1.0f; swSum = 1.0f; }
+	for (int k = 0; k < 4; ++k)
+		sw[k] /= swSum;
+	const float frostBase = std::clamp(sw[3] * 1.0f + sw[2] * 0.20f + sw[0] * 0.08f, 0.0f, 1.0f);
+	const float snowFlatten = std::clamp(sw[3] + sw[2] * 0.15f, 0.0f, 1.0f);
+	const float heightScaleMul = 0.95f * sw[0] + 1.10f * sw[1] + 1.05f * sw[2] + 0.74f * sw[3];
+	constants.SeasonWeights = float4(sw[0], sw[1], sw[2], sw[3]);
+	constants.SeasonParams = float4(frostBase, snowFlatten, heightScaleMul, doyWrapped / 365.0f);
 	if ((Renderer::GetSingleton()->GetFrameIndex() % 300) == 0) {
 		logger::info("[GrassCover] camPos=({:.1f},{:.1f},{:.1f}) camFwd=({:.3f},{:.3f},{:.3f})",
 			camPos.x, camPos.y, camPos.z, camForward.x, camForward.y, camForward.z);
+		logger::info("[GrassCover] seasonMode={} month={} day={} doy={:.1f} weights=({:.2f},{:.2f},{:.2f},{:.2f}) frost={:.2f} flat={:.2f}",
+			seasonMode, calMonth, calDay, doyWrapped, sw[0], sw[1], sw[2], sw[3], frostBase, snowFlatten);
 	}
 	UpdateExclusionMap(a_commandList, float3(eye.x, eye.y, eye.z));
 	constants.WindDir = float4(windDirXY.x, windDirXY.y, std::max(windStrength, 0.0f), 110.0f + 90.0f * timerScale);

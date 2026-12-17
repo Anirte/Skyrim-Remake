@@ -10,15 +10,16 @@
 #include <unordered_map>
 
 // [remake][grasscover] GPU grass cover: 4 near + 2 mid LOD static 3D BLAS archetypes (no baked wind phases)
-// and a compute spawner that plants up to 91136 tufts (65536 near ring + 25600 mid ring) by
+// and a compute spawner that plants up to 107520 tufts (65536 + 25600 + 16384 Ring 2) by
 // ray-querying the previous frame SceneTLAS. The spawner owns a raw D3D12_RAYTRACING_INSTANCE_DESC buffer that TopLevelAS appends
 // to its own instance buffer, so nothing is read back to the CPU.
 class GrassCoverSpawner
 {
 public:
-	static constexpr uint32_t kMaxInstances = 91136;
+	static constexpr uint32_t kMaxInstances = 107520;
 	static constexpr uint32_t kRing0Instances = 65536;
 	static constexpr uint32_t kRing1Instances = 25600;
+	static constexpr uint32_t kRing2Instances = 16384;
 	static constexpr uint32_t kTemplateCount = 6;
 	static constexpr uint32_t kInstanceIdBase = 0x800000u;
 	static constexpr uint32_t kPaletteSlots = 8;

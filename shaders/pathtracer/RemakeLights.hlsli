@@ -78,8 +78,9 @@ float3 LocalLightIrradiance(Light l, float3 posWS, float3 N, inout Rng rng, out 
     }
     else
     {
-        // Classic engine falloff: quadratic window over InvRadius.
-        const float u = saturate(1.0f - dist * l.InvRadius);
+        // Classic engine falloff: quadratic window over InvRadius ([remake] SafeLightInvRadius
+        // guards zero/subnormal Radius so the window cannot become Inf/NaN).
+        const float u = saturate(1.0f - dist * SafeLightInvRadius(l));
         atten = u * u;
     }
 

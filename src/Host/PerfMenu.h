@@ -27,6 +27,8 @@ namespace Host
 		// Remote (MCP bridge) control of the menu's own state, so automated checks do not need a mouse.
 		// a_name is a case-insensitive setting name ("denoiser", "bounces", "tonemap", "exposure", ...).
 		bool SetSettingByName(const std::string& a_name, double a_value);
+		// [remake][grasscover] String-valued settings (e.g. "season auto|spring|summer|autumn|winter").
+		bool SetSettingStringValue(const std::string& a_name, const std::string& a_value);
 		void SetOverlayEnabled(const std::string& a_name, bool a_enabled);
 		void SetMenuVisible(bool a_visible);
 		std::vector<std::string> DescribeSettings();

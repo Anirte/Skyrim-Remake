@@ -537,6 +537,7 @@ namespace Host
 					out << "RenderGrass=" << (a_settings.ExperimentalSettings.RenderGrass ? 1 : 0) << "\n";
 	out << "Grass3D=" << (a_settings.ExperimentalSettings.Grass3D ? 1 : 0) << "\n";
 	out << "GrassCover=" << (a_settings.ExperimentalSettings.GrassCover ? 1 : 0) << "\n";
+				out << "GrassSeasonMode=" << a_settings.ExperimentalSettings.GrassSeasonMode << "\n";
 					out << "ReSTIRGI=" << (a_settings.ReSTIRGI.Enabled ? 1 : 0) << "\n";
 					out << "SHaRC=" << (a_settings.SHaRCSettings.Enabled ? 1 : 0) << "\n";
 					out << "StablePlanes=" << (a_settings.AdvancedSettings.StablePlanes ? 1 : 0) << "\n";
@@ -660,6 +661,7 @@ namespace Host
 					else if (key == "RenderGrass") { parseInt(val, iv); a_settings->ExperimentalSettings.RenderGrass = (iv != 0); }
 			else if (key == "Grass3D") { parseInt(val, iv); a_settings->ExperimentalSettings.Grass3D = (iv != 0); }
 			else if (key == "GrassCover") { parseInt(val, iv); a_settings->ExperimentalSettings.GrassCover = (iv != 0); }
+			else if (key == "GrassSeasonMode") { parseInt(val, iv); a_settings->ExperimentalSettings.GrassSeasonMode = std::clamp(iv, 0, 4); }
 					else if (key == "ReSTIRGI") { parseInt(val, iv); a_settings->ReSTIRGI.Enabled = (iv != 0); }
 					else if (key == "SHaRC") { parseInt(val, iv); a_settings->SHaRCSettings.Enabled = (iv != 0); }
 					else if (key == "StablePlanes") { parseInt(val, iv); a_settings->AdvancedSettings.StablePlanes = (iv != 0); }
@@ -805,6 +807,11 @@ namespace Host
 					changed |= ImGui::Checkbox("Render grass", &g_settings.ExperimentalSettings.RenderGrass);
 			changed |= ImGui::Checkbox("Grass 3D (procedural, opaque)", &g_settings.ExperimentalSettings.Grass3D);
 			changed |= ImGui::Checkbox("GPU Grass Cover (dense 3D)", &g_settings.ExperimentalSettings.GrassCover);
+			static constexpr const char* kGrassSeasonModes[] = { "Auto (calendar)", "Spring", "Summer", "Autumn", "Winter" };
+			if (Combo("Grass season", &g_settings.ExperimentalSettings.GrassSeasonMode, kGrassSeasonModes, 5)) {
+				g_settings.ExperimentalSettings.GrassSeasonMode = std::clamp(g_settings.ExperimentalSettings.GrassSeasonMode, 0, 4);
+				changed = true;
+			}
 
 					ImGui::PopItemWidth();
 					ImGui::EndTable();
@@ -1455,6 +1462,28 @@ namespace Host
 			}
 		}
 
+		bool SetSettingStringValue(const std::string& a_name, const std::string& a_value)
+		{
+			const std::string key = NormalizeKey(a_name);
+			if (key == "season" || key == "grassseason" || key == "grassseasonmode") {
+				std::string v;
+				for (char c : a_value) {
+					if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+						v.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+				}
+				int mode = -1;
+				if (v == "auto" || v == "0") mode = 0;
+				else if (v == "spring" || v == "1") mode = 1;
+				else if (v == "summer" || v == "2") mode = 2;
+				else if (v == "autumn" || v == "fall" || v == "3") mode = 3;
+				else if (v == "winter" || v == "4") mode = 4;
+				if (mode < 0)
+					return false;
+				return SetSettingByName("grassseasonmode", static_cast<double>(mode));
+			}
+			return false;
+		}
+
 		bool SetSettingByName(const std::string& a_name, double a_value)
 		{
 			const std::string key = NormalizeKey(a_name);
@@ -1556,6 +1585,8 @@ namespace Host
 				g_settings.ExperimentalSettings.Grass3D = b;
 			} else if (key == "grasscover") {
 				g_settings.ExperimentalSettings.GrassCover = b;
+			} else if (key == "grassseasonmode" || key == "grassseason") {
+				g_settings.ExperimentalSettings.GrassSeasonMode = std::clamp(i, 0, 4);
 			} else if (key == "clusterblas") {
 				ClusterManager::GetSingleton()->SetEnabled(b);
 			} else if (key == "restirgi" || key == "restir") {
@@ -1630,6 +1661,7 @@ namespace Host
 			lines.push_back(std::format("rendergrass={}", s.ExperimentalSettings.RenderGrass ? 1 : 0));
 			lines.push_back(std::format("grass3d={}", s.ExperimentalSettings.Grass3D ? 1 : 0));
 			lines.push_back(std::format("grasscover={}", s.ExperimentalSettings.GrassCover ? 1 : 0));
+			lines.push_back(std::format("season={}", s.ExperimentalSettings.GrassSeasonMode));
 			lines.push_back(std::format("clusterblas={}", ClusterManager::GetSingleton()->IsEnabled() ? 1 : 0));
 			lines.push_back(std::format("restirgi={}", s.ReSTIRGI.Enabled ? 1 : 0));
 			lines.push_back(std::format("sharc={}", s.SHaRCSettings.Enabled ? 1 : 0));

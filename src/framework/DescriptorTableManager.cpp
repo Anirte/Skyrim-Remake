@@ -33,7 +33,26 @@ DescriptorHandle::DescriptorHandle(const eastl::shared_ptr<DescriptorTableManage
 {
 }
 
-DescriptorHandle::~DescriptorHandle()
+DescriptorHandle::DescriptorHandle(DescriptorHandle&& a_rhs) noexcept
+    : m_Manager(std::move(a_rhs.m_Manager))
+    , m_DescriptorIndex(a_rhs.m_DescriptorIndex)
+{
+    a_rhs.m_DescriptorIndex = -1;
+}
+
+DescriptorHandle& DescriptorHandle::operator=(DescriptorHandle&& a_rhs) noexcept
+{
+    if (this != &a_rhs)
+    {
+        Reset();
+        m_Manager = std::move(a_rhs.m_Manager);
+        m_DescriptorIndex = a_rhs.m_DescriptorIndex;
+        a_rhs.m_DescriptorIndex = -1;
+    }
+    return *this;
+}
+
+void DescriptorHandle::Reset()
 {
     if (m_DescriptorIndex >= 0)
     {
@@ -42,6 +61,12 @@ DescriptorHandle::~DescriptorHandle()
             managerPtr->ReleaseDescriptor(m_DescriptorIndex);
         m_DescriptorIndex = -1;
     }
+    m_Manager.reset();
+}
+
+DescriptorHandle::~DescriptorHandle()
+{
+    Reset();
 }
 
 DescriptorIndex DescriptorHandle::GetIndexInHeap() const
@@ -75,6 +100,7 @@ DescriptorTableManager::DescriptorTableManager(nvrhi::IDevice* device, nvrhi::IB
     }
 
     m_AllocatedDescriptors.resize(capacity);
+    m_DescriptorRefCounts.resize(capacity);
     m_Descriptors.resize(capacity);
     memset(m_Descriptors.data(), 0, sizeof(nvrhi::BindingSetItem) * capacity);
 }
@@ -100,7 +126,12 @@ DescriptorIndex DescriptorTableManager::CreateDescriptor(nvrhi::BindingSetItem i
 
     const auto& found = m_DescriptorIndexMap.find(item);
     if (found != m_DescriptorIndexMap.end())
+    {
+        // [remake] Deduplicated slot: one more owner keeps it alive.
+        if (size_t(found->second) < m_DescriptorRefCounts.size())
+            ++m_DescriptorRefCounts[found->second];
         return found->second;
+    }
 
     uint32_t capacity = m_DescriptorTable->getCapacity();
     bool foundFreeSlot = false;
@@ -135,6 +166,7 @@ DescriptorIndex DescriptorTableManager::CreateDescriptor(nvrhi::BindingSetItem i
             return -1;
         }
         m_AllocatedDescriptors.resize(newCapacity);
+        m_DescriptorRefCounts.resize(newCapacity);
         m_Descriptors.resize(newCapacity);
 
         // zero-fill the new descriptors
@@ -147,6 +179,7 @@ DescriptorIndex DescriptorTableManager::CreateDescriptor(nvrhi::BindingSetItem i
     item.slot = index;
     m_SearchStart = index + 1;
     m_AllocatedDescriptors[index] = true;
+    m_DescriptorRefCounts[index] = 1;
     m_Descriptors[index] = item;
     m_DescriptorIndexMap[item] = index;
     m_Device->writeDescriptorTable(m_DescriptorTable, item);
@@ -177,6 +210,18 @@ void DescriptorTableManager::ReleaseDescriptor(DescriptorIndex index)
 {
     std::unique_lock lock(m_Mutex);
 
+    if (size_t(index) >= m_Descriptors.size() || !m_AllocatedDescriptors[index])
+        return;
+
+    // [remake] Only the last handle release returns the slot to the free list; a deduplicated
+    // descriptor still referenced (and possibly read by the GPU) by another owner stays valid.
+    if (m_DescriptorRefCounts[index] > 1)
+    {
+        --m_DescriptorRefCounts[index];
+        return;
+    }
+    m_DescriptorRefCounts[index] = 1;
+
     nvrhi::BindingSetItem& descriptor = m_Descriptors[index];
 
     if (descriptor.resourceHandle)
@@ -192,6 +237,7 @@ void DescriptorTableManager::ReleaseDescriptor(DescriptorIndex index)
     m_Device->writeDescriptorTable(m_DescriptorTable, descriptor);
 
     m_AllocatedDescriptors[index] = false;
+    m_DescriptorRefCounts[index] = 0;
     m_SearchStart = std::min(m_SearchStart, index);
 }
 

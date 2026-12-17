@@ -734,6 +734,11 @@ namespace Host::Bootstrap
 		if (!g_active) {
 			return;
 		}
+		// [remake] Skyrim sets quitGame before tearing down cells and refs: stop touching world
+		// objects (SceneGraph workers especially) so nothing dereferences a half-destroyed refr.
+		if (const auto* main = RE::Main::GetSingleton(); !main || main->quitGame) {
+			return;
+		}
 		if (!g_ptEnabled.load(std::memory_order_acquire) || g_warmupActive.load(std::memory_order_acquire)) {
 			// PT is not rendering, but menu changes must still reach Scene::m_Settings: the menu saves
 			// its edit buffer and re-syncs from the scene, so a frozen m_Settings loses values.

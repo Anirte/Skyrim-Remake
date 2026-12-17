@@ -2,6 +2,7 @@
 #include "Renderer.h"
 #include "Scene.h"
 #include "SceneGraph.h"
+#include "Core/Mesh/LandLODMesh.h"  // [remake] SetOcclusionBufferStates
 
 namespace Pass
 {
@@ -63,7 +64,8 @@ namespace Pass
 		// [remake] Drain the pending updates under SceneGraph's lock: the writers run inside the
 		// Phase B ParallelFor, this pass runs on the render thread.
 		eastl::vector<LandLODUpdate> updates;
-		Scene::GetSingleton()->GetSceneGraph()->ConsumeLandLODUpdates(updates);
+		m_UpdateMeshes.clear();
+		Scene::GetSingleton()->GetSceneGraph()->ConsumeLandLODUpdates(updates, &m_UpdateMeshes);
 
 		for (const auto& update : updates) {
 			m_VertexUpdateData[numMeshes++] = update;
@@ -115,6 +117,14 @@ namespace Pass
 		if (!PrepareResources(commandList, numMeshes, vertexCount))
 			return;
 
+		// [remake] The dispatch writes m_LiveVertexBuffer through the bindless write table: move the
+		// landing buffers to UnorderedAccess and flush the barriers before the compute state is set.
+		for (auto* mesh : m_UpdateMeshes) {
+			if (mesh)
+				mesh->SetOcclusionBufferStates(commandList, true);
+		}
+		commandList->commitBarriers();
+
 		uint32_t currentSlot = GetRenderer()->GetCurrentSlot();
 
 		auto* scene = Scene::GetSingleton();
@@ -143,5 +153,12 @@ namespace Pass
 
 		auto vertexGroups = Util::Math::DivideRoundUp(vertexCount, 32u);
 		commandList->dispatch(numMeshes, vertexGroups);
+
+		// [remake] Hand the buffers back to the trace/BLAS readers once the occluder has finished.
+		for (auto* mesh : m_UpdateMeshes) {
+			if (mesh)
+				mesh->SetOcclusionBufferStates(commandList, false);
+		}
+		commandList->commitBarriers();
 	}
 }

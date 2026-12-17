@@ -33,6 +33,9 @@ namespace Pass
 		RingBuffer m_Buffer;
 
 		eastl::array<LandLODUpdate, MAX_MESHES> m_VertexUpdateData;
+		// [remake] Owning meshes of this frame's updates, used to bracket the dispatch with
+		// SetOcclusionBufferStates + commitBarriers (UAV before, SRV|AccelStructBuildInput after).
+		eastl::vector<LandLODMesh*> m_UpdateMeshes;
 	public:
 		LandLODOccluder(Renderer* renderer);
 

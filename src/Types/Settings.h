@@ -318,6 +318,8 @@ struct ExperimentalSettings
 	bool Grass3D = true;
 	// [remake][grasscover] GPU-spawned dense 3D grass cover around the camera (16 BLAS templates).
 	bool GrassCover = true;
+	// [remake][grasscover] Grass season mode: 0=auto (RE::Calendar), 1=spring, 2=summer, 3=autumn, 4=winter.
+	int GrassSeasonMode = 0;
 };
 
 enum struct TimingMode

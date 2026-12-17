@@ -2707,12 +2707,17 @@ InstancedData* SceneGraph::GetOrCreateInstancedData(RE::BSTriShape* a_geometry)
 	return GetOrCreateInstancedDataNoLock(m_InstancedData, a_geometry);
 }
 
-void SceneGraph::ConsumeLandLODUpdates(eastl::vector<LandLODUpdate>& a_out)
+void SceneGraph::ConsumeLandLODUpdates(eastl::vector<LandLODUpdate>& a_out, eastl::vector<LandLODMesh*>* a_meshesOut)
 {
 	std::scoped_lock lock(m_LandLODUpdateMutex);  // [remake]
 	a_out.reserve(a_out.size() + m_LandLODMeshUpdates.size());
-	for (auto& [mesh, update] : m_LandLODMeshUpdates)
+	if (a_meshesOut)
+		a_meshesOut->reserve(a_meshesOut->size() + m_LandLODMeshUpdates.size());
+	for (auto& [mesh, update] : m_LandLODMeshUpdates) {
 		a_out.push_back(update);
+		if (a_meshesOut)
+			a_meshesOut->push_back(mesh);
+	}
 	m_LandLODMeshUpdates.clear();
 }
 
@@ -2999,7 +3004,9 @@ void SceneGraph::LogWorldDiagnostics(const float3& a_cameraPos, const float3& a_
 		entry.facing = offset.Dot(a_cameraForward);
 		entry.center = center;
 
-		if (auto* owner = cluster->m_Owner) {
+		// [remake] Resolve the owner through the engine handle: a destroyed refr yields nullptr.
+		if (auto ownerPtr = cluster->m_OwnerHandle.get()) {
+			auto* owner = ownerPtr.get();
 			if (auto* base = owner->GetBaseObject()) {
 				if (const char* editorID = base->GetFormEditorID(); editorID && *editorID) {
 					entry.owner = editorID;

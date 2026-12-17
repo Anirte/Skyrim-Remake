@@ -19,7 +19,10 @@
 cbuffer GrassCover : register(b0)
 {
     float4 CameraPos;        // xyz = eye, w = time (seconds)
-    float4 CameraForward;    // xyz = normalized camera forward (+first column of NiCamera world.rotate), w = cosine margin (0.0 = front hemisphere)
+    float4 CameraForward;    // xyz = normalized camera forward (+first column of NiCamera world.rotate), w = Ring-1 cosine margin (0.28)
+    float4 Ring2Params;      // x = Ring-2 cosine margin (0.32), y = water height, z = water valid flag, w = pad
+    float4 SeasonWeights;    // x=spring, y=summer, z=autumn, w=winter (sum = 1, cyclic day-of-year)
+    float4 SeasonParams;     // x=frostBase, y=snowFlatten, z=heightScaleMul, w=dayOfYear/365
     float4 WindDir;          // xy = unit wind direction, z = strength, w = wave frequency
     float4 PrevWindDir;      // xy = prev wind dir, z = prev wind strength, w = prev time (seconds)
     float4 GridParams;       // x = radius max, y = world cell step, z = fade start, w = fade end
@@ -341,8 +344,8 @@ bool SampleClipmapHeight(float2 worldXY, out float outZ)
 }
 
 // [remake] Coarse terrain occlusion along the eye->target segment: 6 clipmap samples,
-// occluded only when a valid land sample rises >95u above the segment (ridge-safe margin).
-bool IsOccludedByTerrain(float3 eyePos, float3 targetPos)
+// occluded only when a valid land sample rises more than margin above the segment.
+bool IsOccludedByTerrainMargin(float3 eyePos, float3 targetPos, float margin)
 {
     const float steps[6] = { 0.20f, 0.34f, 0.48f, 0.62f, 0.76f, 0.88f };
     [unroll]
@@ -350,10 +353,15 @@ bool IsOccludedByTerrain(float3 eyePos, float3 targetPos)
     {
         const float3 p = lerp(eyePos, targetPos, steps[i]);
         float landZ;
-        if (SampleClipmapHeight(p.xy, landZ) && landZ > p.z + 95.0f)
+        if (SampleClipmapHeight(p.xy, landZ) && landZ > p.z + margin)
             return true;
     }
     return false;
+}
+
+bool IsOccludedByTerrain(float3 eyePos, float3 targetPos)
+{
+    return IsOccludedByTerrainMargin(eyePos, targetPos, 95.0f);
 }
 
 float SampleExclusionMap(float2 worldXY)
@@ -506,6 +514,32 @@ float ComputeRockClearance(float3 hitPos, float3 groundNormal, float baseAngle)
     return minClearance;
 }
 
+// [remake][grasscover] World-space value noise (smooth, non-tiling) for biological mottling.
+float ValueNoise2D(float2 p)
+{
+    const int2 i = (int2)floor(p);
+    float2 f = frac(p);
+    f = f * f * (3.0f - 2.0f * f);
+    const uint2 c = (uint2)i;
+    const float n00 = Hash01(HashU32(c.x * 374761393u + c.y * 668265263u));
+    const float n10 = Hash01(HashU32((c.x + 1u) * 374761393u + c.y * 668265263u));
+    const float n01 = Hash01(HashU32(c.x * 374761393u + (c.y + 1u) * 668265263u));
+    const float n11 = Hash01(HashU32((c.x + 1u) * 374761393u + (c.y + 1u) * 668265263u));
+    return lerp(lerp(n00, n10, f.x), lerp(n01, n11, f.x), f.y);
+}
+
+// [remake][grasscover] sRGB -> Linear once (tundra palette is authored in sRGB).
+float3 TundraLinear(float3 srgb01)
+{
+    return pow(max(srgb01, 0.0f), 2.2f);
+}
+
+// [remake][grasscover] Season-blended sRGB colour from four reference values.
+float3 BlendSeason(float3 sp, float3 su, float3 au, float3 wi)
+{
+    return sp * SeasonWeights.x + su * SeasonWeights.y + au * SeasonWeights.z + wi * SeasonWeights.w;
+}
+
 void WriteRejected(uint slot)
 {
     const uint off = slot * 64u;
@@ -533,17 +567,29 @@ void Main(uint3 tid : SV_DispatchThreadID)
 
     WriteRejected(slot);
 
-    // Two world-hashed ring grids: slots 0..65535 -> Ring 0 (256x256, step 20 u), slots
-    // 65536..91135 -> Ring 1 (160x160, step 80 u, mid LOD 33..92 m).
-    const bool isMidRing = slot >= 65536u;
+    // Three world-hashed ring grids: slots 0..65535 -> Ring 0 (256x256, step 20 u), slots
+    // 65536..91135 -> Ring 1 (160x160, step 80 u, mid LOD 33..92 m), slots 91136..107519 ->
+    // Ring 2 (128x128, step 250 u, far LOD 88..228 m, clipmap-only, no RayQuery).
+    const bool isFarRing = slot >= 91136u;
+    const bool isMidRing = !isFarRing && slot >= 65536u;
     const uint kMidSide = 160u;
-    const uint localSlot = isMidRing ? (slot - 65536u) : slot;
-    const float cellStep = isMidRing ? 80.0f : max(GridParams.y, 1.0f);
+    const uint kFarSide = 128u;
+    const uint localSlot = isFarRing ? (slot - 91136u) : (isMidRing ? (slot - 65536u) : slot);
+    const float cellStep = isFarRing ? 250.0f : (isMidRing ? 80.0f : max(GridParams.y, 1.0f));
     const int2 cameraCell = int2(floor(CameraPos.xy / cellStep));
     int2 slotCell;
     int2 camMod;
     int2 d;
-    if (isMidRing)
+    if (isFarRing)
+    {
+        const int side = int(kFarSide);
+        slotCell = int2(int(localSlot % kFarSide), int(localSlot / kFarSide));
+        camMod = int2(((cameraCell.x % side) + side) % side, ((cameraCell.y % side) + side) % side);
+        d = int2((slotCell.x - camMod.x + side) % side, (slotCell.y - camMod.y + side) % side);
+        d = int2(d.x > side / 2 ? d.x - side : d.x,
+                 d.y > side / 2 ? d.y - side : d.y);
+    }
+    else if (isMidRing)
     {
         const int side = int(kMidSide);
         slotCell = int2(int(localSlot % kMidSide), int(localSlot / kMidSide));
@@ -569,18 +615,36 @@ void Main(uint3 tid : SV_DispatchThreadID)
     const float2 xy = (float2(worldCell) + 0.5f + jitter) * cellStep;
 
     const float distanceToEye = length(xy - CameraPos.xy);
-    if (!isMidRing)
+    if (!isMidRing && !isFarRing)
     {
         if (distanceToEye > GridParams.x + cellStep)
             return;
+    }
+    else if (isFarRing)
+    {
+        // Ring 2: 6200..16000 u (~88..228 m) far carpet.
+        if (distanceToEye < 6200.0f || distanceToEye > 16000.0f)
+            return;
+        if (dot(CameraForward.xy, CameraForward.xy) > 1e-4f)
+        {
+            const float2 toTuft = xy - CameraPos.xy;
+            if (distanceToEye > 1e-3f)
+            {
+                const float2 dirXY = toTuft / distanceToEye;
+                const float2 fwdXY = normalize(CameraForward.xy);
+                if (dot(dirXY, fwdXY) < Ring2Params.x)
+                    return; // WriteRejected(slot) already ran at thread start.
+            }
+        }
     }
     else
     {
         if (distanceToEye < 2150.0f || distanceToEye > 6350.0f)
             return;
 
-        // [remake] Wide frustum cull far behind the camera (Ring 1 only; Ring 0 stays 360 deg).
-        if (distanceToEye > 2700.0f && dot(CameraForward.xy, CameraForward.xy) > 1e-4f)
+        // [remake] Narrowed frustum cone for Ring 1 (> 45 m): cosine 0.28 (~147 deg full cone)
+        // still covers ultrawide 21:9 with margin while dropping tufts far off the screen sides.
+        if (distanceToEye > 3200.0f && dot(CameraForward.xy, CameraForward.xy) > 1e-4f)
         {
             const float2 toTuft = xy - CameraPos.xy;
             const float toLen = length(toTuft);
@@ -595,16 +659,18 @@ void Main(uint3 tid : SV_DispatchThreadID)
     }
 
     const float excl = SampleExclusionMap(xy);
-    if (!isMidRing && excl > 0.65f)
+    if (!isMidRing && !isFarRing && excl > 0.65f)
         return;
     if (isMidRing && excl > 0.55f)
+        return;
+    if (isFarRing && excl > 0.75f)
         return;
 
     float surfaceZ = 0.0f;
     float noGrassWeight = 0.0f;
     float3 slopeNormal = float3(0.0f, 0.0f, 1.0f);
 
-    if (!isMidRing)
+    if (!isMidRing && !isFarRing)
     {
         Instance landInst;
         Mesh landMesh;
@@ -641,6 +707,30 @@ void Main(uint3 tid : SV_DispatchThreadID)
         slopeNormal = normalize(float3((surfaceZ - zx) / probeStep, (surfaceZ - zy) / probeStep, 1.0f));
         if (slopeNormal.z < 0.56f)
             return;
+    }
+    else if (isFarRing)
+    {
+        // Ring 2: heightfield clipmap cascade 1 only (no RayQuery): central differences for slope.
+        bool cValid = false;
+        const float clipZ = SampleClipmapCascade(1u, xy, cValid);
+        if (!cValid)
+            return; // WriteRejected(slot) already ran at thread start.
+        if (IsOccludedByTerrainMargin(CameraPos.xyz, float3(xy, clipZ + 24.0f), 130.0f))
+            return;
+        bool v0, v1, v2, v3;
+        const float hxp = SampleClipmapCascade(1u, xy + float2(288.0f, 0.0f), v0);
+        const float hxm = SampleClipmapCascade(1u, xy - float2(288.0f, 0.0f), v1);
+        const float hyp = SampleClipmapCascade(1u, xy + float2(0.0f, 288.0f), v2);
+        const float hym = SampleClipmapCascade(1u, xy - float2(0.0f, 288.0f), v3);
+        if (!v0 || !v1 || !v2 || !v3)
+            return;
+        const float inv2Step = 1.0f / 576.0f;
+        slopeNormal = normalize(float3(-(hxp - hxm) * inv2Step, -(hyp - hym) * inv2Step, 1.0f));
+        if (slopeNormal.z < 0.65f)
+            return;
+        if (Ring2Params.z > 0.5f && clipZ < Ring2Params.y + 12.0f)
+            return;
+        surfaceZ = clipZ;
     }
     else
     {
@@ -719,7 +809,7 @@ void Main(uint3 tid : SV_DispatchThreadID)
     EvalTrample(hitPos, cellAngle, TrampleActors, TrampleActorCount, trampleDir, trampleAmt);
 
     float minClearance = 46.0f;
-    if (!isMidRing && trampleAmt <= 0.05f)
+    if (!isMidRing && !isFarRing && trampleAmt <= 0.05f)
     {
         if (BlockedAbove(hitPos))
             return;
@@ -736,15 +826,99 @@ void Main(uint3 tid : SV_DispatchThreadID)
     const float field = FieldNoise(hitPos.xy) * 0.5f + 0.5f;
     float scale = (0.75f + 0.55f * field) * (0.90f + 0.20f * Hash01(h ^ 0xfd7046c5u));
     scale *= lerp(0.78f, 1.26f, Hash01(clumpHash ^ 0x9e3779b9u));
-    if (!isMidRing)
+    float scaleXY = scale;
+    float scaleZ = scale;
+    if (!isMidRing && !isFarRing)
     {
         const float fadeT = saturate((distanceToEye - GridParams.z) / max(GridParams.w - GridParams.z, 1.0f));
         scale *= lerp(1.0f, 0.72f, fadeT);
+        scaleXY = scale;
+        scaleZ = scale;
+    }
+    else if (isFarRing)
+    {
+        // Ring 2: wider clumps (1.45..1.85 x), taller (1.1..1.3 x), smooth fade-in 82..95 m / fade-out 200..228 m.
+        const float fadeIn = smoothstep(4100.0f, 4750.0f, distanceToEye);
+        const float fadeOut = 1.0f - smoothstep(10000.0f, 11400.0f, distanceToEye);
+        const float ringFade = saturate(fadeIn * fadeOut);
+        scaleXY *= lerp(1.45f, 1.85f, Hash01(h ^ 0x3c6ef372u)) * ringFade;
+        scaleZ *= lerp(1.10f, 1.30f, Hash01(h ^ 0xa54ff53au)) * ringFade;
+        if (ringFade < 0.999f && Hash01(h ^ 0x510e527fu) > ringFade)
+            return;
     }
     else
     {
         scale *= 1.25f * smoothstep(2150.0f, 2550.0f, distanceToEye) * (1.0f - smoothstep(5300.0f, 6350.0f, distanceToEye));
+        scaleXY = scale;
+        scaleZ = scale;
     }
+
+    // [remake][grasscover] Biological distribution (all rings, world-space, no extra RayQuery):
+    // slope response, curvature (concave vs convex), two-level mottling, seasonal ecotype palette.
+    const float nzSlope = slopeNormal.z;
+    if (nzSlope < 0.819f)
+    {
+        WriteRejected(slot);
+        return;
+    }
+    float slopeScaleZ = 1.0f;
+    float slopeDensity = 1.0f;
+    if (nzSlope < 0.978f)
+    {
+        if (nzSlope >= 0.906f)
+        {
+            const float t = saturate((0.978f - nzSlope) / 0.072f);
+            slopeScaleZ = lerp(1.0f, 0.55f, t);
+            slopeDensity = lerp(1.0f, 0.60f, t);
+        }
+        else
+        {
+            const float t = saturate((0.906f - nzSlope) / 0.087f);
+            slopeScaleZ = lerp(0.55f, 0.30f, t);
+            slopeDensity = lerp(0.60f, 0.16f, t);
+        }
+    }
+    // Curvature (Laplacian of the clipmap): > 0 = wet hollow, < 0 = dry wind-swept ridge.
+    float curv = 0.0f;
+    if (isFarRing)
+    {
+        bool vL, vR, vD, vU;
+        const float hL = SampleClipmapCascade(1u, xy + float2(-288.0f, 0.0f), vL);
+        const float hR = SampleClipmapCascade(1u, xy + float2(288.0f, 0.0f), vR);
+        const float hD = SampleClipmapCascade(1u, xy + float2(0.0f, -288.0f), vD);
+        const float hU = SampleClipmapCascade(1u, xy + float2(0.0f, 288.0f), vU);
+        if (vL && vR && vD && vU)
+            curv = 0.25f * (hL + hR + hD + hU) - surfaceZ;
+        curv /= 90.0f;
+    }
+    else
+    {
+        float hL, hR, hD, hU;
+        if (SampleClipmapHeight(xy + float2(-160.0f, 0.0f), hL) &&
+            SampleClipmapHeight(xy + float2(160.0f, 0.0f), hR) &&
+            SampleClipmapHeight(xy + float2(0.0f, -160.0f), hD) &&
+            SampleClipmapHeight(xy + float2(0.0f, 160.0f), hU))
+            curv = 0.25f * (hL + hR + hD + hU) - surfaceZ;
+        curv /= 45.0f;
+    }
+    const float curvN = clamp(curv, -1.0f, 1.0f);
+    const float concave = saturate(curvN);
+    const float convex = saturate(-curvN);
+
+    // Two-level world-space mottling: macro biome patches (~18-28 m) + clump micro noise (~2-4 m).
+    const float macro = saturate(ValueNoise2D(hitPos.xy / 1600.0f) * 0.65f + ValueNoise2D(hitPos.xy / 820.0f + 17.3f) * 0.35f);
+    const float micro = ValueNoise2D(hitPos.xy / 220.0f + 3.1f);
+    const float microOpen = lerp(0.55f, 1.0f, smoothstep(0.10f, 0.55f, micro));
+    const float macroOpen = lerp(0.55f, 1.0f, smoothstep(0.12f, 0.72f, macro));
+    float bioDensity = slopeDensity * microOpen * macroOpen * (1.0f + 0.30f * concave - 0.45f * convex);
+    bioDensity = saturate(bioDensity);
+    if (Hash01(h ^ 0x6a09e667u) > bioDensity)
+    {
+        WriteRejected(slot);
+        return;
+    }
+    scaleXY *= lerp(1.0f, 1.14f, concave);
+    scaleZ *= slopeScaleZ * (1.0f + 0.22f * concave - (0.28f + 0.12f * macro) * convex) * SeasonParams.z;
 
     float openness = 1.0f;
     if (noGrassWeight > 0.18f)
@@ -784,7 +958,15 @@ void Main(uint3 tid : SV_DispatchThreadID)
 
     const float3 windUp = normalize(groundUp + float3(windDir * bend, 0.0f));
     const float3 flatTarget = normalize(float3(trampleDir.x, trampleDir.y, 0.16f));
-    const float3 finalUp = normalize(lerp(windUp, flatTarget, trampleAmt * 0.92f));
+    float3 finalUp = normalize(lerp(windUp, flatTarget, trampleAmt * 0.92f));
+    // [remake][grasscover] Winter: slight snow/wind lean, never buried under the terrain.
+    const float winterFlatten = saturate(SeasonParams.y);
+    if (winterFlatten > 0.001f)
+    {
+        const float3 winterUp = normalize(groundUp + float3(windDir * (0.14f * winterFlatten), -0.10f * winterFlatten));
+        finalUp = normalize(lerp(finalUp, winterUp, 0.65f * winterFlatten));
+        scaleZ *= 1.0f - 0.22f * winterFlatten;
+    }
     const float squashZ = lerp(1.0f, 0.38f, trampleAmt);
 
     float2 prevTrampleDir;
@@ -795,17 +977,17 @@ void Main(uint3 tid : SV_DispatchThreadID)
     const float3 prevFinalUp = normalize(lerp(prevWindUp, prevFlatTarget, prevTrampleAmt * 0.92f));
     const float prevSquashZ = lerp(1.0f, 0.38f, prevTrampleAmt);
 
-    const float3 axisX = sideAxis * scale;
-    const float3 axisY = fwdAxis * scale;
-    const float3 axisZ = finalUp * (scale * squashZ);
-    const float3 prevAxisZ = prevFinalUp * (scale * prevSquashZ);
+    const float3 axisX = sideAxis * scaleXY;
+    const float3 axisY = fwdAxis * scaleXY;
+    const float3 axisZ = finalUp * (scaleZ * squashZ);
+    const float3 prevAxisZ = prevFinalUp * (scaleZ * prevSquashZ);
 
     const float3 row0 = float3(axisX.x, axisY.x, axisZ.x);
     const float3 row1 = float3(axisX.y, axisY.y, axisZ.y);
     const float3 row2 = float3(axisX.z, axisY.z, axisZ.z);
 
-    // Static 3D archetype strictly from worldCell: 0..3 near ring, 4..5 mid LOD ring.
-    const uint templateIdx = isMidRing
+    // Static 3D archetype strictly from worldCell: 0..3 near ring, 4..5 mid/far LOD rings.
+    const uint templateIdx = (isMidRing || isFarRing)
         ? (4u + (HashU32(h ^ 0x27d4eb2fu) & 1u))
         : (HashU32(h ^ 0x27d4eb2fu) & 3u);
 
@@ -817,7 +999,9 @@ void Main(uint3 tid : SV_DispatchThreadID)
     // offset 52 = InstanceContributionToHitGroupIndex (24 bit) | Flags (8 bit), offset 56 = BLAS address.
     const uint instanceId = (GRASS_COVER_INSTANCE_ID_BASE + slot) & 0xFFFFFFu;
     InstanceDescs.Store(off + 48u, instanceId | (0x10u << 24));
-    InstanceDescs.Store(off + 52u, 0u);
+    // [remake] Ring 2 (> 88 m): FORCE_OPAQUE (0x4) skips the alpha-test loop on the far carpet.
+    const uint instanceFlags = isFarRing ? 0x4u : 0u;
+    InstanceDescs.Store(off + 52u, instanceFlags << 24);
     InstanceDescs.Store2(off + 56u, TemplateData[templateIdx].xy);
 
     GrassCoverMeta meta = (GrassCoverMeta)0;
@@ -827,10 +1011,37 @@ void Main(uint3 tid : SV_DispatchThreadID)
     meta.PrevTransform[0] = float4(axisX.x, axisY.x, prevAxisZ.x, hitPos.x);
     meta.PrevTransform[1] = float4(axisX.y, axisY.y, prevAxisZ.y, hitPos.y);
     meta.PrevTransform[2] = float4(axisX.z, axisY.z, prevAxisZ.z, hitPos.z);
-    const uint palIdx = HashU32(clumpHash ^ 0x51ED270Bu) % max(PaletteCount, 1u);
-    const float4 tint = (PaletteCount > 0u) ? Palette[min(palIdx, 7u)] : float4(0.24f, 0.20f, 0.09f, 1.0f);
-    const float tintVar = 0.94f + 0.12f * Hash01(h ^ 0xb55a4f09u);
-    meta.Tint = float4(max(tint.rgb * tintVar, float3(0.06f, 0.05f, 0.025f)), 1.0f);
+    // [remake][grasscover] Seasonal north-tundra palette: 3 ecotypes blended by curvature + macro noise,
+    // authored in sRGB and converted to Linear exactly once. Tint.rgb = linear tip albedo.
+    const float3 cSedge = TundraLinear(BlendSeason(float3(0.435f, 0.463f, 0.282f), float3(0.369f, 0.427f, 0.231f), float3(0.596f, 0.533f, 0.267f), float3(0.482f, 0.459f, 0.384f)));
+    const float3 cStraw = TundraLinear(BlendSeason(float3(0.588f, 0.514f, 0.357f), float3(0.573f, 0.537f, 0.361f), float3(0.647f, 0.541f, 0.322f), float3(0.553f, 0.525f, 0.455f)));
+    const float3 cShrub = TundraLinear(BlendSeason(float3(0.494f, 0.424f, 0.329f), float3(0.400f, 0.416f, 0.263f), float3(0.557f, 0.267f, 0.165f), float3(0.416f, 0.376f, 0.345f)));
+    const float3 cLichen = TundraLinear(BlendSeason(float3(0.659f, 0.659f, 0.604f), float3(0.745f, 0.749f, 0.659f), float3(0.714f, 0.698f, 0.612f), float3(0.749f, 0.761f, 0.745f)));
+    const float lichenNoise = ValueNoise2D(hitPos.xy / 310.0f + float2(5.1f, 9.3f));
+    const float shrubNoise = ValueNoise2D(hitPos.xy / 430.0f + float2(11.7f, 2.9f));
+    float wLichen = saturate(convex * 0.85f + saturate(lichenNoise - 0.68f) * 0.70f);
+    wLichen *= 1.0f - 0.40f * SeasonWeights.w;
+    float wShrub = saturate(convex * 0.65f + (shrubNoise - 0.52f) * 0.80f + 0.15f * convex * (SeasonWeights.z + SeasonWeights.x));
+    wShrub *= 1.0f - wLichen;
+    float wSedge = saturate(concave * 0.75f + (0.50f - macro) * 1.10f + 0.30f * (SeasonWeights.x + SeasonWeights.z));
+    const float ecSum = wSedge + wShrub + wLichen;
+    const float wStraw = max(0.0f, 1.0f - ecSum);
+    float3 tuftColor = cSedge * wSedge + cStraw * wStraw + cShrub * wShrub + cLichen * wLichen;
+    float tintNorm = wSedge + wStraw + wShrub + wLichen;
+    if (tintNorm < 1e-3f)
+        tuftColor = cStraw;
+    else
+        tuftColor /= tintNorm;
+    const float tintVar = 0.92f + 0.16f * Hash01(h ^ 0xb55a4f09u);
+    tuftColor *= tintVar;
+    // Lichen patches are low and flat; shrub cushions slightly lower than grass.
+    scaleZ *= lerp(1.0f, lerp(0.35f, 0.50f, Hash01(h ^ 0x7f4a7c15u)), saturate(wLichen * 1.6f));
+    scaleZ *= lerp(1.0f, 0.78f, saturate(wShrub * 1.2f));
+    // [remake][grasscover] Local frost: base by season + altitude above the eye (higher ground freezes earlier).
+    const float frostLocal = saturate(SeasonParams.x + saturate((hitPos.z - CameraPos.z) / 3000.0f) * 0.45f);
+    const float3 frostColor = TundraLinear(float3(0.784f, 0.812f, 0.831f));
+    tuftColor = lerp(tuftColor, frostColor, saturate(frostLocal * 0.55f));
+    meta.Tint = float4(max(tuftColor, float3(0.045f, 0.04f, 0.02f)), 1.0f);
     meta.TemplateSlot = TemplateData[templateIdx].z;
     Metas[slot] = meta;
 }

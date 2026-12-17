@@ -319,7 +319,9 @@ public:
 
 	// [remake] Thread-safe read side: moves every pending LandLOD update into a_out and clears
 	// the map. The occluder pass runs on the render thread while Phase B may still be writing.
-	void ConsumeLandLODUpdates(eastl::vector<LandLODUpdate>& a_out);
+	// [remake] a_meshesOut (optional) receives the owning meshes in the same order so the occluder
+	// pass can bracket its dispatch with SetOcclusionBufferStates + commitBarriers.
+	void ConsumeLandLODUpdates(eastl::vector<LandLODUpdate>& a_out, eastl::vector<LandLODMesh*>* a_meshesOut = nullptr);
 
 	// [remake] Guards m_InstancedData / InstancedData payload access outside SceneGraph.
 	std::mutex& GetInstancedDataMutex() const { return m_InstancedDataMutex; }

@@ -527,6 +527,17 @@ void ClusterManager::Flush(nvrhi::ICommandList* commandList)
 		batch.numClas = numClas;
 	}
 
+	// [remake] Guard against failed buffer creation (e.g. CreateCommittedResource failure):
+	// never pass nullptr buffers into setBufferState/requireBufferState (crash in nvrhi).
+	if (!batch.vertexBuf || !batch.indexBuf || !batch.clasArgsBuf || !batch.clasCountBuf ||
+		!batch.clasAddrsBuf || !batch.clasSizesBuf || !batch.clasScratchBuf || !batch.clasOutBuf ||
+		!batch.blasArgsBuf || !batch.blasCountBuf || !batch.blasAddrsBuf || !batch.blasSizesBuf ||
+		!batch.blasScratchBuf || !batch.blasOutBuf || !batch.blasReadbackBuf || !batch.clasSizesReadbackBuf) {
+		logger::error("[RTXMG] Flush: buffer creation failed for batch (numClas={} numBlas={}, clasOut={} blasOut={}); skipping batch",
+			numClas, numBlas, bool(batch.clasOutBuf), bool(batch.blasOutBuf));
+		return;
+	}
+
 	const uint64_t vBase = batch.vertexBuf->getGpuVirtualAddress();
 	const uint64_t iBase = batch.indexBuf->getGpuVirtualAddress();
 	const uint64_t cAddrBase = batch.clasAddrsBuf->getGpuVirtualAddress();

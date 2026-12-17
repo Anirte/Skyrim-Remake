@@ -18,7 +18,9 @@ public:
 	static constexpr uint32_t kGridSize = 128;
 	static constexpr uint32_t kCellCount = kGridSize * kGridSize;
 	static constexpr float kInvalidHeight = -1.0e6f;
-	static constexpr std::array<float, kCascadeCount> kSteps{ 64.0f, 256.0f };
+	// [remake] Cascade 1 widened 256 -> 288 u (128 cells x 288 = 36864 u span, >= 18000 u around the player)
+	// so Ring 2 (88..228 m) samples valid heights and the terrain occlusion stays inside the grid.
+	static constexpr std::array<float, kCascadeCount> kSteps{ 64.0f, 288.0f };
 
 	static HeightfieldClipmap* GetSingleton();
 

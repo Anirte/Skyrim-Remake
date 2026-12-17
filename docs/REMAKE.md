@@ -15,7 +15,7 @@ CreationEngineRaytracing/
     weather/        ← НАША локальная погода (3 файла)
     include/        ← НАШ RemakeConfig.hlsli
     Tonemap.hlsl, PreviewComposite.hlsl  ← НАШИ пост-шейдеры (корень)
-  docs/             ← документация ремейка (E0/E1-аудиты, TECH-2026, WEATHER_SYSTEM_PLAN, этот файл)
+  docs/             ← документация ремейка (TECH-2026, Base Fixes, WEATHER_SYSTEM_PLAN, GEOMETRY_VOXEL_NANITE_PLAN, этот файл)
   src/Remake/       ← НАШ C++: Extract (слой решений поверх CommonLib)
   src/Weather/      ← НАШ C++: WeatherField, LocalWeather, LocalState
   src/Core, src/Pass, src/Host, ... ← C++ CERT: extraction-слой оставляем и наращиваем
@@ -40,9 +40,9 @@ CreationEngineRaytracing/
 - **Э3/Э4** (meshlets/воксели): наши источники геометрии; утилиты скининга переписываются.
 - **Э5**: физическое удаление `shaders/old/` и мёртвых пассов из C++.
 - C++ extraction (`src/Core`, `Scene`, `Hooks`, `Host`) **не удаляется** — это мост к движку,
-  аудируется и наращивается (см. docs/E1-layer1-inventory.md).
+  аудируется и наращивается (см. src/Remake/Extract/RemakeExtract.*).
 
-## Статус (13.12.2026)
+## Статус (17.12.2026)
 
 - Э0 ✅ каркас, аудиты, флаг `RemakePipeline` (`src/Types/Settings.h`, чекбокс в `src/Host/PerfMenu.cpp`).
 - Э1 ✅ контракт поверхности + адаптер + C++ `src/Remake/Extract` (собран в DLL).
@@ -55,6 +55,6 @@ CreationEngineRaytracing/
 - Атмосфера 🟡: `shaders/atmosphere/` (LUT, облака, SDF, `SkyHemisphere.hlsl`), `src/Pass/Utility/Atmosphere.cpp`.
 - Погода 🟡 прототип: `src/Weather/`, `shaders/weather/`, `interop/AtmosphereData.hlsli`; собрано, но
   поведение и цена кадра в игре не измерялись (`WEATHER_SYSTEM_PLAN.md`, §1).
-- Э3 (meshlet DAG), Э4 (voxel/HLOD), Э8 (sidecar/OpenPBR/NTC) ⬜ не начато — см. `TECH-2026.md` §7.
-- Ускорение непрямого света («свет навстречу» + фокальные авто-порталы) ⬜ не начато — `TECH-2026.md` §5.
-- Сверка пунктов аудита `Base Fixes.md` — `TECH-2026.md` §8.
+- Э3 (meshlet DAG), Э4 (voxel/HLOD), Э8 (sidecar/OpenPBR/NTC) ⬜ не начато — см. `Base Fixes.md` §5.
+- Ускорение непрямого света («свет навстречу» + фокальные авто-порталы) ⬜ не начато — `Base Fixes.md` §5, `TECH-2026.md` §5.
+- Сверка пунктов аудита `Base Fixes.md` — `Base Fixes.md` §6.

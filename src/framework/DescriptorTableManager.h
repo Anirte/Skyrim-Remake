@@ -46,13 +46,14 @@ public:
     // For ResourceDescriptorHeap Index instead of a table relative index
     // This value is volatile if the descriptor table resizes and needs to be refetched
     [[nodiscard]] DescriptorIndex GetIndexInHeap() const;
-    void Reset() { m_DescriptorIndex = -1; m_Manager.reset(); }
+    void Reset();
 
-    // Movable but non-copyable
+    // Movable but non-copyable. [remake] Move steals the index so the moved-from handle does not
+    // release a reference the destination still owns.
     DescriptorHandle(const DescriptorHandle&) = delete;
-    DescriptorHandle(DescriptorHandle&&) = default;
+    DescriptorHandle(DescriptorHandle&& a_rhs) noexcept;
     DescriptorHandle& operator=(const DescriptorHandle&) = delete;
-    DescriptorHandle& operator=(DescriptorHandle&&) = default;
+    DescriptorHandle& operator=(DescriptorHandle&& a_rhs) noexcept;
 };
 
 class DescriptorTableManager : public eastl::enable_shared_from_this<DescriptorTableManager>
@@ -93,6 +94,8 @@ protected:
     eastl::vector<nvrhi::BindingSetItem> m_Descriptors;
     eastl::unordered_map<nvrhi::BindingSetItem, DescriptorIndex, BindingSetItemHasher, BindingSetItemsEqual> m_DescriptorIndexMap;
     eastl::vector<bool> m_AllocatedDescriptors;
+    // [remake] Per-slot reference count: a deduplicated slot stays alive until every handle drops it.
+    eastl::vector<uint32_t> m_DescriptorRefCounts;
     int m_SearchStart = 0;
     uint32_t m_MaxCapacity = 0;
     bool m_CapacityReported = false;

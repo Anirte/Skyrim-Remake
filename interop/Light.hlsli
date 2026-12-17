@@ -37,4 +37,13 @@ INTEROP_DATA_STRUCT(Light, 16)
 };
 VALIDATE_CBUFFER(LightData, 16);
 
+#ifndef __cplusplus
+// [remake] Guard the inverse radius used by the falloff window: a zero or subnormal Radius
+// would otherwise produce Inf/NaN in the shader (1.0f / Radius).
+float SafeLightInvRadius(Light l)
+{
+    return 1.0f / max((float)l.Radius, 1e-3f);
+}
+#endif
+
 #endif

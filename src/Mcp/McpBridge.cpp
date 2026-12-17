@@ -1571,7 +1571,7 @@ void McpBridge::HandleCommand(const std::string& a_name, const std::vector<std::
 			return;
 		}
 		const double value = std::atof(a_args[1].c_str());
-		if (Host::PerfMenu::SetSettingByName(a_args[0], value)) {
+		if (Host::PerfMenu::SetSettingStringValue(a_args[0], a_args[1]) || Host::PerfMenu::SetSettingByName(a_args[0], value)) {
 			WriteResponse(a_commandPath, true, { std::format("set={}", a_args[0]), std::format("value={}", a_args[1]) });
 		} else {
 			WriteResponse(a_commandPath, false, { "reason=unknown setting " + a_args[0] });

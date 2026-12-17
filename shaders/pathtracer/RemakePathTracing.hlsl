@@ -151,6 +151,9 @@ float2 EvalHemiUV(float3 dir)
 // Each invocation starts in the camera cell. Both sides use camera-space
 // aligned world transforms but live in disjoint instance masks.
 static bool gRemoteSide = false;
+// [remake] When true, GrassCover instances (bit 16) are excluded from the tracing mask: used for
+// SHaRC probes and secondary bounces; primary rays and their direct-light shadows still see grass.
+static bool gExcludeGrass = false;
 bool OutsideWindow() { return (Atmosphere.OpenSky != 0u) != gRemoteSide; }
 // [remake] 51 = Default(1) | Water(2) | GrassCover(16) | Foliage(32); FrustumCulled(4) is excluded
 // exactly like the upstream primary ray (TraceRayStandard: INSTANCE_MASK & ~FRUSTUM_CULLED_MASK).
@@ -246,7 +249,7 @@ TraceResult TraceSegment(float3 origin, float3 dir, float tMin, float tMax, inou
     // [remake] Same ray flags as upstream TraceRayStandard (Rays.hlsli):
     // RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES.
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
-    q.TraceRayInline(Scene, RAY_FLAG_NONE, WorldMask(gRemoteSide), ray);
+    q.TraceRayInline(Scene, RAY_FLAG_NONE, WorldMask(gRemoteSide) & (gExcludeGrass ? ~16u : ~0u), ray);
 
     uint iter = 0u;
     [loop]
@@ -705,6 +708,7 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
         float bounceHitDist = NRD_FP16_MAX;
         {
             const float3 Po = OffsetRay(s.Position, s.FaceNormal, R);
+            gExcludeGrass = true;  // [remake] secondary bounce: skip GrassCover
             TraceResult bounce = TraceAlphaTested(Po, R, 0.0f, 1e10f, rng, 0.0f, false);
             if (bounce.hit)
             {
@@ -897,6 +901,7 @@ void MainRender(uint3 dtid : SV_DispatchThreadID)
         if (fDot < 0.02f)
             bs.L = normalize(bs.L + rayFaceNormal * (0.02f - fDot));
         bounceIsSpecular = bs.isSpecular;
+        gExcludeGrass = true;  // [remake] secondary bounce: skip GrassCover (primary still sees it)
         if (any(bs.weight > 0.0f))
         {
             float3 throughput = bs.weight;
@@ -1192,6 +1197,7 @@ void RunSharcUpdate(uint2 sharcIdx)
     float3 origin = Camera.Position.xyz;
 
     gRemoteSide = false;
+    gExcludeGrass = true;  // [remake] SHaRC probes skip GrassCover: terrain/buildings/trees are enough
     SharcParameters sp = GetRemakeSharcParameters();
     SharcState state = (SharcState)0;
     SharcInit(state);

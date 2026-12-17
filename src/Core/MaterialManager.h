@@ -51,6 +51,8 @@ class MaterialManager : public eastl::enable_shared_from_this<MaterialManager>
 
 	nvrhi::BufferHandle m_Buffer;
 	eastl::unique_ptr<BindlessTable> m_Descriptors;
+	// [remake] Last frame that pruned expired() m_Material entries.
+	uint64_t m_LastExpiredCleanupFrame = 0;
 
 	void CreateBuffer();
 	void BindBuffer();

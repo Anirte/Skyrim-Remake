@@ -1,5 +1,7 @@
 # Аудит `src/` и `interop/` (CreationEngineRaytracing — форк-ремейк)
 
+> Статусы реализации технологий и сверки пунктов аудита — §5–§6 (обновлено 17.12.2026). Номера строк в §1–§4 относятся к исходному аудиту; фактическое состояние фиксируется в §5–§6.
+
 ## 1. Баги, риски и Undefined Behavior (C++ / D3D12 / NVRHI / interop)
 
 - `[P0-критично]` | `src/Core/MaterialTexture.cpp:4-25`, `src/Core/Material/Skyrim/*Material.cpp`, `src/Core/Texture.h:20` | `MaterialTexture::sourceTexture` инициализируется `nullptr`, поэтому при создании материала первый вызов `Update(nullptr, defaultDesc)` считает текстуру неизменившейся и возвращает `false`. Поля `uint16_t *Texture` остаются равны `0` (слот `m_WhiteTexture` из `Renderer::InitDefaultTextures`) вместо дефолтных black/normal/RMAOS/cubemap, а вызов `GetDescriptorIndex()` на default-constructed `Texture` разыменует `defaultTexture == nullptr`. | Добавить `bool initialized = false` в `MaterialTexture` (принудительно обновлять при первом вызове), гарантировать ненулевой `defaultTexture` в `Texture` и явно инициализировать все текстурные индексы материалов дефолтными слотами (или `0xFFFF`).
@@ -74,3 +76,72 @@
 - `[P1-важно]` | `src/Core/Mesh/SkinnedMesh.cpp`, `src/Remake/Animation/` | **(g) Анти-клиппинг анимаций на базе Local SDF (Post-Animation IK + Weapon Avoidance + Voxel Slide Assist, #3):** жёстко зашитые анимации Skyrim не видят геометрию вокруг (ноги в стенах, мечи сквозь скамейки), а полная замена `bhkCharacterController` несовместима с Havok/модами. | Построить в `src/Remake/Animation/` пост-анимационный слой (`SkeletonIKSolver` + `AntiClipPosePass`), читающий 32 КБ GPU→CPU Local SDF: 2-bone Foot/Arm IK с анатомическими лимитами и `critically damped spring`, 3 режима оружия (`wall-tuck` при ходьбе, поворот плоскости замаха, пружинный `recoil` при ударе о препятствие) + опциональный мягкий `VoxelSlideAssist` без замены Havok-контроллера.
 - `[P1-важно]` | `interop/Remake/`, `src/Core/MaterialManager.cpp`, `src/Scene.cpp:401` | **(h) Двухслойная система следов с памятью обуви (#2):** ванильные полигональные декали дают Z-fighting, не влияют на PBR roughness/пористость и плохо работают в PT. | Добавить `src/Remake/Gameplay/FootstepMemory` (подписка на `BSAnimationGraphEvent` `FootLeft`/`FootRight`, 4-канальная память `{mud, blood, water, snow}` по материалу/воде/дождю) и GPU ring-buffer `RemakeFootstepDecal` (OBB-проекторы + пространственный хэш) в `interop/Remake/RemakeDecal.hlsli`, применяемый прямо в `RemakeMaterial.hlsli` поверх альбедо (пористость) и `roughness`/`F0`.
 - `[P2-улучшение]` | `interop/Remake/`, `src/Remake/Pass/` | **(i) Автоматические Ground & Sky Spawners (#1):** ручная расстановка триггеров в Skyrim невозможна, а CPU Havok raycast груб и не знает 6-слойный материал ландшафта и локальную влажность. | Реализовать `src/Remake/Pass/AmbientSpawnerPass`: camera-attached volume + 64–256 inline `RayQuery`/кадр по `SceneTLAS` (земля + проверка крыши вверх) с чтением `RemakeMaterialData`/`RemakeSurfaceState`/`RemakeWindField` и записью в GPU `RWStructuredBuffer<RemakeParticle>`. Массовые правила спавна задавать sidecar JSON/TOML → GPU `StructuredBuffer<SpawnRule>`, а опциональный Lua (`sol2`) оставить только для редкой CPU-логики (птицы, сценарные события).
+
+## 5. Состояние реализации технологий (перенесено из `TECH-2026.md` §7, обновлено 17.12.2026)
+
+| Раздел | Состояние | Факт в дереве и коде |
+|---|---|---|
+| §1 BlackSpace: гибридность, кадр собирается при 1 bounce + кэш | 🟡 частично | свой PT (`shaders/pathtracer/RemakePathTracing.hlsl`) с кэш-видом SHaRC (`shaders/pathtracer/RemakeSharc.hlsli`: `GetRemakeSharcParameters`, `SharcGetCachedRadiance`); регрессионного прогона «кадр без X» нет |
+| §2 Mega Geometry 2.0: кластеры, переиспользование, стриминг LOD по VRAM | ⬜ не начато (есть только контракты) | в `interop/Remake/ClusterDAG.hlsli` уже объявлены `MeshletClusterHeader` и `DAGNode` (включая `VoxelShortcutOffset`/`HLODProxyOffset`), но C++/шейдерных потребителей DAG и стриминга LOD по VRAM нет; `interop/Mesh.hlsli` всё ещё на `uint16_t NumVertices/NumTriangles`; рабочий путь — `ClusterManager`/`BLASCluster` с TTL 180 кадров (`SceneGraph.cpp:1916`) и известным TDR (`CLUSTERBLAS_TDR_BUG_REPORT.md`) |
+| §3 Chlorophyll: coarse→fine, voxel-shortcut, HLOD-прокси | 🟡 частично | CPU-окклюзия ландшафта есть: `src/Remake/Terrain/HeightfieldClipmap.cpp/.h` читает `TESObjectLAND::LoadedLandData` и используется в `SceneGraph.cpp`, `SceneTLAS.cpp`, `GrassCoverSpawner.cpp`; voxel-shortcut, HLOD-прокси и соответствующих полей в `src/Core/BLASCluster.*` нет |
+| §4 RTX Kit: NTC, Neural Shaders, Neural Materials | ⬜ не начато | нет `RemakeMaterialData`/`SidecarMaterialRegistry`/BC7-загрузчика в `src/Remake/` |
+| §4 контракт сэмпла под ReSTIR PT | ⬜ не начато | нет `ReSTIRPTReservoir`/`RemakePathSample` в `interop/` |
+| §5 «свет навстречу» + фокальные авто-порталы | ⬜ не начато | в `src/`, `shaders/`, `interop/` нет `LightInjectionPass`, `FocalExtractPass`, `SpatialHash`-кэша, `FocalPointsBuffer` и сетки `32×32×32`; существующий кэш — только SHaRC-интерфейс (`shaders/pathtracer/RemakeSharc.hlsli`) |
+| §6 п.Э0.4: тест «не ломается ли кадр при выключении X» | ⬜ не начато | такого прогона в репозитории нет |
+
+Атмосфера и погода (не из `TECH-2026`, но закрывают §1 «гибридность» и §3 «дальние тени леса»):
+`shaders/atmosphere/` — 21 файл (Transmittance/Multi-Scattering/SkyView LUT, облака, SDF, `SkyHemisphere.hlsl`),
+`shaders/weather/` — 3 файла, `src/Weather/` — `LocalState.h`, `LocalWeather.h`, `WeatherField.h`, `PrecipitationProfile.h`, `SharedWind.h`,
+`interop/AtmosphereData.hlsli`. Погодный прототип собран, но в игре не измерялся (`WEATHER_SYSTEM_PLAN.md`, §1). Aerial Perspective LUT не реализован (нет упоминаний в `shaders/atmosphere/` и `src/Pass/Utility/Atmosphere.*`). Геометрический трек G1–G8 — `GEOMETRY_VOXEL_NANITE_PLAN.md` §5; G1 закрыт (CLAS доступен), G2 упирается в TDR при `clusterblas=1` и в парадокс трансформации (`RTXMG_TERRAIN_HOLE_BUG.md`).
+
+## 6. Сверка пунктов аудита (перенесено из `TECH-2026.md` §8, обновлено 17.12.2026)
+
+### Закрыто (подтверждено кодом)
+
+- Материальные текстуры: флаг первого обновления — `src/Core/MaterialTexture.h:12` (`initialized`).
+- Вода: `0xFFFFu` только при отсутствии исходной текстуры — `src/Core/Material/Skyrim/WaterMaterial.cpp:68-93`.
+- UAV-барьеры скиннинга/анимации: `SetSkinningBufferStates` вызывается — `src/Pass/Raytracing/Common/Skinning.cpp:305,330`, `Common/VertexAnimation.cpp:283,301` (остаток по `SetOcclusionBufferStates` — см. «Частично»).
+- `Skinning`: сброс заголовка меша и очистка очереди через scope-guard — `Common/Skinning.cpp:132,269,334` (по отчёту 13.12, повторно не проверялось).
+- `SubIndexMesh`: сегменты освобождаются после задержки, с проверкой `GetCluster()` — `src/Core/Mesh/SubIndexMesh.cpp:175-200` (по отчёту 13.12, повторно не проверялось).
+- Dedicated BLAS: fence-очередь реализована — `src/Core/BLASManager.cpp:404-457` (`EnqueueRelease`/`ProcessPendingReleases`, отпуск при `fence <= completed && frameIndex + 4`), используется в `BLASCluster.cpp:38-41,715`. Ранее значился как «не реализовано» ошибочно.
+- TTL кластеров перед эвикцией: реализован — `src/SceneGraph.cpp:1916` (`kStaticClusterTtlFrames = 180`), `:1939`; `src/Core/BLASCluster.h:66`. Ранее значился как «не реализовано» ошибочно.
+- Preview: настоящий барьер вместо трекинга — `src/Host/Preview.cpp:611-612` (`setTextureState` + `commitBarriers`).
+- `RemakeExtract`: проверка типа материала — `src/Remake/Extract/RemakeExtract.cpp:63`.
+- `ThreadPool`: `notify_one` под `m_WakeMutex` — `src/Core/ThreadPool.h:91-95`.
+- Проверки nullptr: солнце — `Common/SceneTLAS.cpp:88-93`; кости — `src/Core/Mesh/SkinnedMesh.cpp:378-382`.
+- `MaterialBase`: виртуальный деструктор — `src/Core/Material/MaterialBase.h:92`.
+- `McpBridge`: деструктор останавливает worker — `src/Mcp/McpBridge.cpp:204`, `src/Mcp/McpBridge.h:30`.
+- `SKYRIM` не дублируется — `src/ShaderUtils.cpp:81-92,209-220`.
+- `ShaderWarmup`: ветвление по `RemakePipeline` — `src/Host/ShaderWarmup.cpp:144,196`.
+- `OmmManager`: очистка `m_Cache` — `src/Core/OmmManager.cpp:68,200-203`.
+- `D3D11On12::Shutdown`: освобождение композитных объектов — `src/Host/D3D11On12.cpp:2425`.
+- `m_LandLODMeshUpdates` под мьютексом — `src/SceneGraph.h:90`, запись `src/SceneGraph.cpp:2719-2728`, чтение `:2710-2717`.
+- `BLASCluster::Flags::FrustumCulled` взводится и сбрасывается — `src/Core/BLASCluster.cpp:556,679-680`.
+
+### Частично
+
+- UAV-барьеры (п.3): `SetSkinningBufferStates` вызывается, но `LandLODMesh::SetOcclusionBufferStates` (`LandLODMesh.cpp:64-72`) не вызывается нигде; `LandLODOccluder.cpp:104-146` пишет в `m_LiveVertexBuffer` через bindless без явного перехода состояний и `commitBarriers`.
+- Гонки данных (п.4): под защитой `m_LandLODMeshUpdates` (`SceneGraph.h:90`) и `m_InstancedData` (`SceneGraph.h:231,325`; читатель `InstancedMesh.cpp:121-127`; писатели `SceneGraph.cpp:1523,2706-2707,2768-2781`), а также `uploadMutex` в `DynamicMesh.cpp:208-211`. Не закрыто: `SceneGraph::UpdateDynamicData` читает `m_Meshes.find` без лока (`SceneGraph.cpp:1429-1440`, вызов из `Hooks.cpp:389-397`), а `DynamicMesh::m_NeedsUpload`/`m_DynamicData` не имеют показанной синхронизации. В `InstancedMesh.cpp` мьютекс есть — старое утверждение «мьютекса нет» неверно.
+- Readback (п.12, п.64): зондовый/view/wind readback ждёт `GetCompletedFrameIndex() >= ...` (`PathTracing.cpp:619,650-661,794-795`); но `InstanceLightCulling` мапит `m_ReadbackBuffer`/`m_LightReadback` на следующем кадре без ожидания fence (`InstanceLightCulling.cpp:117-144,176-201`); общего `AsyncReadbackRing`/`copyFence` нет.
+- `PerfMenu`/`McpBridge` (п.17): деструктор есть, синхронизации `g_settings` нет — по отчёту 13.12 в `src/Host/PerfMenu.cpp` нет `mutex`/`atomic` (повторно не проверялось).
+- `MeshData`/`byte4`/камера/слоты (п.24): `interop/Mesh.hlsli` — `uint16_t`; `interop/byte4.hlsli:39` — `VALIDATE_SIZE(ubyte4f, 4)`; история камеры в function-local `static` (`src/Utils/Adapter.cpp:601-603`); рост `ResourceSlotManager` без синхронизации (`src/Core/ResourceSlotManager.h:29-36`) (по отчёту 13.12, повторно не проверялось).
+- Свет (п.19): `interop/Light.hlsli:25-27` — `half3 Color`, `half Radius` (по отчёту 13.12, повторно не проверялось).
+- Диспатчи (п.30): `BoneCompute` использует `maxBonesPerMesh` (`Common/Skinning.cpp:294-296`), `Skinning` остался 2D — `Common/Skinning.cpp:324` (`dispatch(numMeshes, vertexGroups)`) (по отчёту 13.12, повторно не проверялось).
+- Кадровые оптимизации (п.36): вода кэшируется по тайлу (`src/Scene.cpp:624`); `ConsumeDirtyRanges()` возвращает по значению (`src/Core/DirtyRangeTracker.h:61`); `m_FallbackSkyTexture` пишется каждый кадр (`src/Scene.cpp:837-839`) (по отчёту 13.12, повторно не проверялось).
+- Долги (п.47): `FrustumCulled` исправлен, но `src/Types/BindlessLayout.h` на месте, `GetDedicatedBLASCount()` возвращает `0` (`src/Core/BLASManager.cpp:466-469`), `hostAmbientPermille` только читается (`src/DeveloperSettings.cpp:94,126`), `MaterialManager::m_Material` не чистит `expired()` (`src/Core/MaterialManager.cpp:106-107,260`) (часть по отчёту 13.12, повторно не проверялось).
+- `BaseMesh::Update` (п.34): `m_Properties.Update` + `WriteProperties` каждый кадр — `src/Core/Mesh/BaseMesh.cpp:320-325` (по отчёту 13.12, повторно не проверялось).
+- Resize (п.15): у `RenderTargetManager` нет `Reset()` (`src/Renderer/RenderTargetManager.h:7-39`), `Renderer::SetResolution` лишь шлёт `ResolutionChanged` (`src/Renderer.cpp:669-679`); `ReleaseBackbuffers` не освобождает `m_backbufferRtv` — `src/Host/D3D11On12.cpp:719-730` (по отчёту 17.12, повторно не проверялось).
+
+### Открыто
+
+- п.14 refcount `DescriptorTableManager`: счётчика ссылок нет — `CreateDescriptor` возвращает существующий индекс без счётчика (`DescriptorTableManager.cpp:101-103`), `ReleaseDescriptor` освобождает слот при первом `~DescriptorHandle` (`:176-196`).
+- п.32 батчинг копирования текстур: `CopyTextureToD3D12` по-прежнему один `ExecuteCommandLists` + `WaitForCopyFenceValue` на текстуру — `src/Host/D3D11On12.cpp:1158,1223-1230` (по отчёту 13.12, повторно не проверялось).
+- п.33 кэш классификации ламп: `ClassifyLight` вызывается каждый кадр — `src/SceneGraph.cpp` (точная строка по отчёту 13.12 не перепроверялась).
+- п.42 compute-пассы на своих шейдерах: `Skinning`/`BoneCompute` грузят `data/shaders/old/...` — `Common/Skinning.cpp:62,79` (по отчёту 13.12, повторно не проверялось).
+- п.43–45: в дереве остаются `src/Pass/Raster/GBuffer.*`, `src/Pass/Raytracing/GBuffer.*`, `Common/LightTLAS.*`, `Utility/Upscale.*`, `src/Host/GamePresent.*` (см. `CERT_FILE_TREE.md`); ветка `Mode::GlobalIllumination` по-прежнему собирается — `src/Scene.cpp:161-201`; `g_engineOverlay` жив — `src/Host/Preview.cpp` (по отчёту 13.12, повторно не проверялось).
+- п.63 маски инстансов: `Foliage = 1 << 5` уже есть (`src/Types/InstanceMask.h:10`), но `Player`/`Actor` отсутствуют (в enum только `Default`, `Water`, `FrustumCulled`, `WindowCopy`, `Foliage`, `All`). Старое утверждение «нет Player/Actor/Foliage» исправлено.
+- п.65 Anti-Clipping IK: нет `AntiClipPosePass`/`MarkPoseOverridden`.
+- п.69 ветровая деформация при нулевом ветре: нет SDF-проверки в `UpdateWind`/`TreeAnimState`.
+- п.53–57 и п.73–76: sidecar/OpenPBR (`RemakeMaterialData`, `SidecarMaterialRegistry`), `RemakeSurfaceState`, GPU DAG-потребители, отдельный `RemakeSHaRC`-пасс, `RemakeWindField`, `FootstepMemory`, `AmbientSpawnerPass` отсутствуют (контракты `ClusterDAG.hlsli` — только объявления типов).
+- `TreeDiag`/`TreeSteady`: удалены НЕ полностью — `src/Core/BLASCluster.cpp:300-303` чистит `m_TreeDiagReadbacks`, остаются `SceneGraph.cpp:1874-1899,2075-2078,2320,2398-2410`, `SceneGraph.h:403-404`. Старое утверждение «совпадений в `src/` нет» неверно.
+- `interop/Remake/`: есть `ClusterDAG.hlsli` и `GrassCoverData.hlsli`; отсутствуют `ReSTIRPTReservoir`/`RemakePathSample`/`RemakeWindField`/`RemakeDecal`/`RemakeSurfaceState`.
